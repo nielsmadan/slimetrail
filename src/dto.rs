@@ -99,6 +99,15 @@ impl SessionKey {
 }
 
 impl Agent {
+    pub const ALL: [Self; 6] = [
+        Self::Claude,
+        Self::Codex,
+        Self::Cursor,
+        Self::Devin,
+        Self::Droid,
+        Self::Pi,
+    ];
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Claude => "claude",
@@ -130,15 +139,10 @@ impl Kind {
 impl std::str::FromStr for Agent {
     type Err = crate::Error;
     fn from_str(value: &str) -> Result<Self> {
-        match value {
-            "claude" => Ok(Self::Claude),
-            "codex" => Ok(Self::Codex),
-            "cursor" => Ok(Self::Cursor),
-            "devin" => Ok(Self::Devin),
-            "droid" => Ok(Self::Droid),
-            "pi" => Ok(Self::Pi),
-            _ => Err(crate::Error::InvalidArgument("unknown agent".into())),
-        }
+        Self::ALL
+            .into_iter()
+            .find(|agent| agent.as_str() == value)
+            .ok_or_else(|| crate::Error::InvalidArgument("unknown agent".into()))
     }
 }
 

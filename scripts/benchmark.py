@@ -484,11 +484,23 @@ def require_success(runs):
         raise RuntimeError("cli_fatal")
 
 
+def agent_arg(*agents):
+    return "--agent=" + ",".join(agents)
+
+
+def with_agents(command, agents):
+    end = command.index("--") if "--" in command else len(command)
+    options = command[:end]
+    if any(arg == "--agent" or arg.startswith("--agent=") for arg in options):
+        return command
+    return [*options, agent_arg(*agents), *command[end:]]
+
+
 def measure_agent(binary, fresh, env, agent, source, coverage, timeout, deadline):
     def run():
         try:
             result = invoke(
-                binary, fresh, env, ["index", "--" + agent], timeout, deadline
+                binary, fresh, env, ["index", agent_arg(agent)], timeout, deadline
             )
             return {
                 "per_agent": agent,
@@ -676,16 +688,16 @@ def main():
             raise RuntimeError("insufficient_disk_capacity")
 
         def measure(label, command, repetitions=1):
-            selection = (
-                []
-                if any("--" + agent in command for agent in AGENTS)
-                else ["--" + agent for agent in args.agents]
-            )
             runs = attempt(
                 {"measurement": label},
                 lambda: [
                     invoke(
-                        binary, index, env, command + selection, args.timeout, deadline
+                        binary,
+                        index,
+                        env,
+                        with_agents(command, args.agents),
+                        args.timeout,
+                        deadline,
                     )
                     for _ in range(repetitions)
                 ],
@@ -706,7 +718,9 @@ def main():
         measure("warmup_index", ["index"])
         measure("warm_index", ["index"], args.repeat)
         if "claude" in args.agents:
-            measure("warm_claude_inventory", ["index", "--claude"], args.repeat)
+            measure(
+                "warm_claude_inventory", ["index", agent_arg("claude")], args.repeat
+            )
         for label, query in (
             ("ascii_literal", ["needle"]),
             ("short_literal", ["ed"]),

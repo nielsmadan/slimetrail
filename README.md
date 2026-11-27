@@ -20,9 +20,9 @@ Run `just` to list commands. `just setup` installs pinned analysis tools and Git
 
 ```sh
 slimetrail search 'connection refused' --scope all
-slimetrail search -i 'Result<T>' --codex
+slimetrail search -i 'Result<T>' --agent codex
 slimetrail search -w rust --scope all
-slimetrail search 'timeout|retry' --regex --claude --pi --days 7
+slimetrail search 'timeout|retry' --regex --agent claude,pi --days 7
 slimetrail search 'migration' --app slimetrail --kind message,meta --sort recent
 ref=$(slimetrail search -l 'flaky test' --scope all | head -n 1) && [ -n "$ref" ] && slimetrail read "$ref" --mode log
 slimetrail sessions --scope all --format json
@@ -30,18 +30,18 @@ slimetrail read codex:SESSION_ID --mode log --max-chars 4000 --format json
 slimetrail read codex:SESSION_ID --mode log --offset 4000 --max-chars 4000 --format json
 slimetrail entries codex:SESSION_ID --format json
 slimetrail timeline --since 2026-11-01 --until 2026-11-15 --scope all --time-zone Europe/Berlin
-slimetrail index --all --format json
+slimetrail index --agent all --format json
 ```
 
 Use a returned `ref` as the exact `agent:id` for `read` or `entries`. `read` defaults to messages (`lite`); `full` includes metadata/reasoning and `log` includes tools too. JSON read responses expose `next_offset`; offsets count Unicode scalar values, not bytes. Text read stdout contains only the requested transcript slice. A truncated text page prints `Transcript truncated; continue with --offset N` to stderr; the final page prints no continuation notice. Keep the same read mode when continuing.
 
-No selector means all six agents. Named selectors combine, and `--all` selects all six. `--current` adds the agent named by `AGENT_HARNESS` and accepts `claude`, `codex`, `cursor`, `devin`, `droid` or `pi` regardless of case. The CLI validates `--current` before writing to the index or the coverage config. Missing or inaccessible selected stores make a response incomplete. Stderr identifies their agent and source. Select the agents installed on your machine to avoid those diagnostics.
+`--agent` selects which agents' stores to use, as a comma-separated list or by repeating the flag; without it, all six agents are used. Values are `claude`, `codex`, `cursor`, `devin`, `droid`, `pi`, `all`, and `current`, which adds the agent named by `AGENT_HARNESS` and accepts one of the six names regardless of case. The CLI validates `--agent current` before writing to the index or the coverage config. Agent selection is separate from `--scope`: `--agent all` does not widen the directories searched. Missing or inaccessible selected stores make a response incomplete; stderr identifies their agent and source. Unselected unavailable stores do not abort a healthy selection. Select the agents installed on your machine with `--agent` to avoid those diagnostics. slimetrail 0.1.0 used one flag per agent (`--codex`, `--all`, `--current`); those now fail with a message naming the `--agent` replacement.
 
 Search defaults to **literal substring** matching with smart case: a query containing an uppercase letter matches case-sensitively, any other query case-insensitively. `-i`/`--ignore-case`, `-s`/`--case-sensitive` and `-S`/`--smart-case` choose the case mode, `-F`/`--fixed-strings` and `-E`/`--regex` choose literal or Rust regular-expression matching (no look-around or backreferences), and within each group the last flag wins. `-w`/`--word-regexp` counts only whole-word matches, and `-l`/`--refs-only` prints only the returned refs. Put `--` before a query that starts with `-`. There is no fuzzy or semantic search. Results are grouped by session and ranked by non-overlapping occurrences: title 5, message 3, metadata 2, tool 1. Only native titles contribute title matches; a title derived from a prompt is display-only. See [search and compatibility details](docs/compatibility.md#search-and-read) for the exact rules.
 
-The default scope is `siblings`: the current directory and sessions whose cwd has the same parent. `--scope current` requires the same cwd; `--scope all` includes sessions with unknown cwd. `--cwd` changes the target directory, with `~` expanded at the CLI boundary. `--app` is a case-insensitive substring of stored cwd and overrides scope selection. Search and sessions `--days` filters by source freshness, not conversation timestamps.
+The default scope is `siblings`: the current directory and sessions whose cwd has the same parent. `--scope current` requires the same cwd; `--scope all` includes sessions with unknown cwd. `--cwd` changes the target directory, with `~` expanded at the CLI boundary. `--app` is a case-insensitive substring of stored cwd and overrides scope selection. An empty search, `sessions` or `timeline` result in `siblings` scope (the default) without `--app` adds an informational `siblings_scope` diagnostic naming the parent directory searched and suggesting `--scope all`; it is left out while the index is known to be missing sessions. Search and sessions `--days` filters by source freshness, not conversation timestamps.
 
-Search defaults: `--max-results 50`, `--max-snippets 3`, `--context 160`, `--sort score`, `--kind all`. Read defaults: `--mode lite`, `--offset 0`, `--max-chars 200000`. Timeline requires `--since` or positive `--days`, accepts `--until`, and defaults to `--idle-minutes 30`. Global flags are accepted around the subcommand, but cwd/app/date/kind filters do not narrow an explicit `read`/`entries` reference; agent selectors still must agree with that reference. `index` refreshes selected agents without applying those query filters.
+Search defaults: `--max-results 50`, `--max-snippets 3`, `--context 160`, `--sort score`, `--kind all`. Read defaults: `--mode lite`, `--offset 0`, `--max-chars 200000`. Timeline requires `--since` or positive `--days`, accepts `--until`, and defaults to `--idle-minutes 30`. Global flags are accepted around the subcommand, but cwd/app/date/kind filters do not narrow an explicit `read`/`entries` reference; `--agent` must still agree with that reference. `index` refreshes selected agents without applying those query filters.
 
 Search text output shows one block per returned session: its full reference, available title and cwd, occurrence count, score and labelled snippets. The header counts returned sessions after the result limit. Empty searches say `No matches.`; partial searches explicitly say `search incomplete`, including when no matches were found in available sources. Terminal controls and bidirectional formatting controls are escaped for display, with ordinary Unicode preserved. With `-l`/`--refs-only`, stdout holds only the returned refs, one per line. Use `--format json` for automation and original unescaped field values, and pass `-i` or `-s` explicitly rather than relying on smart case.
 

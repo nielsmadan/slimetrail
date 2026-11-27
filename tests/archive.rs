@@ -7,7 +7,13 @@ use std::{
 };
 use tempfile::TempDir;
 
-const FILE_AGENTS: [&str; 5] = ["--claude", "--codex", "--cursor", "--droid", "--pi"];
+const FILE_AGENTS: [&str; 5] = [
+    "--agent=claude",
+    "--agent=codex",
+    "--agent=cursor",
+    "--agent=droid",
+    "--agent=pi",
+];
 
 struct Fixture {
     temp: TempDir,
@@ -218,7 +224,11 @@ fn mixed_ringleader_archive_attributes_each_transcript_to_its_agent() {
         ("pi", "pi-archived"),
     ] {
         let found = fixture.json(
-            &["search", &format!("needle-{agent}"), &format!("--{agent}")],
+            &[
+                "search",
+                &format!("needle-{agent}"),
+                &format!("--agent={agent}"),
+            ],
             0,
         );
         assert_eq!(found["data"]["count"], 1);
@@ -234,7 +244,7 @@ fn mixed_ringleader_archive_attributes_each_transcript_to_its_agent() {
     }
     let droid = fixture.json(&["entries", "droid:droid-archived"], 0);
     assert_eq!(droid["data"]["entries"][0]["automated"], true);
-    let cursor = fixture.json(&["sessions", "--cursor"], 0);
+    let cursor = fixture.json(&["sessions", "--agent=cursor"], 0);
     let session = &cursor["data"]["sessions"][0];
     assert_eq!(session["title"], "Archived cursor title");
     assert_eq!(session["cwd"], "/fixture/cursor-project");
@@ -246,7 +256,7 @@ fn agent_selectors_decide_which_archived_sessions_are_visible() {
     let fixture = Fixture::new();
     mixed_archive(&fixture);
     fs::remove_file(fixture.archive().join("unrecognized.jsonl")).unwrap();
-    let claude = fixture.json(&["sessions", "--claude"], 0);
+    let claude = fixture.json(&["sessions", "--agent=claude"], 0);
     assert_eq!(
         refs(&claude)
             .into_iter()
@@ -254,7 +264,7 @@ fn agent_selectors_decide_which_archived_sessions_are_visible() {
             .collect::<Vec<_>>(),
         ["claude:claude-archived", "claude:helper"]
     );
-    let codex = fixture.json(&["sessions", "--codex"], 0);
+    let codex = fixture.json(&["sessions", "--agent=codex"], 0);
     assert_eq!(
         refs(&codex),
         [("codex:codex-archived".to_owned(), true, None)]
@@ -266,7 +276,7 @@ fn agent_selectors_decide_which_archived_sessions_are_visible() {
 fn unknown_archive_file_is_not_diagnosed_for_other_selected_agents() {
     let fixture = Fixture::new();
     mixed_archive(&fixture);
-    let codex = fixture.json(&["sessions", "--codex"], 0);
+    let codex = fixture.json(&["sessions", "--agent=codex"], 0);
     assert_eq!(codex["incomplete"], false);
     assert_eq!(refs(&codex).len(), 1);
 }
@@ -332,7 +342,7 @@ fn codex_rollout_in_native_and_ringleader_archives_appears_once() {
         .unwrap();
     let shared = fixture.archive().join("rollout-codex-archived.jsonl");
     write(&shared, &codex_rollout("needle-native"));
-    let listed = fixture.json(&["sessions", "--codex"], 0);
+    let listed = fixture.json(&["sessions", "--agent=codex"], 0);
     assert_eq!(
         refs(&listed),
         [("codex:codex-archived".to_owned(), true, None)]
@@ -341,7 +351,7 @@ fn codex_rollout_in_native_and_ringleader_archives_appears_once() {
         listed["data"]["sessions"][0]["source"],
         shared.to_string_lossy().as_ref()
     );
-    let found = fixture.json(&["search", "needle-native", "--codex"], 0);
+    let found = fixture.json(&["search", "needle-native", "--agent=codex"], 0);
     assert_eq!(found["data"]["count"], 1);
 }
 
@@ -373,27 +383,30 @@ fn archived_cursor_chat_metadata_and_store_invalidate_their_session() {
     mixed_archive(&fixture);
     let chat = fixture.archive().join("cursor-archived");
     assert_eq!(
-        fixture.json(&["index", "--cursor"], 0)["data"]["reparsed"],
+        fixture.json(&["index", "--agent=cursor"], 0)["data"]["reparsed"],
         1
     );
-    assert_eq!(fixture.json(&["index", "--cursor"], 0)["data"]["reused"], 1);
+    assert_eq!(
+        fixture.json(&["index", "--agent=cursor"], 0)["data"]["reused"],
+        1
+    );
     fs::write(
         chat.join("meta.json"),
         json!({"title":"Renamed","cwd":"/fixture/cursor-project"}).to_string(),
     )
     .unwrap();
     assert_eq!(
-        fixture.json(&["index", "--cursor"], 0)["data"]["reparsed"],
+        fixture.json(&["index", "--agent=cursor"], 0)["data"]["reparsed"],
         1
     );
-    let listed = fixture.json(&["sessions", "--cursor"], 0);
+    let listed = fixture.json(&["sessions", "--agent=cursor"], 0);
     assert_eq!(listed["data"]["sessions"][0]["title"], "Renamed");
     rusqlite::Connection::open(chat.join("store.db"))
         .unwrap()
         .execute("UPDATE meta SET value='7b7d'", [])
         .unwrap();
     assert_eq!(
-        fixture.json(&["index", "--cursor"], 0)["data"]["reparsed"],
+        fixture.json(&["index", "--agent=cursor"], 0)["data"]["reparsed"],
         1
     );
 }
@@ -410,7 +423,7 @@ fn archived_cursor_without_chat_directory_reports_missing_metadata() {
         "payload",
     )
     .unwrap();
-    let listed = fixture.json(&["sessions", "--cursor"], 1);
+    let listed = fixture.json(&["sessions", "--agent=cursor"], 1);
     assert_eq!(
         refs(&listed),
         [
@@ -451,7 +464,7 @@ fn archived_cursor_without_chat_directory_reports_missing_metadata() {
             expected("no-chat.jsonl"),
         ]
     );
-    let found = fixture.json(&["search", "needle-no-chat", "--cursor"], 1);
+    let found = fixture.json(&["search", "needle-no-chat", "--agent=cursor"], 1);
     assert_eq!(found["data"]["results"][0]["ref"], "cursor:no-chat");
 }
 
@@ -460,7 +473,7 @@ fn cursor_chat_directory_and_claude_companion_stay_with_their_own_transcripts() 
     let fixture = Fixture::new();
     mixed_archive(&fixture);
     fs::remove_file(fixture.archive().join("unrecognized.jsonl")).unwrap();
-    let claude = fixture.json(&["sessions", "--claude"], 0);
+    let claude = fixture.json(&["sessions", "--agent=claude"], 0);
     let session = claude["data"]["sessions"]
         .as_array()
         .unwrap()
@@ -469,7 +482,7 @@ fn cursor_chat_directory_and_claude_companion_stay_with_their_own_transcripts() 
         .unwrap();
     assert_eq!(session["cwd"], "/fixture/project");
     assert_eq!(refs(&claude).len(), 2);
-    let cursor = fixture.json(&["sessions", "--cursor"], 0);
+    let cursor = fixture.json(&["sessions", "--agent=cursor"], 0);
     assert_eq!(
         refs(&cursor),
         [("cursor:cursor-archived".to_owned(), true, None)]
@@ -495,7 +508,7 @@ fn live_cursor_session_wins_over_its_archived_copy() {
         json!({"title":"Live title","cwd":"/fixture/live"}).to_string(),
     )
     .unwrap();
-    let listed = fixture.json(&["sessions", "--cursor"], 0);
+    let listed = fixture.json(&["sessions", "--agent=cursor"], 0);
     assert_eq!(
         refs(&listed),
         [("cursor:cursor-archived".to_owned(), false, None)]

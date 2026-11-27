@@ -1,8 +1,11 @@
 use crate::{
-    Agent, Context, Entry, Envelope, Error, Filter, IndexStats, ReadOptions, ReadPage,
+    Agent, Context, Diagnostic, Entry, Envelope, Error, Filter, IndexStats, ReadOptions, ReadPage,
     RefreshOptions, Result, Scope, SearchOptions, SearchResult, SearchResultWithSnippets, Session,
     SessionKey, TimelineOptions, TimelineResult,
-    index::{IndexSession, Refreshed},
+    index::{
+        COVERAGE_REBUILD_PENDING, IndexSession, REFRESH_IN_PROGRESS, Refreshed,
+        estimate::INDEX_REQUIRED,
+    },
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -37,7 +40,10 @@ pub fn sessions(
         }
         Ok(())
     })?;
-    Ok(with_data(status, Some(sessions)))
+    let hint = siblings_hint(ctx, filter, &status.diagnostics, sessions.len());
+    let mut envelope = with_data(status, Some(sessions));
+    envelope.diagnostics.extend(hint);
+    Ok(envelope)
 }
 
 pub fn entries(
@@ -96,6 +102,7 @@ fn search_result<Snippet: From<SearchSnippet>>(
     }
     let status = refreshed.status;
     let result = crate::search::run(ctx, &index, options, &pattern, highlight)?;
+    let hint = siblings_hint(ctx, &options.filter, &status.diagnostics, result.count);
     let mut envelope = with_data(status, Some(result));
     envelope.diagnostics.extend(crate::search::coverage_notes(
         index.coverage()?,
@@ -103,7 +110,44 @@ fn search_result<Snippet: From<SearchSnippet>>(
         ctx.coverage_explicit,
         &options.filter.kinds,
     ));
+    envelope.diagnostics.extend(hint);
     Ok(envelope)
+}
+
+const MISSING_SESSIONS: [&str; 3] = [
+    INDEX_REQUIRED,
+    REFRESH_IN_PROGRESS,
+    COVERAGE_REBUILD_PENDING,
+];
+
+fn siblings_hint(
+    ctx: &Context,
+    filter: &Filter,
+    diagnostics: &[Diagnostic],
+    count: usize,
+) -> Option<Diagnostic> {
+    let applies = count == 0
+        && filter.scope == Scope::Siblings
+        && effective_app(filter).is_none()
+        && !diagnostics
+            .iter()
+            .any(|d| MISSING_SESSIONS.contains(&d.code.as_str()));
+    applies.then(|| siblings_note(&scope_target(ctx, filter)))
+}
+
+fn siblings_note(target: &Path) -> Diagnostic {
+    let included = target.parent().map_or_else(
+        || format!("in {}", target.display()),
+        |parent| format!("directly under {}", parent.display()),
+    );
+    Diagnostic {
+        agent: None,
+        source: None,
+        code: "siblings_scope".into(),
+        message: format!(
+            "Only sessions started {included} were included; pass `--scope all` to include every directory"
+        ),
+    }
 }
 
 pub fn read(
@@ -150,8 +194,15 @@ pub fn timeline(
     }
     let mut status = refreshed.status;
     let (result, diagnostics) = crate::timeline::run(ctx, &index, options, &zone)?;
+    let hint = siblings_hint(
+        ctx,
+        &options.filter,
+        &status.diagnostics,
+        result.sessions.len(),
+    );
     status.incomplete |= !diagnostics.is_empty();
     status.diagnostics.extend(diagnostics);
+    status.diagnostics.extend(hint);
     Ok(with_data(status, Some(result)))
 }
 
@@ -184,14 +235,7 @@ fn with_data<T>(status: Envelope<IndexStats>, data: Option<T>) -> Envelope<T> {
 
 pub(crate) fn selected(agents: &BTreeSet<Agent>) -> BTreeSet<Agent> {
     if agents.is_empty() {
-        BTreeSet::from([
-            Agent::Claude,
-            Agent::Codex,
-            Agent::Cursor,
-            Agent::Devin,
-            Agent::Droid,
-            Agent::Pi,
-        ])
+        BTreeSet::from(Agent::ALL)
     } else {
         agents.clone()
     }
@@ -207,7 +251,7 @@ pub(crate) fn accepts(ctx: &Context, filter: &Filter, session: &Session) -> bool
             return false;
         }
     }
-    let app = filter.app.as_deref().filter(|s| !s.is_empty());
+    let app = effective_app(filter);
     let Some(cwd) = session.cwd.as_ref().filter(|s| !s.as_os_str().is_empty()) else {
         return filter.scope == Scope::All && app.is_none();
     };
@@ -218,12 +262,20 @@ pub(crate) fn accepts(ctx: &Context, filter: &Filter, session: &Session) -> bool
             .to_lowercase()
             .contains(&app.to_lowercase());
     }
-    let target = normalized(&filter.cwd, &ctx.cwd);
+    let target = scope_target(ctx, filter);
     match filter.scope {
         Scope::All => true,
         Scope::Current => actual == target,
         Scope::Siblings => actual == target || actual.parent() == target.parent(),
     }
+}
+
+fn effective_app(filter: &Filter) -> Option<&str> {
+    filter.app.as_deref().filter(|s| !s.is_empty())
+}
+
+fn scope_target(ctx: &Context, filter: &Filter) -> PathBuf {
+    normalized(&filter.cwd, &ctx.cwd)
 }
 
 fn normalized(path: &Path, base: &Path) -> PathBuf {
@@ -243,4 +295,39 @@ fn normalized(path: &Path, base: &Path) -> PathBuf {
         }
     }
     output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn siblings_hint_is_left_out_while_sessions_are_known_to_be_missing() {
+        let ctx = crate::testing::context(Path::new("/work/app"));
+        let filter = Filter {
+            agents: BTreeSet::new(),
+            cwd: "/work/app".into(),
+            scope: Scope::Siblings,
+            app: None,
+            days: None,
+            kinds: BTreeSet::new(),
+        };
+        let with = |code: &str| {
+            let diagnostic = Diagnostic {
+                agent: None,
+                source: None,
+                code: code.into(),
+                message: String::new(),
+            };
+            siblings_hint(&ctx, &filter, &[diagnostic], 0).map(|hint| hint.code)
+        };
+        assert_eq!(with("source_unavailable"), Some("siblings_scope".into()));
+        for code in [
+            "index_required",
+            "refresh_in_progress",
+            "coverage_rebuild_pending",
+        ] {
+            assert_eq!(with(code), None, "{code}");
+        }
+    }
 }

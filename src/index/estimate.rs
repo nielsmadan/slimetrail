@@ -7,6 +7,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub(crate) const INDEX_REQUIRED: &str = "index_required";
+
 #[derive(Clone, Copy)]
 struct Rate {
     bytes_per_ms: u64,
@@ -330,7 +332,7 @@ pub(crate) fn required(estimate: &AgentEstimate, coverage: Coverage) -> Diagnost
     Diagnostic {
         agent: Some(estimate.agent),
         source: None,
-        code: "index_required".into(),
+        code: INDEX_REQUIRED.into(),
         message: format!(
             "{} ({} of logs) {verb} indexing, estimated at {} and {} of index at {} coverage; run `slimetrail index` to build {pronoun}",
             sessions(estimate.sessions),

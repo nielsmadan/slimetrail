@@ -1,6 +1,7 @@
 use clap::{
-    Args, Parser, Subcommand,
+    Args, CommandFactory, Parser, Subcommand,
     builder::{PossibleValuesParser, TypedValueParser},
+    error::{ContextKind, ContextValue, ErrorKind},
 };
 use jiff::{Timestamp, civil, tz::TimeZone};
 use serde::Serialize;
@@ -53,10 +54,6 @@ struct Cli {
 }
 
 #[derive(Args)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "Clap models independent agent selectors as flags"
-)]
 struct Common {
     #[arg(long, global = true, default_value = "text", value_parser = ["text", "json"])]
     format: String,
@@ -74,26 +71,14 @@ struct Common {
     days: Option<u32>,
     #[arg(long, global = true, default_value = "all", value_delimiter = ',', value_parser = ["all", "message", "tool", "meta"])]
     kind: Vec<String>,
-    #[arg(long, global = true)]
-    claude: bool,
-    #[arg(long, global = true)]
-    codex: bool,
-    #[arg(long, global = true)]
-    cursor: bool,
-    #[arg(long, global = true)]
-    devin: bool,
-    #[arg(long, global = true)]
-    droid: bool,
-    #[arg(long, global = true)]
-    pi: bool,
-    #[arg(long, global = true)]
-    all: bool,
     #[arg(
         long,
         global = true,
-        help = "Select AGENT_HARNESS (claude/codex/cursor/devin/droid/pi)"
+        value_delimiter = ',',
+        value_parser = agent_values(),
+        help = "Agents to include, comma-separated or repeated (default: all); current reads AGENT_HARNESS"
     )]
-    current: bool,
+    agent: Vec<String>,
 }
 
 const CASE_FLAGS: [&str; 3] = ["ignore_case", "case_sensitive", "smart_case"];
@@ -242,8 +227,43 @@ fn positive_u64(value: &str) -> std::result::Result<u64, String> {
         .ok_or_else(|| "must be a positive integer".into())
 }
 
+fn agent_values() -> PossibleValuesParser {
+    PossibleValuesParser::new(
+        ["all", "current"]
+            .into_iter()
+            .chain(Agent::ALL.map(Agent::as_str)),
+    )
+}
+
+fn agent_names() -> String {
+    Agent::ALL.map(Agent::as_str).join(", ")
+}
+
+fn replaced_agent_flag(error: &clap::Error) -> Option<String> {
+    if error.kind() != ErrorKind::UnknownArgument {
+        return None;
+    }
+    let ContextValue::String(arg) = error.get(ContextKind::InvalidArg)? else {
+        return None;
+    };
+    let name = arg.strip_prefix("--")?;
+    let known = matches!(name, "all" | "current") || name.parse::<Agent>().is_ok();
+    let suffix = if name == "all" {
+        "; to include every directory, use '--scope all'"
+    } else {
+        ""
+    };
+    known.then(|| format!("'--{name}' was replaced by '--agent {name}'{suffix}"))
+}
+
 pub(crate) fn run() -> i32 {
-    let cli = Cli::parse();
+    let cli = Cli::try_parse().unwrap_or_else(|error| {
+        replaced_agent_flag(&error)
+            .map_or(error, |message| {
+                Cli::command().error(ErrorKind::UnknownArgument, message)
+            })
+            .exit()
+    });
     let env = std::env::vars().collect::<BTreeMap<_, _>>();
     let mut stdout = io::stdout().lock();
     let stderr = io::stderr().is_terminal();
@@ -631,30 +651,14 @@ fn filter(
     home: &Path,
     cwd: &Path,
 ) -> Result<Filter> {
-    let mut agents = [
-        (common.claude, Agent::Claude),
-        (common.codex, Agent::Codex),
-        (common.cursor, Agent::Cursor),
-        (common.devin, Agent::Devin),
-        (common.droid, Agent::Droid),
-        (common.pi, Agent::Pi),
-    ]
-    .into_iter()
-    .filter_map(|(chosen, agent)| (chosen || common.all).then_some(agent))
-    .collect::<BTreeSet<_>>();
-    if common.current {
-        agents.insert(
-            env.get("AGENT_HARNESS")
-                .ok_or_else(|| Error::InvalidArgument("--current requires AGENT_HARNESS".into()))?
-                .to_lowercase()
-                .parse()
-                .map_err(|_| {
-                    Error::InvalidArgument(
-                        "AGENT_HARNESS must name claude, codex, cursor, devin, droid, or pi".into(),
-                    )
-                })?,
-        );
-    }
+    let agents = common
+        .agent
+        .iter()
+        .map(|name| agent_selection(name, env))
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .flatten()
+        .collect();
     let target = common.cwd.as_deref().unwrap_or(cwd);
     let target = if target == Path::new("~") {
         home.to_path_buf()
@@ -684,6 +688,22 @@ fn filter(
             })
             .collect(),
     })
+}
+
+fn agent_selection(name: &str, env: &BTreeMap<String, String>) -> Result<Vec<Agent>> {
+    match name {
+        "all" => Ok(Agent::ALL.to_vec()),
+        "current" => env
+            .get("AGENT_HARNESS")
+            .ok_or_else(|| Error::InvalidArgument("--agent current requires AGENT_HARNESS".into()))?
+            .to_lowercase()
+            .parse()
+            .map(|agent| vec![agent])
+            .map_err(|_| {
+                Error::InvalidArgument(format!("AGENT_HARNESS must name one of {}", agent_names()))
+            }),
+        agent => Ok(vec![agent.parse()?]),
+    }
 }
 
 fn validate_key(key: &SessionKey, agents: &BTreeSet<Agent>) -> Result<()> {
@@ -992,11 +1012,11 @@ mod tests {
 
     fn published_then_changed(root: &Path) {
         codex(root, "Published needle");
-        assert_eq!(invoke(root, &["--codex", "index"], 0, "").code, 0);
+        assert_eq!(invoke(root, &["--agent=codex", "index"], 0, "").code, 0);
         codex(root, "Changed needle that is not indexed yet");
     }
 
-    const SEARCH: [&str; 3] = ["--codex", "search", "needle"];
+    const SEARCH: [&str; 3] = ["--agent=codex", "search", "needle"];
 
     #[test]
     fn terminal_search_highlights_ranked_snippets_and_respects_opt_outs() {
@@ -1011,7 +1031,7 @@ mod tests {
         let title =
             serde_json::json!({"id":"z-first-by-score","thread_name":"Native café  needle\u{1b}"});
         fs::write(root.join("codex/session_index.jsonl"), format!("{title}\n")).unwrap();
-        let args = ["--codex", "search", "-E", r"\bcafé\s+needle\x1b"];
+        let args = ["--agent=codex", "search", "-E", r"\bcafé\s+needle\x1b"];
         let run = invoke_with_terminal(root, &args, u64::MAX, "", true, &[]);
         assert_eq!(run.code, 0);
         assert_eq!(
@@ -1073,7 +1093,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         codex(root, "Published needle");
-        assert_eq!(invoke(root, &["--codex", "index"], 0, "").code, 0);
+        assert_eq!(invoke(root, &["--agent=codex", "index"], 0, "").code, 0);
         let before: i64 = settings(root, "refresh_seq");
         #[cfg(feature = "test-hooks")]
         let discovered = index::discoveries();
@@ -1145,7 +1165,12 @@ mod tests {
         .unwrap();
         #[cfg(feature = "test-hooks")]
         only_pi_fits(root, 20);
-        let run = invoke(root, &["--claude", "--pi", "sessions"], 20, "f\n");
+        let run = invoke(
+            root,
+            &["--agent=claude", "--agent=pi", "sessions"],
+            20,
+            "f\n",
+        );
         assert_eq!(run.code, 0, "{}", run.prompt);
         assert!(run.prompt.contains("\n  compact "), "{}", run.prompt);
         assert!(run.prompt.contains("\n  full "), "{}", run.prompt);

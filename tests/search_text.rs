@@ -46,7 +46,7 @@ impl Fixture {
             .env("TZ", "UTC")
             .arg("--index-dir")
             .arg(self.0.path().join("index"))
-            .args(["search", "needle", "--codex", "--scope", "all"]);
+            .args(["search", "needle", "--agent=codex", "--scope", "all"]);
         command
     }
 
@@ -138,12 +138,12 @@ fn search_text_distinguishes_complete_and_incomplete_empty_results() {
     let complete = fixture.run(&[], 0);
     assert_eq!(complete.stdout, b"No matches.\n");
     assert_eq!(complete.stderr, COMPACT);
-    let partial = fixture.run(&["--claude"], 1);
+    let partial = fixture.run(&["--agent=claude"], 1);
     assert_eq!(
         partial.stdout,
         b"No matches in available sources (search incomplete).\n"
     );
-    let json_output = fixture.run(&["--claude", "--format", "json"], 1);
+    let json_output = fixture.run(&["--agent=claude", "--format", "json"], 1);
     assert_eq!(partial.stderr, json_output.stderr);
     let json: Value = serde_json::from_slice(&json_output.stdout).unwrap();
     assert_eq!(json["incomplete"], true);
@@ -155,7 +155,7 @@ fn search_text_distinguishes_complete_and_incomplete_empty_results() {
 fn search_text_marks_nonempty_partial_coverage_and_preserves_diagnostics() {
     let fixture = Fixture::new();
     fixture.session("sample", None, None, &[("assistant", "needle")]);
-    let partial = fixture.run(&["--claude"], 1);
+    let partial = fixture.run(&["--agent=claude"], 1);
     assert_eq!(
         String::from_utf8(partial.stdout).unwrap(),
         concat!(
@@ -163,7 +163,7 @@ fn search_text_marks_nonempty_partial_coverage_and_preserves_diagnostics() {
             "Occurrences: 1 | Score: 3\n  [assistant/message] needle\n",
         )
     );
-    let json_output = fixture.run(&["--claude", "--format", "json"], 1);
+    let json_output = fixture.run(&["--agent=claude", "--format", "json"], 1);
     assert_eq!(partial.stderr, json_output.stderr);
     let json: Value = serde_json::from_slice(&json_output.stdout).unwrap();
     assert_eq!(json["incomplete"], true);
@@ -221,9 +221,9 @@ fn search_text_refs_only_prints_one_ref_per_line() {
     assert_eq!(fixture.run(&["--refs-only"], 0).stdout, output.stdout);
     let capped = fixture.run(&["-l", "--max-results", "1"], 0);
     assert_eq!(capped.stdout, b"codex:z-first\n");
-    let partial = fixture.run(&["-l", "--claude"], 1);
+    let partial = fixture.run(&["-l", "--agent=claude"], 1);
     assert_eq!(partial.stdout, output.stdout);
-    assert_eq!(partial.stderr, fixture.run(&["--claude"], 1).stderr);
+    assert_eq!(partial.stderr, fixture.run(&["--agent=claude"], 1).stderr);
     assert_ne!(partial.stderr, b"");
 }
 

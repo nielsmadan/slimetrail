@@ -69,7 +69,7 @@ impl Fixture {
     }
     fn occurrences(&self, args: &[&str]) -> u64 {
         let value = self.json(
-            &[&["search"], args, &["--codex", "--scope", "all"]].concat(),
+            &[&["search"], args, &["--agent=codex", "--scope", "all"]].concat(),
             0,
         );
         value["data"]["results"][0]["matches"].as_u64().unwrap_or(0)
@@ -80,7 +80,10 @@ impl Fixture {
 fn search_complete_empty_partial_and_fatal_envelopes() {
     let fixture = Fixture::new();
     fixture.write("Unicode café 🐌 and a.b");
-    let complete = fixture.json(&["search", "A.B", "-i", "--codex", "--scope", "all"], 0);
+    let complete = fixture.json(
+        &["search", "A.B", "-i", "--agent=codex", "--scope", "all"],
+        0,
+    );
     assert_eq!(complete["incomplete"], false);
     assert_eq!(complete["diagnostics"].as_array().unwrap().len(), 1);
     assert_eq!(complete["diagnostics"][0]["code"], "search_coverage");
@@ -90,10 +93,17 @@ fn search_complete_empty_partial_and_fatal_envelopes() {
         complete["data"]["results"][0]["first_ts"],
         "2026-10-25T00:30:00Z"
     );
-    let empty = fixture.json(&["search", "missing", "--codex", "--scope", "all"], 0);
+    let empty = fixture.json(&["search", "missing", "--agent=codex", "--scope", "all"], 0);
     assert_eq!(empty["data"]["results"], json!([]));
     let partial = fixture.json(
-        &["search", "café", "--codex", "--claude", "--scope", "all"],
+        &[
+            "search",
+            "café",
+            "--agent=codex",
+            "--agent=claude",
+            "--scope",
+            "all",
+        ],
         1,
     );
     assert_eq!(partial["incomplete"], true);
@@ -102,9 +112,9 @@ fn search_complete_empty_partial_and_fatal_envelopes() {
         partial["diagnostics"].as_array().unwrap().as_slice(),
         &[] as &[Value]
     );
-    let unavailable = fixture.json(&["search", "x", "--claude", "--scope", "all"], 1);
+    let unavailable = fixture.json(&["search", "x", "--agent=claude", "--scope", "all"], 1);
     assert_eq!(unavailable["data"]["results"], json!([]));
-    let fatal = fixture.json(&["search", "(", "--regex", "--codex"], 2);
+    let fatal = fixture.json(&["search", "(", "--regex", "--agent=codex"], 2);
     assert_eq!(fatal["data"], Value::Null);
     assert_eq!(fatal["diagnostics"][0]["code"], "fatal");
     let absent = fixture.json(&["read", "codex:absent"], 2);
@@ -189,13 +199,13 @@ fn text_read_reports_scalar_continuation_without_changing_transcript() {
 fn incremental_index_reports_reuse_and_change() {
     let fixture = Fixture::new();
     fixture.write("needle");
-    let first = fixture.json(&["index", "--codex"], 0);
+    let first = fixture.json(&["index", "--agent=codex"], 0);
     assert_eq!(first["data"]["reparsed"], 1);
-    let repeated = fixture.json(&["index", "--codex"], 0);
+    let repeated = fixture.json(&["index", "--agent=codex"], 0);
     assert_eq!(repeated["data"]["reparsed"], 0);
     assert_eq!(repeated["data"]["reused"], 1);
     fixture.write("changed needle text");
-    let changed = fixture.json(&["index", "--codex"], 0);
+    let changed = fixture.json(&["index", "--agent=codex"], 0);
     assert_eq!(changed["data"]["reparsed"], 1);
 }
 
@@ -225,7 +235,7 @@ fn help_selection_scope_and_environment_are_honored() {
         .env("AGENT_HARNESS", "codex")
         .args([
             "sessions",
-            "--current",
+            "--agent=current",
             "--scope",
             "all",
             "--format",
@@ -238,18 +248,11 @@ fn help_selection_scope_and_environment_are_honored() {
         serde_json::from_slice::<Value>(&output.stdout).unwrap()["data"]["count"],
         1
     );
-    let invalid = fixture.json(&["sessions", "--current"], 2);
-    assert!(
-        invalid["diagnostics"][0]["message"]
-            .as_str()
-            .unwrap()
-            .contains("AGENT_HARNESS")
-    );
     let target = fixture.root().join("work/app");
     let current = fixture.json(
         &[
             "sessions",
-            "--codex",
+            "--agent=codex",
             "--scope",
             "current",
             "--cwd",
@@ -261,7 +264,7 @@ fn help_selection_scope_and_environment_are_honored() {
     let expanded = fixture.json(
         &[
             "sessions",
-            "--codex",
+            "--agent=codex",
             "--scope",
             "current",
             "--cwd",
@@ -272,14 +275,19 @@ fn help_selection_scope_and_environment_are_honored() {
     assert_eq!(expanded["data"]["count"], 1);
     let sibling = fixture.root().join("work/other");
     let siblings = fixture.json(
-        &["sessions", "--codex", "--cwd", sibling.to_str().unwrap()],
+        &[
+            "sessions",
+            "--agent=codex",
+            "--cwd",
+            sibling.to_str().unwrap(),
+        ],
         0,
     );
     assert_eq!(siblings["data"]["count"], 1);
     let mismatch = fixture.json(
         &[
             "sessions",
-            "--codex",
+            "--agent=codex",
             "--scope",
             "current",
             "--cwd",
@@ -290,6 +298,34 @@ fn help_selection_scope_and_environment_are_honored() {
     assert_eq!(mismatch["data"]["count"], 0);
     let default_all = fixture.json(&["sessions", "--scope", "all"], 1);
     assert_eq!(default_all["data"]["count"], 1);
+}
+
+#[test]
+fn agent_current_rejects_a_missing_or_unknown_harness() {
+    let fixture = Fixture::new();
+    fixture.write("needle");
+    let invalid = fixture.json(&["sessions", "--agent=current"], 2);
+    assert!(
+        invalid["diagnostics"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("--agent current requires AGENT_HARNESS")
+    );
+    let output = fixture
+        .command()
+        .env("AGENT_HARNESS", "vim")
+        .args(["--format", "json", "sessions", "--agent=current"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let unknown: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(unknown["data"], Value::Null);
+    assert!(
+        unknown["diagnostics"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("AGENT_HARNESS must name one of claude, codex, cursor, devin, droid, pi")
+    );
 }
 
 #[test]
@@ -308,8 +344,8 @@ fn agent_selectors_are_additive_and_all_takes_precedence() {
         .args([
             "search",
             "needle",
-            "--current",
-            "--claude",
+            "--agent=current",
+            "--agent=claude",
             "--scope",
             "all",
             "--format",
@@ -335,7 +371,14 @@ fn agent_selectors_are_additive_and_all_takes_precedence() {
         std::collections::BTreeSet::from(["claude:claude-sample", "codex:sample"])
     );
     let all = fixture.json(
-        &["search", "needle", "--all", "--codex", "--scope", "all"],
+        &[
+            "search",
+            "needle",
+            "--agent=all",
+            "--agent=codex",
+            "--scope",
+            "all",
+        ],
         1,
     );
     assert_eq!(
@@ -343,7 +386,7 @@ fn agent_selectors_are_additive_and_all_takes_precedence() {
         json!(["claude", "codex", "cursor", "devin", "droid", "pi"])
     );
     assert_eq!(all["data"]["count"], 2);
-    let invalid = fixture.json(&["sessions", "--all", "--current"], 2);
+    let invalid = fixture.json(&["sessions", "--agent=all", "--agent=current"], 2);
     assert_eq!(invalid["data"], Value::Null);
     assert!(
         invalid["diagnostics"][0]["message"]
@@ -357,8 +400,8 @@ fn agent_selectors_are_additive_and_all_takes_precedence() {
         .args([
             "search",
             "needle",
-            "--all",
-            "--current",
+            "--agent=all",
+            "--agent=current",
             "--scope",
             "all",
             "--format",
@@ -370,6 +413,111 @@ fn agent_selectors_are_additive_and_all_takes_precedence() {
     let selected: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(selected["data"]["agents"], all["data"]["agents"]);
     assert_eq!(selected["data"]["count"], 2);
+    let listed = fixture.json(
+        &[
+            "search",
+            "needle",
+            "--agent",
+            "claude,codex",
+            "--scope",
+            "all",
+        ],
+        0,
+    );
+    assert_eq!(listed["data"]["agents"], json!(["claude", "codex"]));
+    assert_eq!(listed["data"]["count"], 2);
+}
+
+fn siblings_hint(result: &Value) -> Option<String> {
+    result["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["code"] == "siblings_scope")
+        .map(|d| d["message"].as_str().unwrap().to_owned())
+}
+
+#[test]
+fn empty_siblings_results_point_to_scope_all() {
+    let fixture = Fixture::new();
+    fixture.write("needle");
+    let at = |cwd: &str, args: &[&str]| {
+        let cwd = fixture.root().join(cwd);
+        fixture.json(
+            &[args, &["--agent=codex", "--cwd", cwd.to_str().unwrap()][..]].concat(),
+            0,
+        )
+    };
+    let elsewhere = format!(
+        "Only sessions started directly under {} were included; pass `--scope all` to include every directory",
+        fixture.root().join("elsewhere").display()
+    );
+    let missed = at("elsewhere/dir", &["search", "needle"]);
+    assert_eq!(missed["data"]["count"], 0);
+    assert_eq!(siblings_hint(&missed).unwrap(), elsewhere);
+    let listed = at("elsewhere/dir", &["sessions"]);
+    assert_eq!(listed["data"]["count"], 0);
+    assert_eq!(siblings_hint(&listed).unwrap(), elsewhere);
+    let timeline = at("elsewhere/dir", &["timeline", "--days", "3650"]);
+    assert_eq!(timeline["data"]["sessions"], json!([]));
+    assert_eq!(siblings_hint(&timeline).unwrap(), elsewhere);
+    let empty_app = at("elsewhere/dir", &["search", "needle", "--app", ""]);
+    assert_eq!(siblings_hint(&empty_app).unwrap(), elsewhere);
+    assert_eq!(
+        siblings_hint(&at("/", &["search", "needle"])).unwrap(),
+        "Only sessions started in / were included; pass `--scope all` to include every directory"
+    );
+    let sibling = at("work/other", &["search", "needle"]);
+    assert_eq!(sibling["data"]["count"], 1);
+    assert_eq!(siblings_hint(&sibling), None);
+    for args in [
+        &["search", "needle", "--scope", "current"][..],
+        &["search", "needle", "--app", "elsewhere"],
+    ] {
+        let result = at("elsewhere/dir", args);
+        assert_eq!(result["data"]["count"], 0, "{args:?}");
+        assert_eq!(siblings_hint(&result), None, "{args:?}");
+    }
+    let text = fixture
+        .command()
+        .args(["search", "needle", "--agent=codex", "--cwd"])
+        .arg(fixture.root().join("elsewhere/dir"))
+        .output()
+        .unwrap();
+    assert_eq!(text.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&text.stdout), "No matches.\n");
+    assert!(
+        String::from_utf8_lossy(&text.stderr).contains(&format!("siblings_scope: {elsewhere}\n"))
+    );
+}
+
+#[test]
+fn replaced_agent_flags_name_their_replacement() {
+    let fixture = Fixture::new();
+    fixture.write("--codex");
+    for (flag, replacement) in [
+        ("--codex", "'--codex' was replaced by '--agent codex'"),
+        (
+            "--all",
+            "'--all' was replaced by '--agent all'; to include every directory, use '--scope all'",
+        ),
+        ("--current", "'--current' was replaced by '--agent current'"),
+    ] {
+        let output = fixture.run(&["search", "needle", flag]);
+        assert_eq!(output.status.code(), Some(2), "{flag}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(replacement),
+            "{flag}"
+        );
+    }
+    let literal = fixture.json(
+        &["search", "--agent=codex", "--scope", "all", "--", "--codex"],
+        0,
+    );
+    assert_eq!(literal["data"]["count"], 1);
+    let help = fixture.run(&["search", "--help", "--codex"]);
+    assert_eq!(help.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&help.stdout).contains("Usage: slimetrail search"));
 }
 
 #[test]
@@ -377,6 +525,7 @@ fn removed_opencode_selectors_fail_before_writing_config_or_index() {
     let fixture = Fixture::new();
     for (args, message) in [
         (["sessions", "--opencode"], "unexpected argument"),
+        (["sessions", "--agent=opencode"], "invalid value 'opencode'"),
         (["read", "opencode:sample"], "unknown agent"),
         (["entries", "opencode:sample"], "unknown agent"),
     ] {
@@ -394,7 +543,7 @@ fn removed_opencode_selectors_fail_before_writing_config_or_index() {
         .env("SLIMETRAIL_CONFIG", &config)
         .args([
             "index",
-            "--current",
+            "--agent=current",
             "--coverage",
             "full",
             "--format",
@@ -409,7 +558,7 @@ fn removed_opencode_selectors_fail_before_writing_config_or_index() {
     assert_eq!(envelope["diagnostics"][0]["code"], "fatal");
     assert_eq!(
         envelope["diagnostics"][0]["message"],
-        "invalid argument: AGENT_HARNESS must name claude, codex, cursor, devin, droid, or pi"
+        "invalid argument: AGENT_HARNESS must name one of claude, codex, cursor, devin, droid, pi"
     );
     assert_eq!(fs::read_to_string(config).unwrap(), existing);
     assert!(!fixture.root().join("index").exists());
@@ -419,14 +568,14 @@ fn removed_opencode_selectors_fail_before_writing_config_or_index() {
 fn literal_regex_case_and_kind_options_reach_api() {
     let fixture = Fixture::new();
     fixture.write("a.b NEEDLE");
-    let literal = fixture.json(&["search", "a.b", "--codex", "--scope", "all"], 0);
+    let literal = fixture.json(&["search", "a.b", "--agent=codex", "--scope", "all"], 0);
     assert_eq!(literal["data"]["count"], 1);
     let sensitive = fixture.json(
         &[
             "search",
             "needle",
             "--case-sensitive",
-            "--codex",
+            "--agent=codex",
             "--scope",
             "all",
         ],
@@ -438,7 +587,7 @@ fn literal_regex_case_and_kind_options_reach_api() {
             "search",
             "a.b|reply",
             "--regex",
-            "--codex",
+            "--agent=codex",
             "--scope",
             "all",
         ],
@@ -447,7 +596,13 @@ fn literal_regex_case_and_kind_options_reach_api() {
     assert_eq!(regex["data"]["results"][0]["matches"], 2);
     let tools = fixture.json(
         &[
-            "search", "a.b", "--kind", "tool", "--codex", "--scope", "all",
+            "search",
+            "a.b",
+            "--kind",
+            "tool",
+            "--agent=codex",
+            "--scope",
+            "all",
         ],
         0,
     );
@@ -527,7 +682,15 @@ fn word_query_starting_with_dash_follows_double_dash() {
     let fixture = Fixture::new();
     fixture.write("a -foo b x-foo");
     let value = fixture.json(
-        &["search", "--codex", "--scope", "all", "-w", "--", "-foo"],
+        &[
+            "search",
+            "--agent=codex",
+            "--scope",
+            "all",
+            "-w",
+            "--",
+            "-foo",
+        ],
         0,
     );
     assert_eq!(value["data"]["results"][0]["matches"], 1);
@@ -538,7 +701,10 @@ fn refs_only_with_json_is_invalid_argument() {
     let fixture = Fixture::new();
     fixture.write("needle");
     for flag in ["-l", "--refs-only"] {
-        let value = fixture.json(&["search", "needle", flag, "--codex", "--scope", "all"], 2);
+        let value = fixture.json(
+            &["search", "needle", flag, "--agent=codex", "--scope", "all"],
+            2,
+        );
         assert_eq!(value["data"], Value::Null);
         assert_eq!(value["incomplete"], true);
         assert_eq!(value["diagnostics"][0]["code"], "fatal");
@@ -562,7 +728,7 @@ fn timeline_parses_zones_inclusive_dates_and_rejects_dst_ambiguities() {
             "2026-10-25",
             "--time-zone",
             "Europe/Berlin",
-            "--codex",
+            "--agent=codex",
             "--scope",
             "all",
         ],
@@ -580,7 +746,7 @@ fn timeline_parses_zones_inclusive_dates_and_rejects_dst_ambiguities() {
                 "2026-10-26",
                 "--time-zone",
                 "Europe/Berlin",
-                "--codex",
+                "--agent=codex",
             ],
             2,
         );
@@ -600,7 +766,7 @@ fn timeline_parses_zones_inclusive_dates_and_rejects_dst_ambiguities() {
             "2026-10-25T03:00:00+01:00",
             "--time-zone",
             "Europe/Berlin",
-            "--codex",
+            "--agent=codex",
             "--scope",
             "all",
         ],
@@ -629,7 +795,7 @@ fn timeline_parses_zones_inclusive_dates_and_rejects_dst_ambiguities() {
             "1",
             "--until",
             "2026-10-25T01:00:00Z",
-            "--codex",
+            "--agent=codex",
             "--scope",
             "all",
         ],
@@ -639,7 +805,7 @@ fn timeline_parses_zones_inclusive_dates_and_rejects_dst_ambiguities() {
     let mut command = fixture.command();
     let output = command
         .env("TZ", "Invalid/Zone")
-        .args(["sessions", "--codex", "--time-zone", "UTC"])
+        .args(["sessions", "--agent=codex", "--time-zone", "UTC"])
         .output()
         .unwrap();
     assert!(output.status.success());
@@ -652,7 +818,7 @@ fn fatal_index_errors_are_json_and_stderr_without_transcript() {
     fs::write(fixture.root().join("index"), "blocking file").unwrap();
     let output = fixture
         .command()
-        .args(["sessions", "--codex", "--format", "json"])
+        .args(["sessions", "--agent=codex", "--format", "json"])
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(2));
@@ -678,7 +844,7 @@ fn fatal_index_errors_are_json_and_stderr_without_transcript() {
 fn post_read_timestamp_errors_keep_private_text_out_of_diagnostics() {
     let fixture = Fixture::new();
     fixture.write("private synthetic marker");
-    fixture.json(&["index", "--codex"], 0);
+    fixture.json(&["index", "--agent=codex"], 0);
     let db = rusqlite::Connection::open(
         fixture
             .root()
@@ -739,7 +905,7 @@ fn default_index_uses_xdg_data_home_and_explicit_index_wins() {
         .env("CODEX_HOME", fixture.root().join("codex"))
         .env("XDG_DATA_HOME", fixture.root().join("data"))
         .env("TZ", "UTC")
-        .args(["index", "--codex"])
+        .args(["index", "--agent=codex"])
         .output()
         .unwrap();
     assert!(
@@ -748,7 +914,7 @@ fn default_index_uses_xdg_data_home_and_explicit_index_wins() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(fixture.root().join("data/slimetrail").is_dir());
-    fixture.json(&["index", "--codex"], 0);
+    fixture.json(&["index", "--agent=codex"], 0);
     assert!(fixture.root().join("index").is_dir());
 }
 
@@ -788,10 +954,16 @@ fn unavailable_unselected_root_allows_healthy_selection_and_identifies_partial_s
             .env("SESSION_TRACKER_PROJECTS_DIR", blocked.join("projects"))
             .env("PI_SESSIONS_DIR", &pi)
             .args([
-                "search", "needle", "--pi", "--scope", "all", "--format", "json",
+                "search",
+                "needle",
+                "--agent=pi",
+                "--scope",
+                "all",
+                "--format",
+                "json",
             ]);
         if mixed {
-            command.arg("--claude");
+            command.arg("--agent=claude");
         }
         command.output().unwrap()
     };
@@ -882,14 +1054,14 @@ fn codes(value: &Value) -> Vec<&str> {
 }
 
 fn search_args(query: &str) -> Vec<&str> {
-    vec!["search", query, "--codex", "--scope", "all"]
+    vec!["search", query, "--agent=codex", "--scope", "all"]
 }
 
 #[test]
 fn coverage_flag_rebuilds_search_documents_without_reparsing() {
     let fixture = Fixture::new();
     tool_session(&fixture);
-    let built = fixture.json(&["index", "--codex"], 0);
+    let built = fixture.json(&["index", "--agent=codex"], 0);
     assert_eq!(built["data"]["reparsed"], 1);
     let compact = fixture.json(&search_args("early-literal"), 0);
     assert_eq!(compact["data"]["count"], 0);
@@ -903,7 +1075,7 @@ fn coverage_flag_rebuilds_search_documents_without_reparsing() {
         fixture.json(&search_args("pondered"), 0)["data"]["count"],
         0
     );
-    let rebuilt = fixture.json(&["index", "--codex", "--coverage", "full"], 0);
+    let rebuilt = fixture.json(&["index", "--agent=codex", "--coverage", "full"], 0);
     assert_eq!(rebuilt["data"]["reparsed"], 0);
     assert_eq!(rebuilt["data"]["reused"], 1);
     assert_eq!(
@@ -916,7 +1088,7 @@ fn coverage_flag_rebuilds_search_documents_without_reparsing() {
         assert_eq!(full["data"]["count"], 1, "{query}");
         assert_eq!(full["diagnostics"], json!([]));
     }
-    let back = fixture.json(&["index", "--codex", "--coverage", "compact"], 0);
+    let back = fixture.json(&["index", "--agent=codex", "--coverage", "compact"], 0);
     assert_eq!(back["data"]["reparsed"], 0);
     assert_eq!(index_settings(&fixture), ("compact".into(), None));
     let chosen = fixture.json(&search_args("early-literal"), 0);
@@ -932,7 +1104,7 @@ fn coverage_flag_repairs_an_invalid_config_and_writes_through_a_symlink() {
     fs::create_dir_all(config.parent().unwrap()).unwrap();
     fs::write(&config, "coverage = \"everything\"\n").unwrap();
     fixture.json(&search_args("early-literal"), 2);
-    fixture.json(&["index", "--codex", "--coverage", "full"], 0);
+    fixture.json(&["index", "--agent=codex", "--coverage", "full"], 0);
     assert_eq!(
         fs::read_to_string(&config).unwrap(),
         "coverage = \"full\"\n"
@@ -941,7 +1113,7 @@ fn coverage_flag_repairs_an_invalid_config_and_writes_through_a_symlink() {
     fs::create_dir_all(target.parent().unwrap()).unwrap();
     fs::rename(&config, &target).unwrap();
     std::os::unix::fs::symlink(&target, &config).unwrap();
-    fixture.json(&["index", "--codex", "--coverage", "compact"], 0);
+    fixture.json(&["index", "--agent=codex", "--coverage", "compact"], 0);
     assert!(
         fs::symlink_metadata(&config)
             .unwrap()
@@ -958,7 +1130,7 @@ fn coverage_flag_repairs_an_invalid_config_and_writes_through_a_symlink() {
 fn config_mismatch_is_noted_by_queries_and_reconciled_only_by_index() {
     let fixture = Fixture::new();
     tool_session(&fixture);
-    fixture.json(&["index", "--codex"], 0);
+    fixture.json(&["index", "--agent=codex"], 0);
     let config = fixture.root().join("elsewhere/custom.toml");
     fs::create_dir_all(config.parent().unwrap()).unwrap();
     fs::write(&config, "coverage = \"full\"\n").unwrap();
@@ -981,7 +1153,7 @@ fn config_mismatch_is_noted_by_queries_and_reconciled_only_by_index() {
     assert!(message.contains("config asks for full"), "{message}");
     assert!(message.contains("run `slimetrail index`"), "{message}");
     assert_eq!(index_settings(&fixture), ("compact".into(), None));
-    assert_eq!(run(&["index", "--codex"], 0)["data"]["reparsed"], 0);
+    assert_eq!(run(&["index", "--agent=codex"], 0)["data"]["reparsed"], 0);
     assert_eq!(index_settings(&fixture), ("full".into(), None));
     let full = run(&search_args("early-literal"), 0);
     assert_eq!(full["data"]["count"], 1);
@@ -1003,7 +1175,7 @@ fn config_mismatch_is_noted_by_queries_and_reconciled_only_by_index() {
 fn interrupted_coverage_rebuild_keeps_queries_stale_until_index_completes_it() {
     let fixture = Fixture::new();
     tool_session(&fixture);
-    fixture.json(&["index", "--codex"], 0);
+    fixture.json(&["index", "--agent=codex"], 0);
     let db = rusqlite::Connection::open(
         fixture
             .root()
@@ -1020,14 +1192,14 @@ fn interrupted_coverage_rebuild_keeps_queries_stale_until_index_completes_it() {
         codes(&stale),
         ["coverage_rebuild_pending", "search_coverage"]
     );
-    let listed = fixture.json(&["sessions", "--codex", "--scope", "all"], 1);
+    let listed = fixture.json(&["sessions", "--agent=codex", "--scope", "all"], 1);
     assert_eq!(codes(&listed), ["coverage_rebuild_pending"]);
     assert_eq!(
         index_settings(&fixture),
         ("compact".into(), Some("full".into()))
     );
     assert_eq!(
-        fixture.json(&["index", "--codex"], 0)["data"]["reparsed"],
+        fixture.json(&["index", "--agent=codex"], 0)["data"]["reparsed"],
         0
     );
     assert_eq!(index_settings(&fixture), ("compact".into(), None));
@@ -1127,7 +1299,7 @@ fn non_interactive_over_limit_queries_return_index_required_shapes() {
         let output = fixture
             .command()
             .env("SLIMETRAIL_TEST_BUILD_LIMIT_MS", "0")
-            .args(["--format", "json", "--codex", "--scope", "all"])
+            .args(["--format", "json", "--agent=codex", "--scope", "all"])
             .args(args)
             .output()
             .unwrap();
@@ -1171,13 +1343,53 @@ fn non_interactive_over_limit_queries_return_index_required_shapes() {
 
 #[cfg(feature = "test-hooks")]
 #[test]
+fn siblings_hint_is_left_out_when_an_agent_is_gated() {
+    let fixture = Fixture::new();
+    let projects = fixture.root().join(".claude/projects/app");
+    fs::create_dir_all(&projects).unwrap();
+    fs::write(
+        projects.join("claude.jsonl"),
+        json!({"type":"user","sessionId":"claude-sample","uuid":"u1","cwd":fixture.root().join("work/app"),"message":{"content":"needle"}}).to_string() + "\n",
+    )
+    .unwrap();
+    fixture.json(&["index", "--agent=claude"], 0);
+    fixture.write("Gated needle");
+    let output = fixture
+        .command()
+        .env("SLIMETRAIL_TEST_BUILD_LIMIT_MS", "0")
+        .args(["--format", "json", "--agent=codex,claude", "--cwd"])
+        .arg(fixture.root().join("elsewhere/dir"))
+        .args(["search", "needle"])
+        .output()
+        .unwrap();
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        (value["incomplete"].clone(), value["data"]["count"].clone()),
+        (json!(true), json!(0))
+    );
+    let codes = value["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| (d["code"].as_str().unwrap(), d["agent"].as_str()))
+        .collect::<Vec<_>>();
+    assert!(
+        codes.contains(&("index_required", Some("codex"))),
+        "{value}"
+    );
+    assert!(codes.contains(&("search_coverage", None)), "{value}");
+    assert_eq!(siblings_hint(&value), None);
+}
+
+#[cfg(feature = "test-hooks")]
+#[test]
 fn index_command_builds_regardless_of_the_estimate() {
     let fixture = Fixture::new();
     fixture.write("Gated needle");
     let index = fixture
         .command()
         .env("SLIMETRAIL_TEST_BUILD_LIMIT_MS", "0")
-        .args(["--format", "json", "--codex", "index"])
+        .args(["--format", "json", "--agent=codex", "index"])
         .output()
         .unwrap();
     assert_eq!(index.status.code(), Some(0));
@@ -1187,7 +1399,13 @@ fn index_command_builds_regardless_of_the_estimate() {
         .command()
         .env("SLIMETRAIL_TEST_BUILD_LIMIT_MS", "0")
         .args([
-            "--format", "json", "--codex", "--scope", "all", "search", "needle",
+            "--format",
+            "json",
+            "--agent=codex",
+            "--scope",
+            "all",
+            "search",
+            "needle",
         ])
         .output()
         .unwrap();
@@ -1206,7 +1424,7 @@ fn index_required_names_the_index_coverage_when_config_differs() {
         projects.join("claude.jsonl"),
         json!({"type":"user","sessionId":"claude-sample","uuid":"u1","cwd":fixture.root().join("work/app"),"message":{"content":"needle"}}).to_string() + "\n",
     ).unwrap();
-    fixture.json(&["--claude", "index"], 0);
+    fixture.json(&["--agent=claude", "index"], 0);
     fixture.write("Gated needle");
     let config = fixture.root().join("config.toml");
     fs::write(&config, "coverage = \"full\"\n").unwrap();
@@ -1215,7 +1433,13 @@ fn index_required_names_the_index_coverage_when_config_differs() {
         .env("SLIMETRAIL_TEST_BUILD_LIMIT_MS", "0")
         .env("SLIMETRAIL_CONFIG", &config)
         .args([
-            "--format", "json", "--codex", "--scope", "all", "search", "needle",
+            "--format",
+            "json",
+            "--agent=codex",
+            "--scope",
+            "all",
+            "search",
+            "needle",
         ])
         .output()
         .unwrap();
@@ -1231,7 +1455,7 @@ fn index_required_names_the_index_coverage_when_config_differs() {
 fn non_interactive_stale_entries_stream_once_with_index_required() {
     let fixture = Fixture::new();
     fixture.write("Published text");
-    fixture.json(&["--codex", "index"], 0);
+    fixture.json(&["--agent=codex", "index"], 0);
     fixture.write("Changed text that is not indexed yet");
     let output = fixture
         .command()

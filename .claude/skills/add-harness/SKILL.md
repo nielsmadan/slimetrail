@@ -28,7 +28,7 @@ mkdir -m 700 -p "$NOTES"
 
 Ask the user (in one message) for anything not already given:
 - Harness name and CLI binary.
-- The agent id: one lowercase word used for `--AGENT`, `AGENT_HARNESS` and the `AGENT:ID` ref prefix. Suggest one.
+- The agent id: one lowercase word used for `--agent AGENT`, `AGENT_HARNESS` and the `AGENT:ID` ref prefix. Suggest one.
 - Whether it is installed and has been used on this machine.
 
 Record the answers and `CLI --version` in `$NOTES/notes.md`.
@@ -101,7 +101,7 @@ grep -rni "six\b\|all six" README.md docs src tests
 
 Touchpoints, all of which a new agent needs:
 - `src/model.rs`: `Agent` variant; `Roots` field(s) for every store path.
-- `src/dto.rs`: `Agent::as_str` (which `Display` uses) and `FromStr`.
+- `src/dto.rs`: `Agent::ALL`, `Agent::as_str` (which `Display` uses) and `FromStr`. `api::selected()`, the CLI's `--agent` values, its `all` list and its `AGENT_HARNESS` error derive from `Agent::ALL`.
 - `src/roots.rs`: root precedence exactly matching the harness's own env overrides.
 - `src/sources/AGENT.rs` plus `registry` and `registry_in` in `src/sources/mod.rs`.
   - JSONL store close to an existing one: add `Agent` arms in `src/sources/jsonl.rs` (`discover` root, `header_record`, `update_metadata`, `normalize`, and `archive_kind` if ringleader can archive it), as Droid and Pi do, and delegate `Source::transcript` and `Source::drifted` to `jsonl::transcript` and `jsonl::drifted` so the live file is checked for stability and grown transcripts resume. Shared line scanning is in `src/sources/jsonl/scan.rs`; Codex's title index is in `src/sources/jsonl/titles.rs`.
@@ -111,10 +111,8 @@ Touchpoints, all of which a new agent needs:
 - Reader contract: set `ParsedSession.recheck` when a diagnostic or value depends on anything outside the session's fingerprinted dependencies (a final line still being written, an unreadable companion file). Without it, an unchanged partial source is reused with its old diagnostics and never reread.
 - `src/index/estimate.rs`: a `calibration` arm with default bytes per millisecond and index-to-source ratio for compact and full. The match is exhaustive, so the build fails without it. Measure them with the benchmark's `--per-agent` mode on the user's store, or borrow the closest existing agent's values and record that in the notes.
 - `scripts/benchmark.py`: `AGENTS`, `roots()` (mirroring `src/roots.rs`) and a synthetic writer in `synthetic()` with reasoning, tool calls and tool results in the agent's record shape, plus a case in `scripts/test_benchmark_generator.py`.
-- `src/api.rs`: `selected()` default set.
 - `src/index/lock.rs`: a root that is a file (a database or index file) joins the file-root list in the index-overlap check. Search for the template's root field name, such as `devin_sessions_db`, and its `Agent::` variant to find the checks and fixtures.
 - `src/timeline.rs`: `excluded_child` decides whether the new agent's child sessions are dropped from timeline spans.
-- `src/cli.rs`: selector flag, `--current` help text, `AGENT_HARNESS` error message, the `filter` list.
 - `src/index/schema.rs`: decide whether parser changes require an index version bump (see architecture.md "Index storage and search"). Agents are stored by name, so a new `Agent` variant can go in alphabetical order; a new `Roots` field changes the namespace hash, which isolates old cached rows without a bump.
 - Tests: every `for agent in [...]` list and root-default assertion the grep found; a synthetic `tests/fixtures/jsonl/AGENT.jsonl` (or database fixture) built from the observed skeleton; a golden; a test per probe feature (child session, fork, compaction, automation, title precedence, malformed record, missing store → incomplete).
 - Goldens: hand-write the expected entries for a new reader and review them against the format mapping. `tests/fixtures/query/generate.py` generates `reference.golden.json` for agents with a check-agent-logs reference reader. Record the coverage in `docs/compatibility.md`.
@@ -127,12 +125,12 @@ Touchpoints, all of which a new agent needs:
    ```bash
    timeout 900 just build
    mkdir -m 700 -p .local/smoke-index
-   ./target/release/slimetrail index --AGENT --index-dir .local/smoke-index --format json > "$NOTES/smoke-index.json"; echo "exit $?"
-   ./target/release/slimetrail sessions --AGENT --scope all --index-dir .local/smoke-index --format json > "$NOTES/smoke-sessions.json"; echo "exit $?"
-   ./target/release/slimetrail search SLIMEPROBE --AGENT --scope all --index-dir .local/smoke-index
+   ./target/release/slimetrail index --agent AGENT --index-dir .local/smoke-index --format json > "$NOTES/smoke-index.json"; echo "exit $?"
+   ./target/release/slimetrail sessions --agent AGENT --scope all --index-dir .local/smoke-index --format json > "$NOTES/smoke-sessions.json"; echo "exit $?"
+   ./target/release/slimetrail search SLIMEPROBE --agent AGENT --scope all --index-dir .local/smoke-index
    ```
    Build with `index` first: a query in JSON mode builds inline only what its estimate says fits in 20 s, so on a larger store it exits 1 with `index_required` instead of indexing. Every exit must be 0 (1 means incomplete — read the diagnostics). Every probe marker must be found in the expected session, `read AGENT:ID --mode log` of each probe session must show the features from the notes, subagent/injected content must be automated, and a timeline over the probe window must give plausible spans.
-3. Confirm the other readers still refresh. Run the release build's `index` with the new agent and a fast subset, such as `--pi --devin`, against the same throwaway index. Use synthetic stores for an all-agent cold build. `docs/performance.md` records per-agent cold builds of one large real corpus summing to about 12 minutes compact and 32 minutes full.
+3. Confirm the other readers still refresh. Run the release build's `index` with the new agent and a fast subset, such as `--agent pi,devin`, against the same throwaway index. Use synthetic stores for an all-agent cold build. `docs/performance.md` records per-agent cold builds of one large real corpus summing to about 12 minutes compact and 32 minutes full.
 4. Prove the key tests bite: mutate the reader (disable compaction recovery, disable de-duplication, drop the automation flag), confirm with grep that each edit landed, and check that a test fails for each; restore the file.
 5. Remove `.local/smoke-index`. Leave `$NOTES` for the user, and list the probe sessions left in the harness's store.
 
@@ -151,7 +149,7 @@ Actions:
 6. Implement in a dedicated module if the shape differs from the JSONL readers, with a test per probe feature and docs updated.
 7. `just check` passes; the smoke search finds every probe marker in the expected session.
 
-Result: `slimetrail search X --gemini` works, and `docs/compatibility.md` documents its boundaries.
+Result: `slimetrail search X --agent gemini` works, and `docs/compatibility.md` documents its boundaries.
 
 ### Example: harness already in heavy use
 

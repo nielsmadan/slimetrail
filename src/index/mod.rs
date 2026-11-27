@@ -304,11 +304,14 @@ impl IndexSession {
     }
 }
 
+pub(crate) const REFRESH_IN_PROGRESS: &str = "refresh_in_progress";
+pub(crate) const COVERAGE_REBUILD_PENDING: &str = "coverage_rebuild_pending";
+
 fn refresh_in_progress() -> Diagnostic {
     Diagnostic {
         agent: None,
         source: None,
-        code: "refresh_in_progress".into(),
+        code: REFRESH_IN_PROGRESS.into(),
         message: "Another slimetrail process is refreshing the index; results come from the last published index".into(),
     }
 }
@@ -317,7 +320,7 @@ fn rebuild_pending() -> Diagnostic {
     Diagnostic {
         agent: None,
         source: None,
-        code: "coverage_rebuild_pending".into(),
+        code: COVERAGE_REBUILD_PENDING.into(),
         message: "A search coverage rebuild is unfinished; search results may be missing matches until `slimetrail index` completes it".into(),
     }
 }

@@ -127,6 +127,27 @@ class AggregateIndexTests(unittest.TestCase):
             self.assertEqual(dimensions["index_bytes"], path.stat().st_size)
 
 
+class AgentSelectionTests(unittest.TestCase):
+    def test_default_selection_names_the_chosen_agents(self):
+        self.assertEqual(
+            benchmark.with_agents(["index"], ["claude", "pi"]),
+            ["index", "--agent=claude,pi"],
+        )
+
+    def test_command_with_its_own_agent_keeps_it(self):
+        for command in (
+            ["index", "--agent=codex"],
+            ["index", "--agent", "codex"],
+        ):
+            self.assertEqual(benchmark.with_agents(command, ["claude", "pi"]), command)
+
+    def test_selection_goes_before_a_literal_query(self):
+        self.assertEqual(
+            benchmark.with_agents(["search", "--", "--agent=pi"], ["claude"]),
+            ["search", "--agent=claude", "--", "--agent=pi"],
+        )
+
+
 class PerAgentTests(unittest.TestCase):
     def run_agent(self, invoke):
         emitted = []
@@ -176,6 +197,16 @@ class PerAgentTests(unittest.TestCase):
                 }
             ],
         )
+
+    def test_index_command_selects_only_its_agent(self):
+        calls = []
+
+        def invoke(binary, index, env, args, timeout, deadline):
+            calls.append(args)
+            return {"seconds": 1, "exit": 0, "diagnostic_counts": {}}
+
+        self.run_agent(invoke)
+        self.assertEqual(calls, [["index", "--agent=pi"]])
 
     def test_fatal_exit_is_recorded_then_raised(self):
         result = {"seconds": 1, "exit": 2, "diagnostic_counts": {"fatal": 1}}

@@ -89,7 +89,7 @@ fn vscode_and_cli_sources_are_interactive_while_exec_and_subagents_stay_automate
         )
         .unwrap();
     }
-    let listed = fixture.json(&["sessions", "--codex"], 0);
+    let listed = fixture.json(&["sessions", "--agent=codex"], 0);
     assert_eq!(
         refs(&listed),
         ["codex:cli", "codex:exec", "codex:subagent", "codex:vscode"]
@@ -121,12 +121,12 @@ fn set_mtime(path: &Path, mtime: SystemTime) {
 }
 
 fn session_view(fixture: &Fixture) -> (Value, Value, Value, Value) {
-    let mut listed = fixture.json(&["sessions", "--codex"], 0);
+    let mut listed = fixture.json(&["sessions", "--agent=codex"], 0);
     let session = listed["data"]["sessions"][0].take();
     let mut entries = fixture.json(&["entries", "codex:rollout"], 0)["data"].take();
     entries["session"] = without_source(entries["session"].take());
     let found: Value =
-        fixture.json(&["search", "needle-compressed", "--codex"], 0)["data"]["results"]
+        fixture.json(&["search", "needle-compressed", "--agent=codex"], 0)["data"]["results"]
             .as_array()
             .unwrap()
             .iter()
@@ -178,13 +178,13 @@ fn plain_rollout_beside_its_compressed_copy_is_the_session() {
         compress(&rollout("rollout", &json!("cli"), "stale compressed copy")),
     )
     .unwrap();
-    let listed = fixture.json(&["sessions", "--codex"], 0);
+    let listed = fixture.json(&["sessions", "--agent=codex"], 0);
     assert_eq!(listed["data"]["count"], 1);
     assert_eq!(
         listed["data"]["sessions"][0]["source"],
         plain.to_string_lossy().as_ref()
     );
-    let found = fixture.json(&["search", "stale", "--codex"], 0);
+    let found = fixture.json(&["search", "stale", "--agent=codex"], 0);
     assert_eq!(found["data"]["count"], 0);
 }
 
@@ -197,7 +197,7 @@ fn compressing_and_decompressing_an_indexed_rollout_rereads_it_once_under_its_id
     let packed = plain.with_extension("jsonl.zst");
     fs::write(&plain, needle_rollout()).unwrap();
     set_mtime(&plain, mtime);
-    let first = fixture.json(&["index", "--codex"], 0);
+    let first = fixture.json(&["index", "--agent=codex"], 0);
     assert_eq!(first["data"]["reparsed"], 1);
     let (original, entries, _, _) = session_view(&fixture);
     for (from, to, contents) in [
@@ -207,10 +207,10 @@ fn compressing_and_decompressing_an_indexed_rollout_rereads_it_once_under_its_id
         fs::write(to, contents).unwrap();
         set_mtime(to, mtime);
         fs::remove_file(from).unwrap();
-        let swapped = fixture.json(&["index", "--codex"], 0);
+        let swapped = fixture.json(&["index", "--agent=codex"], 0);
         assert_eq!(swapped["data"]["reparsed"], 1);
         assert_eq!(swapped["data"]["removed"], 1);
-        let again = fixture.json(&["index", "--codex"], 0);
+        let again = fixture.json(&["index", "--agent=codex"], 0);
         assert_eq!(
             (
                 again["data"]["reparsed"].clone(),
@@ -218,7 +218,7 @@ fn compressing_and_decompressing_an_indexed_rollout_rereads_it_once_under_its_id
             ),
             (json!(0), json!(1))
         );
-        let listed = fixture.json(&["sessions", "--codex"], 0);
+        let listed = fixture.json(&["sessions", "--agent=codex"], 0);
         assert_eq!(listed["data"]["count"], 1);
         let (session, now, _, _) = session_view(&fixture);
         assert_eq!(session["source"], to.to_string_lossy().as_ref());
@@ -264,7 +264,7 @@ fn corrupt_or_truncated_compressed_rollouts_are_diagnosed_and_partial() {
         &whole[..whole.len() / 2],
     )
     .unwrap();
-    let listed = fixture.json(&["sessions", "--codex"], 1);
+    let listed = fixture.json(&["sessions", "--agent=codex"], 1);
     assert_eq!(listed["incomplete"], true);
     assert_eq!(refs(&listed), ["codex:rollout"]);
     let mut diagnosed: Vec<_> = listed["diagnostics"]
@@ -315,12 +315,12 @@ fn compressed_rollouts_in_both_archives_are_archived_sessions() {
         compress(&rollout("ringleader", &json!("cli"), "needle-ringleader")),
     )
     .unwrap();
-    let listed = fixture.json(&["sessions", "--codex"], 0);
+    let listed = fixture.json(&["sessions", "--agent=codex"], 0);
     assert_eq!(refs(&listed), ["codex:native", "codex:ringleader"]);
     for session in listed["data"]["sessions"].as_array().unwrap() {
         assert_eq!(session["archived"], true);
     }
-    let found = fixture.json(&["search", "needle-ringleader", "--codex"], 0);
+    let found = fixture.json(&["search", "needle-ringleader", "--agent=codex"], 0);
     assert_eq!(found["data"]["results"][0]["ref"], "codex:ringleader");
 }
 
@@ -338,7 +338,7 @@ fn compressed_ringleader_archive_files_are_routed_by_their_decoded_format() {
     )
     .unwrap();
     fs::write(ringleader.join("broken.jsonl.zst"), b"garbage").unwrap();
-    let codex = fixture.json(&["sessions", "--codex"], 1);
+    let codex = fixture.json(&["sessions", "--agent=codex"], 1);
     assert_eq!(codex["data"]["count"], 0);
     let mut diagnosed: Vec<_> = codex["diagnostics"]
         .as_array()
@@ -372,7 +372,7 @@ fn compressed_ringleader_archive_files_are_routed_by_their_decoded_format() {
             ),
         ]
     );
-    let claude = fixture.json(&["sessions", "--claude"], 0);
+    let claude = fixture.json(&["sessions", "--agent=claude"], 0);
     assert_eq!(claude["data"]["count"], 0);
 }
 
@@ -387,6 +387,6 @@ fn compressed_rollout_without_a_header_id_keeps_the_plain_file_id() {
         compress(&headerless),
     )
     .unwrap();
-    let listed = fixture.json(&["sessions", "--codex"], 0);
+    let listed = fixture.json(&["sessions", "--agent=codex"], 0);
     assert_eq!(refs(&listed), ["codex:rollout-unnamed"]);
 }
