@@ -289,10 +289,12 @@ impl IndexSession {
         Ok(())
     }
 
-    fn pin(&self) -> Result<()> {
-        self.connection.execute_batch("BEGIN")?;
-        self.connection
-            .query_row("SELECT count(*) FROM sqlite_schema", [], |_| Ok(()))?;
+    pub(crate) fn pin(&self) -> Result<()> {
+        if self.connection.is_autocommit() {
+            self.connection.execute_batch("BEGIN")?;
+            self.connection
+                .query_row("SELECT count(*) FROM sqlite_schema", [], |_| Ok(()))?;
+        }
         Ok(())
     }
 

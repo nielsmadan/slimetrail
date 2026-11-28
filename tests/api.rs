@@ -5,7 +5,7 @@ mod support;
 use query_support::*;
 use serde_json::{Value, json};
 use slimetrail::*;
-use std::{collections::BTreeSet, fs};
+use std::{collections::BTreeSet, fs, ops::ControlFlow};
 
 #[test]
 fn reference_search_read_and_timeline_goldens() {
@@ -384,4 +384,92 @@ fn thinking_blocks_keep_order_ids_kind_weights_and_read_visibility() {
             "[assistant/meta]\nreason needle\n\n[assistant/message]\nvisible needle\n\n[assistant/meta]\nlater needle\n\n"
         );
     }
+}
+
+#[test]
+fn search_each_streams_hits_and_returns_what_it_delivered_up_to_a_break() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    for (id, text, time) in [
+        ("old", "needle needle needle", "2026-01-01T00:00:00Z"),
+        ("mid", "needle", "2026-02-01T00:00:00Z"),
+        ("new", "needle needle", "2026-03-01T00:00:00Z"),
+    ] {
+        claude(&ctx, id, None, None, &[event("user", text, Some(time))]);
+    }
+    let ids = |hits: &[SearchHit]| {
+        hits.iter()
+            .map(|hit| hit.session.key.id.clone())
+            .collect::<Vec<_>>()
+    };
+    for (sort, order) in [
+        (Sort::Score, ["old", "new", "mid"]),
+        (Sort::Recent, ["new", "mid", "old"]),
+    ] {
+        let mut opt = options("needle");
+        opt.sort = sort;
+        let mut streamed = Vec::new();
+        let all = search_each(&ctx, &opt, &RefreshOptions::QUERY, &mut |hit| {
+            streamed.push(hit.clone());
+            Ok(ControlFlow::Continue(()))
+        })
+        .unwrap()
+        .data
+        .unwrap();
+        assert_eq!(ids(&streamed), order, "{sort:?}");
+        assert_eq!(ids(&all.results), order, "{sort:?}");
+        let mut delivered = Vec::new();
+        let stopped = search_each(&ctx, &opt, &RefreshOptions::QUERY, &mut |hit| {
+            delivered.push(hit.clone());
+            Ok(if delivered.len() == 2 {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            })
+        })
+        .unwrap()
+        .data
+        .unwrap();
+        assert_eq!(ids(&delivered), order[..2], "{sort:?}");
+        assert_eq!(ids(&stopped.results), order[..2], "{sort:?}");
+        assert_eq!(stopped.count, 2);
+    }
+}
+
+#[test]
+fn search_each_reads_one_snapshot_while_another_refresh_lands() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    claude(
+        &ctx,
+        "new",
+        None,
+        None,
+        &[event("user", "needle", Some("2026-03-01T00:00:00Z"))],
+    );
+    let old = claude(
+        &ctx,
+        "old",
+        None,
+        None,
+        &[event("user", "needle", Some("2026-01-01T00:00:00Z"))],
+    );
+    let mut opt = options("needle");
+    opt.sort = Sort::Recent;
+    let mut delivered = Vec::new();
+    search_each(&ctx, &opt, &RefreshOptions::FULL, &mut |hit| {
+        delivered.push(hit.session.key.id.clone());
+        if delivered.len() == 1 {
+            fs::remove_file(&old).unwrap();
+            let removed = refresh(
+                &ctx,
+                &BTreeSet::from([Agent::Claude]),
+                &RefreshOptions::QUERY,
+            )?;
+            assert_eq!(removed.data.unwrap().removed, 1);
+        }
+        Ok(ControlFlow::Continue(()))
+    })
+    .unwrap();
+    assert_eq!(delivered, ["new", "old"]);
 }

@@ -47,6 +47,9 @@ Record hardware/toolchain, binary hash, actual arguments, workload dimensions, s
 
 ## Recorded runs
 
+The 2026-11-28 run is the current search-latency baseline. The 2026-11-24 runs remain the build-cost baselines.
+
+- Streaming search on index v5 compared literal, very common and regex searches against the v3 baseline in each output mode, and timed the all-agent cold build. [2026-11-28 streaming search on index v5, real corpus](runs/2026-11-28-streaming-v5-real.md)
 The 2026-11-24 v3 runs covered seven agents, including OpenCode. They predate separately stored tool-result tails, `secure_delete=FAST` with incremental vacuum, chunked append verification and the removal of OpenCode. The six agents in the 2026-11-16 v2 all-agent runs included OpenCode and predated Devin support.
 
 - V3 measured each of seven real stores under compact and full coverage. These measurements supplied the first-build estimate defaults. [2026-11-24 real per-agent cold builds](runs/2026-11-24-per-agent-real.md)

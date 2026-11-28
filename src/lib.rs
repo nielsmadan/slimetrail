@@ -16,7 +16,7 @@ pub mod sources;
 #[cfg(test)]
 mod testing;
 mod timeline;
-pub use api::{entries, read, refresh, search, sessions, timeline};
+pub use api::{entries, read, refresh, search, search_each, sessions, timeline};
 pub(crate) use sources::{
     AppendState, CachedSource, Discovery, DiscoveryCache, Fingerprint, ParsedSession,
     PrivateSnapshot, RawSession, SourceState,

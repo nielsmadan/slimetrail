@@ -1,6 +1,6 @@
 use crate::{
     CaseMode, Context, Coverage, Diagnostic, Error, Kind, Result, SearchHitWithSnippets,
-    SearchOptions, SearchResultWithSnippets, Sort,
+    SearchOptions, SearchResultWithSnippets, Session, Sort,
     api::{accepts, selected},
     index::{
         Document, IndexSession,
@@ -14,11 +14,10 @@ use std::{
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet},
     convert::Infallible,
-    ops::Range,
+    ops::{ControlFlow, Range},
 };
 
 pub(crate) struct Pattern {
-    pub(crate) case_sensitive: bool,
     matcher: Regex,
     prefilter: Option<Regex>,
 }
@@ -75,7 +74,6 @@ pub(crate) fn pattern(options: &SearchOptions) -> Result<Pattern> {
     let plain = build(&body)?;
     if !options.whole_word {
         return Ok(Pattern {
-            case_sensitive,
             matcher: plain,
             prefilter: None,
         });
@@ -92,7 +90,6 @@ pub(crate) fn pattern(options: &SearchOptions) -> Result<Pattern> {
         ""
     };
     Ok(Pattern {
-        case_sensitive,
         matcher: build(&format!(r"\b{{start-half}}(?:{body}{tail})\b{{end-half}}"))?,
         prefilter: Some(plain),
     })
@@ -173,62 +170,51 @@ impl From<SearchSnippet> for String {
     }
 }
 
+pub(crate) type Emit<'a, Snippet> =
+    dyn FnMut(&SearchHitWithSnippets<Snippet>) -> Result<ControlFlow<()>> + 'a;
+
 pub(crate) fn run<Snippet: From<SearchSnippet>>(
     ctx: &Context,
     index: &IndexSession,
     options: &SearchOptions,
     pattern: &Pattern,
     highlight: bool,
+    emit: &mut Emit<'_, Snippet>,
 ) -> Result<SearchResultWithSnippets<Snippet>> {
-    let mut metadata = BTreeMap::new();
+    let mut sessions = Vec::new();
     index.visit_sessions(&mut |session| {
         if accepts(ctx, &options.filter, &session) {
-            metadata.insert(session.key.reference(), session);
+            sessions.push(session);
         }
         Ok(())
     })?;
-    let mut results = Vec::new();
-    let mut current: Option<SearchHitWithSnippets<Snippet>> = None;
-    let keys: Vec<_> = metadata
-        .values()
-        .map(|session| session.key.clone())
-        .collect();
-    index.documents(
-        &keys,
-        &options.filter.kinds,
-        (!options.regex).then_some((options.query.as_str(), pattern.case_sensitive)),
-        &mut |document| {
-            if current
-                .as_ref()
-                .is_some_and(|hit| hit.session.key != document.session)
-            {
-                retain(&mut results, current.take().unwrap(), options);
-            }
-            if current.is_none() {
-                let Some(session) = metadata.remove(&document.session.reference()) else {
-                    return Ok(());
-                };
-                current = Some(SearchHitWithSnippets {
-                    session,
-                    score: 0,
-                    matches: 0,
-                    by_kind: BTreeMap::new(),
-                    snippets: Vec::new(),
-                });
-            }
-            accumulate(
-                current.as_mut().unwrap(),
-                &document,
-                options,
-                pattern,
-                highlight,
-            );
-            Ok(())
-        },
+    let kinds = &options.filter.kinds;
+    let prefilter = index.prefilter(
+        (!options.regex).then_some(options.query.as_str()),
+        sessions.iter().map(|session| &session.key),
+        kinds,
     )?;
-    if let Some(hit) = current {
-        retain(&mut results, hit, options);
-    }
+    let hydrate = |session: Session| {
+        let key = session.key.clone();
+        let mut hit = SearchHitWithSnippets {
+            session,
+            score: 0,
+            matches: 0,
+            by_kind: BTreeMap::new(),
+            snippets: Vec::new(),
+        };
+        if let Some(documents) = prefilter.documents(&key) {
+            index.session_documents(&key, documents, kinds, &mut |document| {
+                accumulate(&mut hit, &document, options, pattern, highlight);
+                Ok(())
+            })?;
+        }
+        Ok(hit)
+    };
+    let results = match options.sort {
+        Sort::Score => ranked(sessions, options.max_results, hydrate, emit),
+        Sort::Recent => newest_first(sessions, options.max_results, hydrate, emit),
+    }?;
     Ok(SearchResultWithSnippets {
         query: options.query.clone(),
         agents: selected(&options.filter.agents).into_iter().collect(),
@@ -236,6 +222,69 @@ pub(crate) fn run<Snippet: From<SearchSnippet>>(
         count: results.len(),
         results,
     })
+}
+
+fn ranked<Snippet>(
+    sessions: Vec<Session>,
+    max_results: usize,
+    mut hydrate: impl FnMut(Session) -> Result<SearchHitWithSnippets<Snippet>>,
+    emit: &mut Emit<'_, Snippet>,
+) -> Result<Vec<SearchHitWithSnippets<Snippet>>> {
+    let mut best = Vec::new();
+    for session in sessions {
+        insert_ranked(&mut best, hydrate(session)?, Sort::Score, max_results);
+    }
+    let mut results = Vec::new();
+    let _ = deliver(best, &mut results, emit)?;
+    Ok(results)
+}
+
+fn newest_first<Snippet>(
+    mut sessions: Vec<Session>,
+    max_results: usize,
+    mut hydrate: impl FnMut(Session) -> Result<SearchHitWithSnippets<Snippet>>,
+    emit: &mut Emit<'_, Snippet>,
+) -> Result<Vec<SearchHitWithSnippets<Snippet>>> {
+    sessions.sort_by(|left, right| {
+        recency(right)
+            .cmp(&recency(left))
+            .then_with(|| left.key.cmp(&right.key))
+    });
+    let mut results = Vec::new();
+    let mut tied = Vec::new();
+    let mut sessions = sessions.into_iter().peekable();
+    while results.len() < max_results
+        && let Some(session) = sessions.next()
+    {
+        let updated = recency(&session);
+        let remaining = max_results - results.len();
+        insert_ranked(&mut tied, hydrate(session)?, Sort::Recent, remaining);
+        if sessions.peek().is_none_or(|next| recency(next) != updated)
+            && deliver(std::mem::take(&mut tied), &mut results, emit)?.is_break()
+        {
+            break;
+        }
+    }
+    Ok(results)
+}
+
+fn deliver<Snippet>(
+    hits: Vec<SearchHitWithSnippets<Snippet>>,
+    results: &mut Vec<SearchHitWithSnippets<Snippet>>,
+    emit: &mut Emit<'_, Snippet>,
+) -> Result<ControlFlow<()>> {
+    for hit in hits {
+        let flow = emit(&hit)?;
+        results.push(hit);
+        if flow.is_break() {
+            return Ok(flow);
+        }
+    }
+    Ok(ControlFlow::Continue(()))
+}
+
+fn recency(session: &Session) -> i64 {
+    session.updated_at.unwrap_or(0)
 }
 
 pub(crate) fn coverage_notes(
@@ -291,20 +340,21 @@ pub(crate) fn coverage_notes(
         .collect()
 }
 
-fn retain<Snippet>(
-    results: &mut Vec<SearchHitWithSnippets<Snippet>>,
+fn insert_ranked<Snippet>(
+    ranked: &mut Vec<SearchHitWithSnippets<Snippet>>,
     hit: SearchHitWithSnippets<Snippet>,
-    options: &SearchOptions,
+    sort: Sort,
+    limit: usize,
 ) {
     if hit.matches == 0 {
         return;
     }
-    let position = results
-        .binary_search_by(|other| compare(other, &hit, options.sort))
+    let position = ranked
+        .binary_search_by(|other| compare(other, &hit, sort))
         .unwrap_or_else(|i| i);
-    if position < options.max_results {
-        results.insert(position, hit);
-        results.truncate(options.max_results);
+    if position < limit {
+        ranked.insert(position, hit);
+        ranked.truncate(limit);
     }
 }
 
@@ -314,11 +364,7 @@ fn compare<Snippet>(
     sort: Sort,
 ) -> Ordering {
     let score = right.score.cmp(&left.score);
-    let recent = right
-        .session
-        .updated_at
-        .unwrap_or(0)
-        .cmp(&left.session.updated_at.unwrap_or(0));
+    let recent = recency(&right.session).cmp(&recency(&left.session));
     match sort {
         Sort::Score => score.then(recent),
         Sort::Recent => recent.then(score),
@@ -502,6 +548,86 @@ mod tests {
                 "{query} regex={regex}"
             );
         }
+    }
+
+    fn session(id: &str, updated_at: Option<i64>) -> Session {
+        Session {
+            key: crate::SessionKey {
+                agent: crate::Agent::Codex,
+                id: id.into(),
+            },
+            title: None,
+            title_origin: None,
+            source_updated_at: None,
+            cwd: None,
+            branch: None,
+            started_at: None,
+            updated_at,
+            parent: None,
+            source: String::new(),
+            archived: false,
+        }
+    }
+
+    fn streamed(max_results: usize, stop_after: usize) -> (Vec<String>, Vec<String>, Vec<String>) {
+        let scores = BTreeMap::from([("a", 1), ("b", 3), ("c", 0), ("d", 2), ("e", 5), ("f", 4)]);
+        let sessions = vec![
+            session("f", None),
+            session("a", Some(20)),
+            session("b", Some(20)),
+            session("c", Some(30)),
+            session("d", Some(10)),
+            session("e", Some(10)),
+        ];
+        let mut hydrated = Vec::new();
+        let mut emitted = Vec::new();
+        let results = newest_first(
+            sessions,
+            max_results,
+            |session| {
+                hydrated.push(session.key.id.clone());
+                let score = scores[session.key.id.as_str()];
+                Ok(crate::SearchHit {
+                    session,
+                    score,
+                    matches: score,
+                    by_kind: BTreeMap::new(),
+                    snippets: Vec::new(),
+                })
+            },
+            &mut |hit| {
+                emitted.push(hit.session.key.id.clone());
+                Ok(if emitted.len() == stop_after {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                })
+            },
+        )
+        .unwrap();
+        let returned = results.into_iter().map(|hit| hit.session.key.id).collect();
+        (hydrated, emitted, returned)
+    }
+
+    #[test]
+    fn newest_first_orders_ties_by_score_and_stops_after_the_last_needed_group() {
+        let (hydrated, emitted, returned) = streamed(3, usize::MAX);
+        assert_eq!(hydrated, ["c", "a", "b", "d", "e"]);
+        assert_eq!(emitted, ["b", "a", "e"]);
+        assert_eq!(returned, emitted);
+        let (hydrated, emitted, _) = streamed(1, usize::MAX);
+        assert_eq!(hydrated, ["c", "a", "b"]);
+        assert_eq!(emitted, ["b"]);
+        let (_, emitted, _) = streamed(10, usize::MAX);
+        assert_eq!(emitted, ["b", "a", "e", "d", "f"]);
+    }
+
+    #[test]
+    fn newest_first_stops_when_the_consumer_breaks() {
+        let (hydrated, emitted, returned) = streamed(10, 2);
+        assert_eq!(hydrated, ["c", "a", "b"]);
+        assert_eq!(emitted, ["b", "a"]);
+        assert_eq!(returned, emitted);
     }
 
     #[test]

@@ -104,7 +104,7 @@ class AggregateIndexTests(unittest.TestCase):
                 connection.executescript(
                     "CREATE TABLE sessions(id TEXT);"
                     "CREATE TABLE entries(text_tail TEXT, text TEXT);"
-                    "CREATE TABLE search_documents(has_non_ascii INTEGER, has_nul INTEGER);"
+                    "CREATE TABLE search_documents(has_nul INTEGER);"
                     "INSERT INTO entries VALUES('tail', 'head'), ('', 'plain é');"
                 )
             self.assertEqual(benchmark.aggregate_index(index)["entry_bytes"], 16)
@@ -118,7 +118,7 @@ class AggregateIndexTests(unittest.TestCase):
                     "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;"
                     "CREATE TABLE sessions(id TEXT);"
                     "CREATE TABLE entries(text_tail TEXT, text TEXT);"
-                    "CREATE TABLE search_documents(has_non_ascii INTEGER, has_nul INTEGER);"
+                    "CREATE TABLE search_documents(has_nul INTEGER);"
                 )
                 writer.execute("INSERT INTO entries VALUES('', ?)", ("x" * 300_000,))
                 writer.commit()

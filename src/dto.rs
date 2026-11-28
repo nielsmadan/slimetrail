@@ -1,8 +1,8 @@
 use crate::{
     Result,
     model::{
-        Agent, Coverage, Entry, Kind, ReadMode, ReadPage, SearchResultWithSnippets, Session,
-        SessionKey, Sort, TimelineResult, Timestamp,
+        Agent, Coverage, Entry, Kind, ReadMode, ReadPage, SearchHitWithSnippets,
+        SearchResultWithSnippets, Session, SessionKey, Sort, TimelineResult, Timestamp,
     },
 };
 use serde::Serialize;
@@ -172,6 +172,17 @@ impl std::str::FromStr for Coverage {
     }
 }
 
+impl std::str::FromStr for Sort {
+    type Err = crate::Error;
+    fn from_str(value: &str) -> Result<Self> {
+        match value {
+            "score" => Ok(Self::Score),
+            "recent" => Ok(Self::Recent),
+            _ => Err(crate::Error::InvalidArgument("sort is invalid".into())),
+        }
+    }
+}
+
 impl std::str::FromStr for SessionKey {
     type Err = crate::Error;
     fn from_str(value: &str) -> Result<Self> {
@@ -253,16 +264,23 @@ impl<Snippet: Clone> TryFrom<&SearchResultWithSnippets<Snippet>>
             results: result
                 .results
                 .iter()
-                .map(|hit| {
-                    Ok(SearchHitDtoWithSnippets {
-                        session: SessionDto::try_from(&hit.session)?,
-                        score: hit.score,
-                        matches: hit.matches,
-                        by_kind: hit.by_kind.clone(),
-                        snippets: hit.snippets.clone(),
-                    })
-                })
+                .map(SearchHitDtoWithSnippets::try_from)
                 .collect::<Result<_>>()?,
+        })
+    }
+}
+
+impl<Snippet: Clone> TryFrom<&SearchHitWithSnippets<Snippet>>
+    for SearchHitDtoWithSnippets<Snippet>
+{
+    type Error = crate::Error;
+    fn try_from(hit: &SearchHitWithSnippets<Snippet>) -> Result<Self> {
+        Ok(Self {
+            session: SessionDto::try_from(&hit.session)?,
+            score: hit.score,
+            matches: hit.matches,
+            by_kind: hit.by_kind.clone(),
+            snippets: hit.snippets.clone(),
         })
     }
 }

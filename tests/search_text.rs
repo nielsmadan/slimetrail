@@ -37,6 +37,18 @@ impl Fixture {
         }
     }
 
+    fn timed(&self, id: &str, timestamp: &str, text: &str) {
+        let records = [
+            json!({"type":"session_meta","payload":{"id":id}}),
+            json!({"timestamp":timestamp,"type":"response_item","payload":{"type":"message","role":"user","content":text}}),
+        ]
+        .map(|record| record.to_string() + "\n")
+        .concat();
+        let path = self.0.path().join("codex/sessions");
+        let filename = format!("{}.jsonl", fs::read_dir(&path).unwrap().count());
+        fs::write(path.join(filename), records).unwrap();
+    }
+
     fn command(&self) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_slimetrail"));
         command
@@ -48,6 +60,17 @@ impl Fixture {
             .arg(self.0.path().join("index"))
             .args(["search", "needle", "--agent=codex", "--scope", "all"]);
         command
+    }
+
+    fn closed_pipe(&self, args: &[&str]) -> Output {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        self.command()
+            .args(args)
+            .stdout(writer)
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap()
     }
 
     fn run(&self, args: &[&str], code: i32) -> Output {
@@ -72,13 +95,13 @@ fn search_text_groups_ranked_sessions_with_unicode_labels_and_exact_references()
     assert_eq!(
         String::from_utf8(output.stdout).unwrap(),
         concat!(
-            "Returned sessions: 2\n\n",
             "Ref: codex:z-first-long-reference-0123456789\n",
             "Title: needle café 🐌\nCwd: /work/日本語\n",
             "Occurrences: 2 | Score: 8\n",
             "  [title] needle café 🐌\n  [user/message] A needle in café 🐌\n\n",
             "Ref: codex:a-second\nOccurrences: 1 | Score: 3\n",
             "  [assistant/message] needle\n",
+            "\nReturned sessions: 2\n",
         )
     );
     let json: Value =
@@ -110,7 +133,7 @@ fn search_text_respects_result_and_snippet_limits_and_context() {
     let output = fixture.run(&["--max-results", "1", "--max-snippets", "0"], 0);
     assert_eq!(
         String::from_utf8(output.stdout).unwrap(),
-        "Returned sessions: 1\n\nRef: codex:first\nOccurrences: 2 | Score: 6\n"
+        "Ref: codex:first\nOccurrences: 2 | Score: 6\n\nReturned sessions: 1\n"
     );
     let output = fixture.run(
         &[
@@ -126,8 +149,9 @@ fn search_text_respects_result_and_snippet_limits_and_context() {
     assert_eq!(
         String::from_utf8(output.stdout).unwrap(),
         concat!(
-            "Returned sessions: 1\n\nRef: codex:first\nOccurrences: 2 | Score: 6\n",
+            "Ref: codex:first\nOccurrences: 2 | Score: 6\n",
             "  [assistant/message] …🐌needle日…\n",
+            "\nReturned sessions: 1\n",
         )
     );
 }
@@ -159,8 +183,9 @@ fn search_text_marks_nonempty_partial_coverage_and_preserves_diagnostics() {
     assert_eq!(
         String::from_utf8(partial.stdout).unwrap(),
         concat!(
-            "Returned sessions: 1 (search incomplete)\n\nRef: codex:sample\n",
+            "Ref: codex:sample\n",
             "Occurrences: 1 | Score: 3\n  [assistant/message] needle\n",
+            "\nReturned sessions: 1 (search incomplete)\n",
         )
     );
     let json_output = fixture.run(&["--agent=claude", "--format", "json"], 1);
@@ -183,13 +208,13 @@ fn search_text_escapes_terminal_controls_while_json_preserves_source_values() {
     assert_eq!(
         String::from_utf8(output.stdout).unwrap(),
         concat!(
-            "Returned sessions: 1\n\n",
             "Ref: codex:unsafe\\u{1b}[2J\\r\\n\\t\\u{7}\\u{8}\\u{7f}\\u{9b}\\u{202e}\n",
             "Title: café\\u{1b}]0;title\\u{7} needle\n",
             "Cwd: /work/\\r\\n\\u{2066}日本語\n",
             "Occurrences: 2 | Score: 8\n",
             "  [title] café\\u{1b}]0;title\\u{7} needle\n",
             "  [assistant/message] needle\\u{1b}[31m\\u{0}\\u{9b}0m\\u{202e}🐌\n",
+            "\nReturned sessions: 1\n",
         )
     );
     let json: Value =
@@ -249,14 +274,72 @@ fn search_text_refs_only_escapes_terminal_controls_like_the_full_renderer() {
 fn search_text_handles_a_closed_stdout_pipe_quietly() {
     let fixture = Fixture::new();
     fixture.session("sample", None, None, &[("assistant", "needle")]);
-    let mut child = fixture
-        .command()
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    drop(child.stdout.take());
-    let output = child.wait_with_output().unwrap();
-    assert!(output.status.success());
+    let output = fixture.closed_pipe(&[]);
+    assert!(output.status.success(), "{output:?}");
     assert_eq!(output.stderr, COMPACT);
+}
+
+#[test]
+fn search_text_streams_newest_first_with_update_times_by_default() {
+    let fixture = Fixture::new();
+    fixture.timed("older", "2026-01-01T00:00:00Z", "needle needle needle");
+    fixture.timed("newer", "2026-03-01T12:30:00Z", "needle");
+    let output = fixture.run(&["--max-snippets", "0"], 0);
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        concat!(
+            "Ref: codex:newer\nTitle: needle\nUpdated: 2026-03-01T12:30:00Z\n",
+            "Occurrences: 1 | Score: 3\n\n",
+            "Ref: codex:older\nTitle: needle needle needle\nUpdated: 2026-01-01T00:00:00Z\n",
+            "Occurrences: 3 | Score: 9\n",
+            "\nReturned sessions: 2\n",
+        )
+    );
+}
+
+#[test]
+fn search_text_refs_and_json_pick_their_default_order_and_honor_sort() {
+    let fixture = Fixture::new();
+    fixture.timed("older", "2026-01-01T00:00:00Z", "needle needle needle");
+    fixture.timed("newer", "2026-03-01T12:30:00Z", "needle");
+    let ranked = fixture.run(&["-l", "--sort", "score"], 0);
+    assert_eq!(ranked.stdout, b"codex:older\ncodex:newer\n");
+    assert_eq!(
+        fixture.run(&["-l"], 0).stdout,
+        b"codex:newer\ncodex:older\n"
+    );
+    let refs = |args: &[&str]| -> (Value, Vec<Value>) {
+        let json: Value = serde_json::from_slice(&fixture.run(args, 0).stdout).unwrap();
+        let refs = json["data"]["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|hit| hit["ref"].clone())
+            .collect();
+        (json["data"]["sort"].clone(), refs)
+    };
+    assert_eq!(
+        refs(&["--format", "json"]),
+        (
+            json!("score"),
+            vec![json!("codex:older"), json!("codex:newer")]
+        )
+    );
+    assert_eq!(
+        refs(&["--format", "json", "--sort", "recent"]),
+        (
+            json!("recent"),
+            vec![json!("codex:newer"), json!("codex:older")]
+        )
+    );
+}
+
+#[test]
+fn search_text_refs_on_a_closed_pipe_exit_cleanly_even_when_incomplete() {
+    let fixture = Fixture::new();
+    fixture.session("sample", None, None, &[("assistant", "needle")]);
+    let incomplete = fixture.run(&["-l", "--agent=claude"], 1);
+    let output = fixture.closed_pipe(&["-l", "--agent=claude"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(output.stderr, incomplete.stderr);
 }

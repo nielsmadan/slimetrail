@@ -1,75 +1,51 @@
-use slimetrail::{Envelope, api::SearchSnippet, dto::SearchDataDtoWithSnippets};
+use slimetrail::{api::SearchSnippet, dto::SearchHitDtoWithSnippets};
 use std::{
     fmt::{self, Write as _},
     io::{self, Write},
 };
 
-pub(super) fn render(
-    out: &mut dyn Write,
-    result: &Envelope<SearchDataDtoWithSnippets<SearchSnippet>>,
-) -> io::Result<()> {
-    let hits = result
-        .data
-        .as_ref()
-        .map_or(&[][..], |data| data.results.as_slice());
-    if hits.is_empty() {
-        return writeln!(
-            out,
-            "{}",
-            if result.incomplete {
-                "No matches in available sources (search incomplete)."
-            } else {
-                "No matches."
-            }
-        );
+pub(super) type Hit = SearchHitDtoWithSnippets<SearchSnippet>;
+
+pub(super) fn hit(out: &mut dyn Write, hit: &Hit, first: bool) -> io::Result<()> {
+    if !first {
+        writeln!(out)?;
     }
-    writeln!(
-        out,
-        "Returned sessions: {}{}",
-        hits.len(),
-        if result.incomplete {
-            " (search incomplete)"
-        } else {
-            ""
-        }
-    )?;
-    for hit in hits {
-        writeln!(out, "\nRef: {}", DisplayText(&hit.session.r#ref))?;
-        for (label, value) in [
-            ("Title", hit.session.title.as_deref()),
-            ("Cwd", hit.session.cwd.as_deref()),
-        ] {
-            if let Some(value) = value.filter(|value| !value.is_empty()) {
-                writeln!(out, "{label}: {}", DisplayText(value))?;
-            }
-        }
-        writeln!(out, "Occurrences: {} | Score: {}", hit.matches, hit.score)?;
-        for snippet in &hit.snippets {
-            if let Some((before, matched, after)) = snippet.match_parts() {
-                writeln!(
-                    out,
-                    "  {}\x1b[1;4m{}\x1b[0m{}",
-                    DisplayText(before),
-                    DisplayText(matched),
-                    DisplayText(after),
-                )?;
-            } else {
-                writeln!(out, "  {}", DisplayText(snippet.text()))?;
-            }
+    writeln!(out, "Ref: {}", DisplayText(&hit.session.r#ref))?;
+    for (label, value) in [
+        ("Title", hit.session.title.as_deref()),
+        ("Cwd", hit.session.cwd.as_deref()),
+        ("Updated", hit.session.last_ts.as_deref()),
+    ] {
+        if let Some(value) = value.filter(|value| !value.is_empty()) {
+            writeln!(out, "{label}: {}", DisplayText(value))?;
         }
     }
-    Ok(())
+    writeln!(out, "Occurrences: {} | Score: {}", hit.matches, hit.score)?;
+    hit.snippets
+        .iter()
+        .try_for_each(|snippet| match snippet.match_parts() {
+            Some((before, matched, after)) => writeln!(
+                out,
+                "  {}\x1b[1;4m{}\x1b[0m{}",
+                DisplayText(before),
+                DisplayText(matched),
+                DisplayText(after),
+            ),
+            None => writeln!(out, "  {}", DisplayText(snippet.text())),
+        })
 }
 
-pub(super) fn render_refs(
-    out: &mut dyn Write,
-    result: &Envelope<SearchDataDtoWithSnippets<SearchSnippet>>,
-) -> io::Result<()> {
-    result
-        .data
-        .iter()
-        .flat_map(|data| &data.results)
-        .try_for_each(|hit| writeln!(out, "{}", DisplayText(&hit.session.r#ref)))
+pub(super) fn reference(out: &mut dyn Write, hit: &Hit) -> io::Result<()> {
+    writeln!(out, "{}", DisplayText(&hit.session.r#ref))
+}
+
+pub(super) fn footer(out: &mut dyn Write, count: usize, incomplete: bool) -> io::Result<()> {
+    match (count, incomplete) {
+        (0, false) => writeln!(out, "No matches."),
+        (0, true) => writeln!(out, "No matches in available sources (search incomplete)."),
+        (_, false) => writeln!(out, "\nReturned sessions: {count}"),
+        (_, true) => writeln!(out, "\nReturned sessions: {count} (search incomplete)"),
+    }
 }
 
 struct DisplayText<'a>(&'a str);

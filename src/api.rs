@@ -1,7 +1,7 @@
 use crate::{
     Agent, Context, Diagnostic, Entry, Envelope, Error, Filter, IndexStats, ReadOptions, ReadPage,
-    RefreshOptions, Result, Scope, SearchOptions, SearchResult, SearchResultWithSnippets, Session,
-    SessionKey, TimelineOptions, TimelineResult,
+    RefreshOptions, Result, Scope, SearchHit, SearchHitWithSnippets, SearchOptions, SearchResult,
+    SearchResultWithSnippets, Session, SessionKey, TimelineOptions, TimelineResult,
     index::{
         COVERAGE_REBUILD_PENDING, IndexSession, REFRESH_IN_PROGRESS, Refreshed,
         estimate::INDEX_REQUIRED,
@@ -9,6 +9,7 @@ use crate::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ops::ControlFlow,
     path::{Component, Path, PathBuf},
 };
 
@@ -69,7 +70,18 @@ pub fn search(
     options: &SearchOptions,
     refresh: &RefreshOptions<'_>,
 ) -> Result<Envelope<SearchResult>> {
-    search_result(ctx, options, refresh, false)
+    search_each(ctx, options, refresh, &mut |_| {
+        Ok(ControlFlow::Continue(()))
+    })
+}
+
+pub fn search_each(
+    ctx: &Context,
+    options: &SearchOptions,
+    refresh: &RefreshOptions<'_>,
+    emit: &mut dyn FnMut(&SearchHit) -> Result<ControlFlow<()>>,
+) -> Result<Envelope<SearchResult>> {
+    search_result(ctx, options, refresh, false, emit)
 }
 
 #[doc(hidden)]
@@ -78,8 +90,9 @@ pub fn search_for_display(
     options: &SearchOptions,
     refresh: &RefreshOptions<'_>,
     highlight: bool,
+    emit: &mut dyn FnMut(&SearchHitWithSnippets<SearchSnippet>) -> Result<ControlFlow<()>>,
 ) -> Result<Envelope<SearchResultWithSnippets<SearchSnippet>>> {
-    search_result(ctx, options, refresh, highlight)
+    search_result(ctx, options, refresh, highlight, emit)
 }
 
 fn search_result<Snippet: From<SearchSnippet>>(
@@ -87,6 +100,7 @@ fn search_result<Snippet: From<SearchSnippet>>(
     options: &SearchOptions,
     refresh: &RefreshOptions<'_>,
     highlight: bool,
+    emit: &mut crate::search::Emit<'_, Snippet>,
 ) -> Result<Envelope<SearchResultWithSnippets<Snippet>>> {
     let pattern = crate::search::pattern(options)?;
     let (index, refreshed) = prepared(ctx, &options.filter.agents, refresh)?;
@@ -101,7 +115,7 @@ fn search_result<Snippet: From<SearchSnippet>>(
         return Ok(with_data(refreshed.status, Some(empty)));
     }
     let status = refreshed.status;
-    let result = crate::search::run(ctx, &index, options, &pattern, highlight)?;
+    let result = crate::search::run(ctx, &index, options, &pattern, highlight, emit)?;
     let hint = siblings_hint(ctx, &options.filter, &status.diagnostics, result.count);
     let mut envelope = with_data(status, Some(result));
     envelope.diagnostics.extend(crate::search::coverage_notes(
@@ -213,6 +227,9 @@ fn prepared(
 ) -> Result<(IndexSession, Refreshed)> {
     let mut index = IndexSession::open(ctx)?;
     let refreshed = index.refresh_gated(&selected(agents), refresh)?;
+    if refreshed.available {
+        index.pin()?;
+    }
     Ok((index, refreshed))
 }
 

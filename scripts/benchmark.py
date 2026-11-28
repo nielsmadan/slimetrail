@@ -438,9 +438,6 @@ def aggregate_index(index):
                 "+length(cast(text_tail AS BLOB))),0) FROM entries"
             ),
             "documents": scalar("SELECT count(*) FROM search_documents"),
-            "non_ascii_documents": scalar(
-                "SELECT count(*) FROM search_documents WHERE has_non_ascii=1"
-            ),
             "nul_documents": scalar(
                 "SELECT count(*) FROM search_documents WHERE has_nul=1"
             ),

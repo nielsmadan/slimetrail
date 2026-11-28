@@ -12,7 +12,7 @@ use slimetrail::{
     api::search_for_display,
     config,
     dto::{
-        EntryDto, ReadDataDto, SearchDataDto, SearchDataDtoWithSnippets, SessionDto,
+        EntryDto, ReadDataDto, SearchDataDto, SearchHitDtoWithSnippets, SessionDto,
         SessionsDataDto, TimelineDataDto,
     },
     entries, read, refresh, resolve_roots, search, sessions, timeline,
@@ -20,6 +20,7 @@ use slimetrail::{
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::{self, BufRead, IsTerminal, Write},
+    ops::ControlFlow,
     path::{Path, PathBuf},
 };
 
@@ -103,8 +104,12 @@ struct SearchArgs {
         help = "Print only the ref of each returned session, capped by --max-results (text output)"
     )]
     refs_only: bool,
-    #[arg(long, default_value = "score", value_parser = ["score", "recent"])]
-    sort: String,
+    #[arg(
+        long,
+        value_parser = PossibleValuesParser::new(["score", "recent"]).try_map(|v| v.parse::<Sort>()),
+        help = "Order results (default: recent for text, score for JSON)"
+    )]
+    sort: Option<Sort>,
     #[arg(long, default_value_t = 50)]
     max_results: usize,
     #[arg(long, default_value_t = 3)]
@@ -561,7 +566,7 @@ fn gated<T>(
     ctx: &Context,
     refreshing: RefreshOptions<'_>,
     gate: &mut Gate<'_>,
-    run: impl Fn(&Context, &RefreshOptions<'_>) -> Result<Envelope<T>>,
+    mut run: impl FnMut(&Context, &RefreshOptions<'_>) -> Result<Envelope<T>>,
 ) -> Result<Envelope<T>> {
     match run(ctx, &refreshing) {
         Err(Error::IndexRequired(estimate)) => {
@@ -592,11 +597,10 @@ fn run_search(
         regex: args.syntax.regex,
         case_mode: args.case.mode(),
         whole_word: args.word_regexp,
-        sort: if args.sort == "score" {
-            Sort::Score
-        } else {
-            Sort::Recent
-        },
+        sort: args.sort.unwrap_or(match format {
+            SearchFormat::Json => Sort::Score,
+            SearchFormat::Text { .. } => Sort::Recent,
+        }),
         max_results: args.max_results,
         max_snippets: if args.refs_only { 0 } else { args.max_snippets },
         context_chars: args.context,
@@ -612,20 +616,52 @@ fn run_search(
         }
         SearchFormat::Text { highlight } => highlight,
     };
+    let mut first = true;
+    let mut closed = false;
     let result = gated(ctx, refreshing, gate, |ctx, refreshing| {
-        convert(
-            search_for_display(ctx, &options, refreshing, highlight)?,
-            |v| SearchDataDtoWithSnippets::try_from(v),
-        )
+        search_for_display(ctx, &options, refreshing, highlight, &mut |hit| {
+            let layout = if args.refs_only {
+                Layout::Refs
+            } else {
+                Layout::Block { first }
+            };
+            let flow = stream_hit(out, &SearchHitDtoWithSnippets::try_from(hit)?, layout)?;
+            first = false;
+            closed |= flow.is_break();
+            Ok(flow)
+        })
     })?;
     diagnostics(&result.diagnostics);
-    if args.refs_only {
-        search_text::render_refs(out, &result)
-    } else {
-        search_text::render(out, &result)
+    if closed {
+        return Ok(0);
     }
-    .map_err(output_error)?;
+    if !args.refs_only {
+        let count = result.data.as_ref().map_or(0, |data| data.count);
+        search_text::footer(out, count, result.incomplete).map_err(output_error)?;
+    }
     Ok(i32::from(result.incomplete))
+}
+
+#[derive(Clone, Copy)]
+enum Layout {
+    Refs,
+    Block { first: bool },
+}
+
+fn stream_hit(
+    out: &mut dyn Write,
+    hit: &search_text::Hit,
+    layout: Layout,
+) -> Result<ControlFlow<()>> {
+    let written = match layout {
+        Layout::Refs => search_text::reference(out, hit),
+        Layout::Block { first } => search_text::hit(out, hit, first),
+    };
+    match written.map_err(output_error) {
+        Ok(()) => Ok(ControlFlow::Continue(())),
+        Err(error) if broken_pipe(&error) => Ok(ControlFlow::Break(())),
+        Err(error) => Err(error),
+    }
 }
 
 fn zone(explicit: Option<&str>, env: &BTreeMap<String, String>) -> Result<String> {
@@ -916,6 +952,68 @@ mod tests {
     use slimetrail::index;
     use std::fs;
 
+    struct Failing(io::ErrorKind);
+
+    impl Write for Failing {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(self.0.into())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn sample_hit() -> search_text::Hit {
+        search_text::Hit {
+            session: SessionDto {
+                agent: Agent::Codex,
+                id: "one".into(),
+                r#ref: "codex:one".into(),
+                source: String::new(),
+                title: None,
+                cwd: None,
+                branch: None,
+                first_ts: None,
+                last_ts: None,
+                parent_ref: None,
+                archived: false,
+            },
+            score: 3,
+            matches: 1,
+            by_kind: BTreeMap::new(),
+            snippets: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn stream_hit_writes_the_hit_and_continues() {
+        let mut written = Vec::new();
+        assert_eq!(
+            stream_hit(&mut written, &sample_hit(), Layout::Refs).unwrap(),
+            ControlFlow::Continue(())
+        );
+        assert_eq!(written, b"codex:one\n");
+    }
+
+    #[test]
+    fn stream_hit_stops_when_the_reader_closed_the_pipe() {
+        let mut closed = Failing(io::ErrorKind::BrokenPipe);
+        assert_eq!(
+            stream_hit(&mut closed, &sample_hit(), Layout::Refs).unwrap(),
+            ControlFlow::Break(())
+        );
+    }
+
+    #[test]
+    fn stream_hit_reports_other_write_failures() {
+        let mut full = Failing(io::ErrorKind::StorageFull);
+        let Err(Error::Io { source, .. }) = stream_hit(&mut full, &sample_hit(), Layout::Refs)
+        else {
+            panic!("a write failure other than a closed pipe must be an error");
+        };
+        assert_eq!(source.kind(), io::ErrorKind::StorageFull);
+    }
+
     struct Run {
         code: i32,
         stdout: String,
@@ -1104,7 +1202,7 @@ mod tests {
         assert_eq!(run.prompt, "");
         assert_eq!(settings::<i64>(root, "refresh_seq"), before + 1);
         assert!(
-            run.stdout.starts_with("Returned sessions: 1\n"),
+            run.stdout.ends_with("\nReturned sessions: 1\n"),
             "{}",
             run.stdout
         );

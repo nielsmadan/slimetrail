@@ -6,11 +6,13 @@ On 2026-11-24, index v3 cold builds across seven agents, including OpenCode, too
 
 On 2026-11-16, the v2 all-agent cold build attempted to index 16.2 GB of source across six agents and hit its 900-second deadline. [2026-11-16 final real all-agent attempt](tests/search-performance/runs/2026-11-16-final-real-all.md)
 
+On one large real corpus (18,483 sessions, 1.85 million search documents), the 2026-11-28 run of streaming search on index v5 brought literal searches from 55–97 seconds before the first output down to 1.7–12.3 seconds. A query matching about 740,000 documents printed its first newest-first block after 2.9–4.9 seconds, but still took 24–28 seconds ranked or as JSON. Regex searches still scan every in-scope session. The all-agent cold build took 1,498.6 seconds. [2026-11-28 streaming search measurements](tests/search-performance/runs/2026-11-28-streaming-v5-real.md)
+
 The 2026-11-24 synthetic run used 350 sessions across seven agents, with reasoning and tool results. It took 4.766 seconds cold compact and 9.014 seconds full, with 0.14-second warm refreshes and 0.14–0.38-second queries. Each historical run reflects its own binary and workload. [2026-11-24 synthetic per-agent measurements](tests/search-performance/runs/2026-11-24-per-agent-synthetic.md), [recorded runs](tests/search-performance/README.md#recorded-runs)
 
 ## What determines cost
 
-ASCII literals of at least three characters use FTS5 trigrams plus conservative candidates for Unicode/NUL correctness. Short/non-ASCII literals and regexes scan the searchable slice of each eligible indexed document, reading only the stored 2 KB tail of a tool result under compact coverage.
+ASCII literals of at least three characters use FTS5 trigrams over the folded text, plus NUL-containing documents. Since v5, non-ASCII documents are no longer added to case-insensitive candidates. Short/non-ASCII literals and regexes scan the searchable slice of each eligible indexed document, reading only the stored 2 KB tail of a tool result under compact coverage.
 
 In the 2026-11-16 v2 synthetic run (six agents, messages only), 6,000 of 60,200 search documents (9.97%) contained non-ASCII text and were eligible for the case-insensitive fallback union. Median fallback queries took about 0.092–0.119 seconds longer than the ASCII query. In the Pi/OpenCode real subset, 24.22% of documents contained non-ASCII text and median fallback queries took about 0.004–0.019 seconds longer. These end-to-end comparisons include different match sets and uncontrolled variance. [2026-11-16 final synthetic run](tests/search-performance/runs/2026-11-16-final-synthetic.md), [2026-11-16 final real subset](tests/search-performance/runs/2026-11-16-final-real-subset.md)
 

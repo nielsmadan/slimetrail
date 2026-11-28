@@ -9,7 +9,10 @@ use crate::{
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::LazyLock,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SourceStatus {
@@ -70,21 +73,73 @@ pub(crate) struct Event {
     pub human_prompt: bool,
 }
 
-fn document_sql(candidate: bool) -> String {
-    let candidates = if candidate {
-        ", candidates AS MATERIALIZED (SELECT rowid AS document_id FROM search_fts WHERE search_fts MATCH ?3 UNION SELECT document_id FROM search_documents WHERE namespace=?1 AND has_nul=1 UNION SELECT document_id FROM search_documents WHERE namespace=?1 AND has_non_ascii=1 AND ?4)"
-    } else {
-        ""
-    };
-    let documents = if candidate {
-        "candidates c CROSS JOIN search_documents x ON x.document_id=c.document_id"
-    } else {
-        "search_documents x INDEXED BY documents_session"
-    };
-    let eligible = " AND x.agent||':'||x.id IN (SELECT agent||':'||id FROM eligible)";
+const SESSION_JOIN: &str = "JOIN sessions t ON t.namespace=x.namespace AND t.agent=x.agent AND t.id=x.id AND t.source=x.source";
+const ENTRY_JOIN: &str = "LEFT JOIN entries e ON e.namespace=x.namespace AND e.agent=x.agent AND e.id=x.id AND e.source=x.source AND e.entry_index=x.entry_index";
+const VISIBLE: &str = "JOIN sources s ON s.namespace=x.namespace AND s.agent=x.agent AND s.source=x.source JOIN refresh_runs r ON r.namespace=s.namespace AND r.agent=s.agent WHERE x.namespace=?1 AND s.status IN ('fresh','partial') AND s.generation>=COALESCE(r.published,0)";
+
+fn kind_filter(parameter: u8) -> String {
     format!(
-        "WITH eligible AS MATERIALIZED (SELECT json_extract(value,'$.agent') AS agent,json_extract(value,'$.id') AS id FROM json_each(?2)){candidates} SELECT x.agent,x.id,x.entry_index,x.kind,CASE WHEN x.text_start>=e.tail_start THEN e.text_tail ELSE e.text||e.text_tail END,CASE WHEN x.entry_index IS NULL THEN t.metadata END,e.role,CASE WHEN x.text_start>=e.tail_start THEN x.text_start-e.tail_start ELSE x.text_start END FROM {documents} JOIN sessions t ON t.namespace=x.namespace AND t.agent=x.agent AND t.id=x.id AND t.source=x.source LEFT JOIN entries e ON e.namespace=x.namespace AND e.agent=x.agent AND e.id=x.id AND e.source=x.source AND e.entry_index=x.entry_index {VISIBLE}{eligible} AND (x.kind='title' OR ?5='[]' OR x.kind IN (SELECT value FROM json_each(?5))) ORDER BY x.agent,x.id,x.entry_index IS NOT NULL,x.document_id"
+        "(x.kind='title' OR ?{parameter}='[]' OR x.kind IN (SELECT value FROM json_each(?{parameter})))"
     )
+}
+
+static CANDIDATE_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "WITH eligible AS MATERIALIZED (SELECT json_extract(value,'$.agent') AS agent,json_extract(value,'$.id') AS id FROM json_each(?3)), c AS MATERIALIZED (SELECT rowid AS document_id FROM search_fts WHERE search_fts MATCH ?2 UNION SELECT document_id FROM search_documents WHERE namespace=?1 AND has_nul=1) SELECT x.agent,x.id,x.document_id FROM c CROSS JOIN search_documents x ON x.document_id=c.document_id WHERE x.namespace=?1 AND (x.agent,x.id) IN (SELECT agent,id FROM eligible) AND {}",
+        kind_filter(4)
+    )
+});
+
+fn session_documents_sql(source: &str) -> String {
+    format!(
+        "SELECT x.entry_index,x.kind,CASE WHEN x.text_start>=e.tail_start THEN e.text_tail ELSE e.text||e.text_tail END,CASE WHEN x.entry_index IS NULL THEN t.metadata END,e.role,CASE WHEN x.text_start>=e.tail_start THEN x.text_start-e.tail_start ELSE x.text_start END FROM {source} {SESSION_JOIN} {ENTRY_JOIN} {VISIBLE} AND x.agent=?2 AND x.id=?3 AND {} ORDER BY x.entry_index,x.document_id",
+        kind_filter(4)
+    )
+}
+
+static SESSION_SCAN_SQL: LazyLock<String> =
+    LazyLock::new(|| session_documents_sql("search_documents x INDEXED BY documents_session"));
+static SESSION_IDS_SQL: LazyLock<String> = LazyLock::new(|| {
+    session_documents_sql("json_each(?5) j CROSS JOIN search_documents x ON x.document_id=j.value")
+});
+
+pub(crate) enum Prefilter {
+    All,
+    Candidates(BTreeMap<SessionKey, Vec<i64>>),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Documents<'a> {
+    All,
+    Only(&'a [i64]),
+}
+
+impl Prefilter {
+    pub(crate) fn documents(&self, key: &SessionKey) -> Option<Documents<'_>> {
+        match self {
+            Self::All => Some(Documents::All),
+            Self::Candidates(found) => found.get(key).map(|ids| Documents::Only(ids)),
+        }
+    }
+}
+
+// Changing what this writes requires bumping schema::VERSION.
+fn fts_text(text: &str) -> String {
+    if text.is_ascii() {
+        return text.to_ascii_lowercase();
+    }
+    text.chars()
+        .map(|ch| match ch {
+            '\u{212A}' => 'k',
+            '\u{017F}' => 's',
+            other => other.to_ascii_lowercase(),
+        })
+        .collect()
+}
+
+fn candidate_phrase(literal: &str) -> Option<String> {
+    (literal.is_ascii() && literal.len() >= 3 && !literal.contains('\0'))
+        .then(|| format!("\"{}\"", literal.to_ascii_lowercase().replace('"', "\"\"")))
 }
 
 pub(super) fn encode<T: serde::Serialize>(value: &T) -> Result<String> {
@@ -446,14 +501,11 @@ fn document(
     let slice = &text[start..];
     let text_start = i64::try_from(start)
         .map_err(|_| Error::InvalidArgument("document offset exceeds SQLite range".into()))?;
-    connection.prepare_cached("INSERT INTO search_documents(namespace,agent,id,source,entry_index,kind,text_start,has_non_ascii,has_nul) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)")?
-        .execute(params![owner.namespace,owner.agent,owner.id,owner.source,index,kind,text_start,!slice.is_ascii(),slice.contains('\0')])?;
+    connection.prepare_cached("INSERT INTO search_documents(namespace,agent,id,source,entry_index,kind,text_start,has_nul) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)")?
+        .execute(params![owner.namespace,owner.agent,owner.id,owner.source,index,kind,text_start,slice.contains('\0')])?;
     connection
-        .prepare_cached("INSERT INTO search_fts(rowid,ascii_lower) VALUES(?1,?2)")?
-        .execute(params![
-            connection.last_insert_rowid(),
-            slice.to_ascii_lowercase()
-        ])?;
+        .prepare_cached("INSERT INTO search_fts(rowid,folded) VALUES(?1,?2)")?
+        .execute(params![connection.last_insert_rowid(), fts_text(slice)])?;
     Ok(())
 }
 
@@ -661,8 +713,6 @@ fn parse_kind(kind: &str) -> Result<Kind> {
     }
 }
 
-const VISIBLE: &str = "JOIN sources s ON s.namespace=x.namespace AND s.agent=x.agent AND s.source=x.source JOIN refresh_runs r ON r.namespace=s.namespace AND r.agent=s.agent WHERE x.namespace=?1 AND s.status IN ('fresh','partial') AND s.generation>=COALESCE(r.published,0)";
-
 impl IndexSession {
     fn readable(&self, agent: Agent) -> bool {
         self.refreshed.contains(&agent) || self.stale.contains(&agent)
@@ -753,78 +803,105 @@ impl IndexSession {
     pub fn visit_documents(
         &self,
         key: &SessionKey,
-        literal_candidate: Option<(&str, bool)>,
+        candidate_literal: Option<&str>,
         emit: &mut dyn FnMut(Document) -> Result<()>,
     ) -> Result<()> {
         self.ready(key.agent)?;
-        self.documents(
-            std::slice::from_ref(key),
-            &BTreeSet::new(),
-            literal_candidate,
-            emit,
-        )
+        self.matching_documents(std::slice::from_ref(key), candidate_literal, emit)
     }
 
     pub fn visit_search_documents(
         &self,
-        literal_candidate: Option<(&str, bool)>,
+        candidate_literal: Option<&str>,
         emit: &mut dyn FnMut(Document) -> Result<()>,
     ) -> Result<()> {
-        if self.refreshed.is_empty() && self.stale.is_empty() {
-            return Err(Error::InvalidArgument(
-                "index must be refreshed by this index session before querying".into(),
-            ));
-        }
         let mut keys = Vec::new();
         self.visit_sessions(&mut |session| {
             keys.push(session.key);
             Ok(())
         })?;
-        self.documents(&keys, &BTreeSet::new(), literal_candidate, emit)
+        self.matching_documents(&keys, candidate_literal, emit)
     }
 
-    pub(crate) fn documents(
+    fn matching_documents(
         &self,
         keys: &[SessionKey],
-        kinds: &BTreeSet<Kind>,
-        literal_candidate: Option<(&str, bool)>,
+        candidate_literal: Option<&str>,
         emit: &mut dyn FnMut(Document) -> Result<()>,
     ) -> Result<()> {
+        self.pin()?;
+        let kinds = BTreeSet::new();
+        let prefilter = self.prefilter(candidate_literal, keys, &kinds)?;
+        keys.iter().try_for_each(|key| {
+            prefilter.documents(key).map_or(Ok(()), |documents| {
+                self.session_documents(key, documents, &kinds, emit)
+            })
+        })
+    }
+
+    pub(crate) fn prefilter<'k>(
+        &self,
+        candidate_literal: Option<&str>,
+        keys: impl IntoIterator<Item = &'k SessionKey>,
+        kinds: &BTreeSet<Kind>,
+    ) -> Result<Prefilter> {
+        let Some(phrase) = candidate_literal.and_then(candidate_phrase) else {
+            return Ok(Prefilter::All);
+        };
+        let keys: Vec<_> = keys.into_iter().collect();
+        let mut found = BTreeMap::<SessionKey, Vec<i64>>::new();
         if keys.is_empty() {
-            return Ok(());
+            return Ok(Prefilter::Candidates(found));
         }
-        for key in keys {
-            self.ready(key.agent)?;
-        }
-        let candidate = literal_candidate
-            .filter(|(text, _)| text.is_ascii() && text.len() >= 3 && !text.contains('\0'));
-        let quoted = candidate.map(|(literal, _)| {
-            format!("\"{}\"", literal.to_ascii_lowercase().replace('"', "\"\""))
-        });
-        let unicode_fallback = candidate.is_some_and(|(_, case_sensitive)| !case_sensitive);
-        let sql = document_sql(candidate.is_some());
-        let mut statement = self.connection.prepare(&sql)?;
+        let mut statement = self.connection.prepare_cached(&CANDIDATE_SQL)?;
         let mut rows = statement.query(params![
             self.namespace,
+            phrase,
             encode(&keys)?,
-            quoted,
-            unicode_fallback,
             encode(&kinds)?
         ])?;
         while let Some(row) = rows.next()? {
-            let agent = row.get::<_, String>(0)?.parse()?;
-            if !self.readable(agent) {
-                continue;
+            found
+                .entry(SessionKey {
+                    agent: row.get::<_, String>(0)?.parse()?,
+                    id: row.get(1)?,
+                })
+                .or_default()
+                .push(row.get(2)?);
+        }
+        Ok(Prefilter::Candidates(found))
+    }
+
+    pub(crate) fn session_documents(
+        &self,
+        key: &SessionKey,
+        documents: Documents<'_>,
+        kinds: &BTreeSet<Kind>,
+        emit: &mut dyn FnMut(Document) -> Result<()>,
+    ) -> Result<()> {
+        self.ready(key.agent)?;
+        let agent = key.agent.to_string();
+        let kinds = encode(&kinds)?;
+        let mut statement = self.connection.prepare_cached(match documents {
+            Documents::All => &SESSION_SCAN_SQL,
+            Documents::Only(_) => &SESSION_IDS_SQL,
+        })?;
+        let mut rows = match documents {
+            Documents::All => statement.query(params![self.namespace, agent, key.id, kinds])?,
+            Documents::Only(ids) => {
+                statement.query(params![self.namespace, agent, key.id, kinds, encode(&ids)?])?
             }
-            let entry_index: Option<u64> = row.get(2)?;
+        };
+        while let Some(row) = rows.next()? {
+            let entry_index: Option<u64> = row.get(0)?;
             let mut text: String = if entry_index.is_some() {
-                row.get(4)?
+                row.get(2)?
             } else {
-                decode::<Session>(&row.get::<_, String>(5)?)?
+                decode::<Session>(&row.get::<_, String>(3)?)?
                     .title
                     .unwrap_or_default()
             };
-            let start: usize = row.get(7)?;
+            let start: usize = row.get(5)?;
             if !text.is_char_boundary(start) {
                 return Err(Error::InvalidArgument(
                     "search document offset is not a character boundary".into(),
@@ -832,13 +909,10 @@ impl IndexSession {
             }
             text.drain(..start);
             emit(Document {
-                role: row.get(6)?,
-                session: SessionKey {
-                    agent,
-                    id: row.get(1)?,
-                },
+                role: row.get(4)?,
+                session: key.clone(),
                 entry_index,
-                kind: row.get(3)?,
+                kind: row.get(1)?,
                 text,
             })?;
         }
@@ -864,27 +938,24 @@ pub(super) fn verify_integrity(connection: &Connection) -> Result<()> {
     if counts.0 != counts.1 {
         return Err(failed());
     }
-    let mut sample = connection.prepare("WITH picked AS (SELECT document_id FROM (SELECT document_id,row_number() OVER (ORDER BY document_id)-1 AS n FROM search_documents) WHERE n%?1=0 LIMIT ?2) SELECT x.document_id,x.text_start,x.has_non_ascii,x.has_nul,CASE WHEN x.entry_index IS NULL THEN t.metadata ELSE e.text||e.text_tail END,x.entry_index IS NULL,x.entry_index IS NULL OR e.tail_start=length(CAST(e.text AS BLOB)) FROM picked p JOIN search_documents x ON x.document_id=p.document_id JOIN sessions t ON t.namespace=x.namespace AND t.agent=x.agent AND t.id=x.id AND t.source=x.source LEFT JOIN entries e ON e.namespace=x.namespace AND e.agent=x.agent AND e.id=x.id AND e.source=x.source AND e.entry_index=x.entry_index ORDER BY x.document_id")?;
+    let mut sample = connection.prepare(&format!("WITH picked AS (SELECT document_id FROM (SELECT document_id,row_number() OVER (ORDER BY document_id)-1 AS n FROM search_documents) WHERE n%?1=0 LIMIT ?2) SELECT x.document_id,x.text_start,x.has_nul,CASE WHEN x.entry_index IS NULL THEN t.metadata ELSE e.text||e.text_tail END,x.entry_index IS NULL,x.entry_index IS NULL OR e.tail_start=length(CAST(e.text AS BLOB)) FROM picked p JOIN search_documents x ON x.document_id=p.document_id {SESSION_JOIN} {ENTRY_JOIN} ORDER BY x.document_id"))?;
     let mut matched = connection
         .prepare("SELECT count(*) FROM search_fts WHERE search_fts MATCH ?1 AND rowid=?2")?;
     let mut rows = sample.query(params![sample_stride(counts.0), INTEGRITY_SAMPLE])?;
     while let Some(row) = rows.next()? {
         let document: i64 = row.get(0)?;
         let start: usize = row.get(1)?;
-        let stored: String = row.get(4)?;
-        let text = if row.get(5)? {
+        let stored: String = row.get(3)?;
+        let text = if row.get(4)? {
             decode::<Session>(&stored)?.title.unwrap_or_default()
         } else {
             stored
         };
         let slice = text.get(start..).ok_or_else(failed)?;
-        if !row.get::<_, bool>(6)?
-            || row.get::<_, bool>(2)? == slice.is_ascii()
-            || row.get::<_, bool>(3)? != slice.contains('\0')
-        {
+        if !row.get::<_, bool>(5)? || row.get::<_, bool>(2)? != slice.contains('\0') {
             return Err(failed());
         }
-        let trigram: String = slice.to_ascii_lowercase().chars().take(3).collect();
+        let trigram: String = fts_text(slice).chars().take(3).collect();
         if trigram.chars().count() < 3 || trigram.contains('\0') {
             continue;
         }
@@ -924,7 +995,7 @@ fn read_entry(row: &Row<'_>, key: &SessionKey) -> Result<Entry> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fs, time::Instant};
+    use std::fs;
 
     fn fixture(count: usize) -> (tempfile::TempDir, IndexSession, Vec<SessionKey>) {
         text_fixture(count, &["chosen".into(), "other".into()], "ordinary text")
@@ -970,181 +1041,134 @@ mod tests {
         (dir, index, keys)
     }
 
-    fn legacy_sql() -> String {
-        format!(
-            "SELECT x.agent,x.id,x.entry_index,x.kind,e.text,CASE WHEN x.entry_index IS NULL THEN t.metadata END,e.role FROM search_documents x JOIN sessions t ON t.namespace=x.namespace AND t.agent=x.agent AND t.id=x.id AND t.source=x.source LEFT JOIN entries e ON e.namespace=x.namespace AND e.agent=x.agent AND e.id=x.id AND e.source=x.source AND e.entry_index=x.entry_index {VISIBLE} AND (?2 IS NULL OR (x.agent=?2 AND x.id=?3)) AND (?4 IS NULL OR x.document_id IN (SELECT rowid FROM search_fts WHERE search_fts MATCH ?4) OR x.has_nul=1 OR (?5 AND x.has_non_ascii=1)) ORDER BY x.agent,x.id,x.entry_index IS NOT NULL,x.document_id"
-        )
-    }
-
-    fn measure(
-        index: &IndexSession,
-        keys: &[SessionKey],
-        query: &str,
-        legacy: bool,
-    ) -> (usize, i32, u128) {
-        let sql = if legacy {
-            legacy_sql()
-        } else {
-            document_sql(true)
-        };
-        let mut statement = index.connection.prepare(&sql).unwrap();
-        let encoded = encode(&keys).unwrap();
-        let quoted = format!("\"{query}\"");
-        let started = Instant::now();
-        let mut rows = if legacy {
-            statement
-                .query(params![
-                    index.namespace,
-                    Option::<String>::None,
-                    Option::<String>::None,
-                    quoted,
-                    true
-                ])
-                .unwrap()
-        } else {
-            statement
-                .query(params![index.namespace, encoded, quoted, true, "[]"])
-                .unwrap()
-        };
-        let mut count = 0;
-        while let Some(row) = rows.next().unwrap() {
-            let _: Option<String> = row.get(4).unwrap();
-            count += 1;
-        }
-        drop(rows);
-        (
-            count,
-            statement.get_status(rusqlite::StatementStatus::VmStep),
-            started.elapsed().as_micros(),
-        )
-    }
-
-    #[test]
-    fn bundled_candidate_plan_uses_rowids_and_indexed_fallbacks() {
-        let (_dir, index, keys) = fixture(128);
-        let sql = format!("EXPLAIN QUERY PLAN {}", document_sql(true));
-        let plan: Vec<String> = index
+    fn plan(index: &IndexSession, sql: &str, bindings: impl rusqlite::Params) -> Vec<String> {
+        index
             .connection
-            .prepare(&sql)
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
             .unwrap()
-            .query_map(
-                params![
-                    index.namespace,
-                    encode(&keys).unwrap(),
-                    "\"missing\"",
-                    true,
-                    "[]"
-                ],
-                |row| row.get(3),
-            )
+            .query_map(bindings, |row| row.get(3))
             .unwrap()
             .collect::<rusqlite::Result<_>>()
-            .unwrap();
-        println!(
-            "bundled SQLite {} candidate plan:\n{}",
-            rusqlite::version(),
-            plan.join("\n")
+            .unwrap()
+    }
+
+    fn candidates(index: &IndexSession, literal: &str, keys: &[SessionKey]) -> Prefilter {
+        index
+            .prefilter(Some(literal), keys, &BTreeSet::new())
+            .unwrap()
+    }
+
+    #[test]
+    fn bundled_candidate_plan_uses_rowids_and_the_nul_fallback() {
+        let (_dir, index, keys) = fixture(128);
+        let plan = plan(
+            &index,
+            &CANDIDATE_SQL,
+            params![index.namespace, "\"missing\"", encode(&keys).unwrap(), "[]"],
         );
-        for expected in [
-            "SEARCH x USING INTEGER PRIMARY KEY",
-            "documents_nul",
-            "documents_non_ascii",
-        ] {
+        for expected in ["SEARCH x USING INTEGER PRIMARY KEY", "documents_nul"] {
             assert!(plan.iter().any(|line| line.contains(expected)), "{plan:?}");
-        }
-        for query in ["missing", "needle"] {
-            let old = measure(&index, &keys, query, true);
-            let new = measure(&index, &keys, query, false);
-            assert_eq!(old.0, new.0);
-            assert!(new.1 < old.1, "{old:?} {new:?}");
         }
     }
 
     #[test]
-    fn bundled_fallback_sorts_only_one_session_before_first_row() {
-        for sessions in [10, 100] {
-            let ids: Vec<_> = (0..sessions)
-                .rev()
-                .map(|i| format!("session-{i:03}"))
-                .collect();
-            let payload = "x".repeat(8190);
-            let (_dir, index, keys) = text_fixture(10, &ids, &payload);
-            let sql = document_sql(false);
-            let bindings = params![
-                index.namespace,
-                encode(&keys).unwrap(),
-                Option::<String>::None,
-                false,
-                "[]"
-            ];
-            let plan: Vec<String> = index
-                .connection
-                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
-                .unwrap()
-                .query_map(bindings, |row| row.get(3))
-                .unwrap()
-                .collect::<rusqlite::Result<_>>()
-                .unwrap();
-            assert!(
-                plan.iter()
-                    .any(|line| line == "USE TEMP B-TREE FOR LAST 2 TERMS OF ORDER BY"),
-                "{plan:?}"
-            );
-            let sorters: Vec<String> = index
-                .connection
-                .prepare(&format!("EXPLAIN {sql}"))
-                .unwrap()
-                .query_map(bindings, |row| {
-                    Ok((row.get::<_, String>(1)?, row.get::<_, Option<String>>(5)?))
-                })
-                .unwrap()
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .unwrap()
-                .into_iter()
-                .filter_map(|(opcode, key)| {
-                    (opcode == "SorterOpen").then_some(key.unwrap_or_default())
-                })
-                .collect();
-            assert_eq!(sorters, ["k(2,B,B)"]);
-            let mut statement = index.connection.prepare(&sql).unwrap();
-            let started = Instant::now();
-            let mut rows = statement.query(bindings).unwrap();
-            let first = rows.next().unwrap().unwrap();
-            assert_eq!(first.get::<_, String>(1).unwrap(), "session-000");
-            assert_eq!(first.get::<_, String>(4).unwrap(), "needle");
-            drop(rows);
-            let first_steps = statement.get_status(rusqlite::StatementStatus::VmStep);
-            assert!(
-                first_steps < 2000 + sessions * 40,
-                "sessions={sessions} steps={first_steps}"
-            );
-            println!(
-                "bundled SQLite {} fallback sessions={sessions} entries={} payload_bytes={} first_row_vm_steps={first_steps} first_row_us={}",
-                rusqlite::version(),
-                sessions * 10,
-                payload.len(),
-                started.elapsed().as_micros()
-            );
-            let mut observed = Vec::new();
-            index
-                .documents(&keys, &BTreeSet::new(), None, &mut |doc| {
-                    assert_eq!(
-                        doc.text,
-                        if doc.entry_index == Some(0) {
-                            "needle"
-                        } else {
-                            &payload
-                        }
-                    );
-                    observed.push((doc.session.id, doc.entry_index));
-                    Ok(())
-                })
-                .unwrap();
-            let expected: Vec<_> = (0..sessions)
-                .flat_map(|i| (0..10).map(move |entry| (format!("session-{i:03}"), Some(entry))))
-                .collect();
-            assert_eq!(observed, expected);
-        }
+    fn prefilter_lists_candidate_documents_of_the_given_sessions_only() {
+        let (_dir, index, keys) = fixture(128);
+        let Prefilter::Candidates(found) = candidates(&index, "NEEDLE", &keys) else {
+            panic!("an ASCII literal must produce candidates");
+        };
+        assert_eq!(
+            found.keys().collect::<Vec<_>>(),
+            keys.iter().collect::<Vec<_>>()
+        );
+        assert!(found.values().all(|ids| ids.len() == 1), "{found:?}");
+        let Prefilter::Candidates(chosen) = candidates(&index, "NEEDLE", &keys[..1]) else {
+            panic!("an ASCII literal must produce candidates");
+        };
+        assert_eq!(chosen.keys().collect::<Vec<_>>(), [&keys[0]]);
+        assert!(matches!(candidates(&index, "ne", &keys), Prefilter::All));
+    }
+
+    fn session_fixture() -> (tempfile::TempDir, IndexSession, Vec<SessionKey>, String) {
+        let ids: Vec<_> = (0..3).map(|i| format!("session-{i}")).collect();
+        let payload = "x".repeat(8190);
+        let (dir, index, keys) = text_fixture(10, &ids, &payload);
+        (dir, index, keys, payload)
+    }
+
+    #[test]
+    fn session_scan_plan_follows_the_session_index_without_sorting() {
+        let (_dir, index, _keys, _payload) = session_fixture();
+        let scan = plan(
+            &index,
+            &SESSION_SCAN_SQL,
+            params![index.namespace, "claude", "session-1", "[]"],
+        );
+        assert!(
+            scan.iter().any(|line| line.contains("documents_session")),
+            "{scan:?}"
+        );
+        assert!(
+            scan.iter().all(|line| !line.contains("TEMP B-TREE")),
+            "{scan:?}"
+        );
+    }
+
+    #[test]
+    fn session_ids_plan_seeks_documents_by_rowid() {
+        let (_dir, index, _keys, _payload) = session_fixture();
+        let seek = plan(
+            &index,
+            &SESSION_IDS_SQL,
+            params![index.namespace, "claude", "session-1", "[]", "[1,2]"],
+        );
+        assert!(
+            seek.iter()
+                .any(|line| line.contains("SEARCH x USING INTEGER PRIMARY KEY")),
+            "{seek:?}"
+        );
+    }
+
+    #[test]
+    fn session_documents_come_in_entry_order() {
+        let (_dir, index, keys, payload) = session_fixture();
+        let mut observed = Vec::new();
+        index
+            .session_documents(&keys[1], Documents::All, &BTreeSet::new(), &mut |doc| {
+                let expected = if doc.entry_index == Some(0) {
+                    "needle"
+                } else {
+                    payload.as_str()
+                };
+                assert_eq!(doc.text, expected);
+                observed.push((doc.session.id, doc.entry_index));
+                Ok(())
+            })
+            .unwrap();
+        let expected: Vec<_> = (0..10)
+            .map(|entry| ("session-1".into(), Some(entry)))
+            .collect();
+        assert_eq!(observed, expected);
+    }
+
+    #[test]
+    fn fts_text_folds_the_non_ascii_case_variants_of_ascii_letters() {
+        assert_eq!(fts_text("MiXeD"), "mixed");
+        assert_eq!(
+            fts_text("\u{212A}elvin \u{017F}tate École"),
+            "kelvin state École"
+        );
+        let letter = regex::Regex::new("(?i)^[a-z]$").unwrap();
+        let variants: Vec<char> = (0x80..=0x0010_FFFF_u32)
+            .filter_map(char::from_u32)
+            .filter(|ch| letter.is_match(ch.encode_utf8(&mut [0; 4])))
+            .collect();
+        assert_eq!(variants, ['\u{017F}', '\u{212A}']);
+        assert!(
+            variants
+                .iter()
+                .all(|ch| fts_text(&ch.to_string()).is_ascii())
+        );
     }
 
     #[test]
@@ -1164,29 +1188,20 @@ mod tests {
                 [],
             )
             .unwrap();
-        for candidate in [None, Some(("needle", false))] {
+        let kinds = BTreeSet::from([Kind::Message]);
+        let prefilter = index.prefilter(Some("needle"), &keys, &kinds).unwrap();
+        let candidate = prefilter.documents(&keys[0]).unwrap();
+        assert!(matches!(candidate, Documents::Only(ids) if ids.len() == 1));
+        for documents in [Documents::All, candidate] {
             let mut found = Vec::new();
             index
-                .documents(
-                    &keys[..1],
-                    &BTreeSet::from([Kind::Message]),
-                    candidate,
-                    &mut |doc| {
-                        found.push(doc.text);
-                        Ok(())
-                    },
-                )
+                .session_documents(&keys[0], documents, &kinds, &mut |doc| {
+                    found.push(doc.text);
+                    Ok(())
+                })
                 .unwrap();
             assert_eq!(found, ["needle"]);
         }
-        let mut empty_count = 0;
-        index
-            .documents(&[], &BTreeSet::new(), None, &mut |_| {
-                empty_count += 1;
-                Ok(())
-            })
-            .unwrap();
-        assert_eq!(empty_count, 0);
         let mut events = Vec::new();
         index
             .visit_events(&keys[1], 0, i64::MAX, &mut |event| {
@@ -1195,29 +1210,5 @@ mod tests {
             })
             .unwrap();
         assert_eq!(events, [Some(1_794_787_200_000), Some(1_794_787_200_000)]);
-    }
-
-    #[test]
-    #[ignore = "bounded release measurement; run explicitly with --release --ignored --nocapture"]
-    fn candidate_query_release_scaling() {
-        for count in [1000, 2000, 4000] {
-            let (_dir, index, keys) = fixture(count);
-            for query in ["missing", "needle"] {
-                let old = measure(&index, &keys, query, true);
-                let new = measure(&index, &keys, query, false);
-                assert_eq!(old.0, new.0);
-                println!(
-                    "documents={} query={query} legacy_rows={} legacy_vm_steps={} legacy_us={} corrected_rows={} corrected_vm_steps={} corrected_us={}",
-                    count * 2,
-                    old.0,
-                    old.1,
-                    old.2,
-                    new.0,
-                    new.1,
-                    new.2
-                );
-            }
-            index.verify_integrity().unwrap();
-        }
     }
 }

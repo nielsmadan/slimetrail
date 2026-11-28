@@ -332,9 +332,9 @@ fn private_file(path: &Path, contents: &str) {
 }
 
 const OLDER: [&str; 3] = [
-    "index-v3.sqlite3",
-    "index-v3.sqlite3-wal",
-    "index-v3.sqlite3-shm",
+    "index-v4.sqlite3",
+    "index-v4.sqlite3-wal",
+    "index-v4.sqlite3-shm",
 ];
 
 fn older_present(ctx: &Context) -> Vec<bool> {
@@ -345,7 +345,7 @@ fn older_present(ctx: &Context) -> Vec<bool> {
 }
 
 #[test]
-fn v3_index_is_kept_until_v4_publishes_a_session() {
+fn v4_index_is_kept_until_v5_publishes_a_session() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = context(dir.path());
     let transcript = claude(&ctx, "one", "first text");
@@ -363,14 +363,14 @@ fn v3_index_is_kept_until_v4_publishes_a_session() {
     let skipped = refresh(&ctx, &selected(Agent::Claude), &gated).unwrap();
     assert_eq!(codes(&skipped), ["index_required"]);
     let db = Connection::open_with_flags(
-        ctx.index_dir.join("index-v4.sqlite3"),
+        ctx.index_dir.join("index-v5.sqlite3"),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )
     .unwrap();
     let version: u32 = db
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 4);
+    assert_eq!(version, 5);
     drop(db);
     drop(IndexSession::open(&ctx).unwrap());
     assert_eq!(older_present(&ctx), [true, true, true]);
@@ -558,7 +558,7 @@ fn fts_documents_keep_original_text_and_native_titles_with_fallbacks() {
         .unwrap();
     let mut docs = Vec::new();
     lease
-        .visit_documents(&key("one"), Some(("unlikely", false)), &mut |doc| {
+        .visit_documents(&key("one"), Some("unlikely"), &mut |doc| {
             docs.push(doc);
             Ok(())
         })
@@ -567,7 +567,7 @@ fn fts_documents_keep_original_text_and_native_titles_with_fallbacks() {
     assert_eq!(docs[0].text, "ASCII Quote \" percent% abc\0tail ſensitive");
     docs.clear();
     lease
-        .visit_documents(&key("one"), Some(("NATIVE", true)), &mut |doc| {
+        .visit_documents(&key("one"), Some("NATIVE"), &mut |doc| {
             docs.push(doc);
             Ok(())
         })
@@ -587,7 +587,7 @@ fn fts_documents_keep_original_text_and_native_titles_with_fallbacks() {
     assert_eq!(docs[0].kind, "message");
     for query in ["\" OR abc", "%", "ab", "\0", "ſ"] {
         lease
-            .visit_documents(&key("one"), Some((query, false)), &mut |_| Ok(()))
+            .visit_documents(&key("one"), Some(query), &mut |_| Ok(()))
             .unwrap();
     }
     lease.verify_integrity().unwrap();
@@ -689,7 +689,7 @@ fn global_document_stream_is_ordered_and_scoped_to_refreshed_agents() {
         .unwrap();
     let mut found = Vec::new();
     lease
-        .visit_search_documents(Some(("NEEDLE", false)), &mut |doc| {
+        .visit_search_documents(Some("NEEDLE"), &mut |doc| {
             found.push((doc.session.id, doc.text));
             Ok(())
         })
@@ -963,7 +963,7 @@ fn long_session_replacement_preserves_entries_foreign_keys_and_fts() {
         );
         let mut documents = 0;
         index
-            .visit_documents(&key("long"), Some(("needle", false)), &mut |_| {
+            .visit_documents(&key("long"), Some("needle"), &mut |_| {
                 documents += 1;
                 Ok(())
             })
@@ -1153,7 +1153,7 @@ fn unterminated_final_record_is_searchable_then_completed_without_duplicates() {
     assert_eq!(result.diagnostics, []);
     let mut found = Vec::new();
     lease
-        .visit_documents(&key, Some(("torn title", false)), &mut |doc| {
+        .visit_documents(&key, Some("torn title"), &mut |doc| {
             found.push((doc.kind, doc.text));
             Ok(())
         })
@@ -1386,14 +1386,10 @@ fn droid_settings_change_reparses_and_codex_title_change_resumes() {
     );
     let mut titles = Vec::new();
     lease
-        .visit_documents(
-            &canonical(Agent::Codex),
-            Some(("second", false)),
-            &mut |doc| {
-                titles.push((doc.kind, doc.text));
-                Ok(())
-            },
-        )
+        .visit_documents(&canonical(Agent::Codex), Some("second"), &mut |doc| {
+            titles.push((doc.kind, doc.text));
+            Ok(())
+        })
         .unwrap();
     assert_eq!(
         titles
@@ -1814,7 +1810,7 @@ fn compact_scans_read_only_tool_result_tails_while_reads_return_the_whole_text()
         found
     };
     let tail = &body[usize::try_from(tail_start).unwrap()..];
-    for candidate in [None, Some(("tailmark", false)), Some(("é", false))] {
+    for candidate in [None, Some("tailmark"), Some("é")] {
         assert_eq!(
             documents(&lease, candidate),
             [tail, "short tailmark"],
@@ -1918,7 +1914,7 @@ fn contentless_fts_survives_cascaded_deletes_appends_and_coverage_flips() {
     lease.refresh(&agents, &RefreshOptions::QUERY).unwrap();
     let mut hits = Vec::new();
     lease
-        .visit_documents(&key("tool"), Some(("early", false)), &mut |doc| {
+        .visit_documents(&key("tool"), Some("early"), &mut |doc| {
             hits.push((doc.entry_index, doc.text.len()));
             Ok(())
         })
@@ -2425,7 +2421,7 @@ fn integrity_check_rejects_fts_text_that_no_longer_matches_its_document() {
     db.execute("DELETE FROM search_fts WHERE rowid=?1", [id])
         .unwrap();
     db.execute(
-        "INSERT INTO search_fts(rowid,ascii_lower) VALUES(?1,'unrelated words')",
+        "INSERT INTO search_fts(rowid,folded) VALUES(?1,'unrelated words')",
         [id],
     )
     .unwrap();
@@ -2469,7 +2465,7 @@ fn integrity_check_samples_large_indexes_reproducibly() {
     db.execute("DELETE FROM search_fts WHERE rowid=?1", [first])
         .unwrap();
     db.execute(
-        "INSERT INTO search_fts(rowid,ascii_lower) VALUES(?1,'unrelated words')",
+        "INSERT INTO search_fts(rowid,folded) VALUES(?1,'unrelated words')",
         [first],
     )
     .unwrap();

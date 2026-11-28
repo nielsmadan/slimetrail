@@ -8,8 +8,8 @@ use std::{
     time::Duration,
 };
 
-pub const VERSION: u32 = 4;
-pub const DATABASE: &str = "index-v4.sqlite3";
+pub const VERSION: u32 = 5;
+pub const DATABASE: &str = "index-v5.sqlite3";
 const LAYOUT: i32 = 2;
 const SIDECARS: [&str; 3] = ["-wal", "-shm", "-journal"];
 
@@ -48,14 +48,13 @@ CREATE TABLE search_documents(
  document_id INTEGER PRIMARY KEY,
  namespace TEXT NOT NULL, agent TEXT NOT NULL, id TEXT NOT NULL, source TEXT NOT NULL,
  entry_index INTEGER, kind TEXT NOT NULL, text_start INTEGER NOT NULL,
- has_non_ascii INTEGER NOT NULL, has_nul INTEGER NOT NULL,
+ has_nul INTEGER NOT NULL,
  FOREIGN KEY(namespace,agent,id,source) REFERENCES sessions(namespace,agent,id,source) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
  FOREIGN KEY(namespace,agent,id,source,entry_index) REFERENCES entries(namespace,agent,id,source,entry_index) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED
 );
 CREATE INDEX documents_session ON search_documents(namespace,agent,id,source,entry_index);
-CREATE INDEX documents_non_ascii ON search_documents(namespace,document_id) WHERE has_non_ascii=1;
 CREATE INDEX documents_nul ON search_documents(namespace,document_id) WHERE has_nul=1;
-CREATE VIRTUAL TABLE search_fts USING fts5(ascii_lower,content='',contentless_delete=1,tokenize='trigram case_sensitive 1',detail=full);
+CREATE VIRTUAL TABLE search_fts USING fts5(folded,content='',contentless_delete=1,tokenize='trigram case_sensitive 1',detail=full);
 CREATE TABLE throughput(agent TEXT NOT NULL, coverage TEXT NOT NULL, bytes INTEGER NOT NULL, micros INTEGER NOT NULL, PRIMARY KEY(agent,coverage));
 ";
 

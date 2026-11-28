@@ -2420,7 +2420,7 @@ mod tests {
             assert_ne!(session.title_origin, Some(TitleOrigin::Native));
             let mut found = 0;
             index
-                .visit_search_documents(Some(("outage needle", false)), &mut |doc| {
+                .visit_search_documents(Some("outage needle"), &mut |doc| {
                     found += usize::from(doc.text.contains("outage needle"));
                     Ok(())
                 })

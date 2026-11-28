@@ -16,7 +16,7 @@ pub enum Agent {
     Droid,
     Pi,
 }
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, PartialOrd, Ord, Hash)]
 pub struct SessionKey {
     pub agent: Agent,
     pub id: String,
