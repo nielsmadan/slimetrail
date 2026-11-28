@@ -900,7 +900,7 @@ mod tests {
     use super::*;
     use crate::{
         Context, Entry, SessionKey, sources,
-        testing::{context, context_at},
+        testing::{context, context_at, devin_store},
     };
     use std::{
         cell::Cell,
@@ -1607,15 +1607,10 @@ mod tests {
     fn devin_database_written_after_snapshot_ingests_the_snapshot() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = context(dir.path());
-        fs::create_dir_all(ctx.roots.devin_sessions_db.parent().unwrap()).unwrap();
-        let store = rusqlite::Connection::open(&ctx.roots.devin_sessions_db).unwrap();
+        let store = devin_store(&ctx);
         store
             .execute_batch(
-                "PRAGMA journal_mode=WAL;
-                CREATE TABLE sessions(id TEXT PRIMARY KEY, working_directory TEXT, title TEXT, created_at INTEGER, last_activity_at INTEGER, main_chain_id INTEGER, hidden INTEGER);
-                CREATE TABLE message_nodes(row_id INTEGER PRIMARY KEY, session_id TEXT, node_id INTEGER, parent_node_id INTEGER, chat_message TEXT, created_at INTEGER, metadata TEXT);
-                CREATE TABLE subagent_heads(session_id TEXT, agent_id TEXT, chain_node_id INTEGER, updated_at INTEGER, PRIMARY KEY(session_id, agent_id)) WITHOUT ROWID;
-                INSERT INTO sessions VALUES('stable', '/fixture', 'Devin title', 1786356000, 1786356300, 1, 0);",
+                "INSERT INTO sessions VALUES('stable', '/fixture', 'Devin title', 1786356000, 1786356300, 1, 0);",
             )
             .unwrap();
         let node = |id: i64, parent: Option<i64>, text: &str| {
@@ -1690,10 +1685,11 @@ mod tests {
             &ctx.roots.claude_projects.join("project/source.jsonl"),
             "claude text",
         );
-        fs::create_dir_all(ctx.roots.opencode_db.parent().unwrap()).unwrap();
-        rusqlite::Connection::open(&ctx.roots.opencode_db)
-            .unwrap()
-            .execute_batch("CREATE TABLE session(id TEXT,directory TEXT,title TEXT,time_created INTEGER,time_updated INTEGER); CREATE TABLE message(id TEXT,session_id TEXT,time_created INTEGER,data TEXT); CREATE TABLE part(id TEXT,message_id TEXT,time_created INTEGER,data TEXT); INSERT INTO session VALUES('stable','/fixture','OpenCode title',1,2);")
+        let store = devin_store(&ctx);
+        store
+            .execute_batch(
+                "INSERT INTO sessions VALUES('stable','/fixture','Devin title',1,2,NULL,0);",
+            )
             .unwrap();
         let mut index = IndexSession::open(&ctx).unwrap();
         let held = Rc::new(std::cell::RefCell::new(Vec::new()));
@@ -1704,13 +1700,13 @@ mod tests {
                 held: Rc::clone(&held),
             })
         };
-        let readers = vec![probe(Agent::Claude), probe(Agent::Opencode)];
-        let agents = BTreeSet::from([Agent::Claude, Agent::Opencode]);
+        let readers = vec![probe(Agent::Claude), probe(Agent::Devin)];
+        let agents = BTreeSet::from([Agent::Claude, Agent::Devin]);
         let result = run_sources(&mut index, &agents, readers).unwrap();
         assert_eq!(codes(&result), [] as [&str; 0]);
         assert_eq!(result.data.unwrap().reparsed, 2);
         assert_eq!(held.take(), [0, 1]);
-        assert_eq!(keys(&index), ["claude:stable", "opencode:stable"]);
+        assert_eq!(keys(&index), ["claude:stable", "devin:stable"]);
     }
 
     fn two_sessions(ctx: &Context) -> IndexSession {

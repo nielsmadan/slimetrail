@@ -8,6 +8,8 @@ from unittest import mock
 
 import benchmark
 
+FIXTURE_DATABASE = "index-v42.sqlite3"
+
 
 class ToolOutputTests(unittest.TestCase):
     def test_seeded_mix_and_determinism(self):
@@ -97,7 +99,7 @@ class AggregateIndexTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             index = Path(directory)
             with contextlib.closing(
-                sqlite3.connect(index / "index-v3.sqlite3")
+                sqlite3.connect(index / FIXTURE_DATABASE)
             ) as connection:
                 connection.executescript(
                     "CREATE TABLE sessions(id TEXT);"
@@ -110,7 +112,7 @@ class AggregateIndexTests(unittest.TestCase):
     def test_index_bytes_include_pages_still_in_the_wal(self):
         with tempfile.TemporaryDirectory() as directory:
             index = Path(directory)
-            path = index / "index-v3.sqlite3"
+            path = index / FIXTURE_DATABASE
             with contextlib.closing(sqlite3.connect(path)) as writer:
                 writer.executescript(
                     "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;"

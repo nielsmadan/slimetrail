@@ -79,15 +79,13 @@ struct Common {
     #[arg(long, global = true)]
     droid: bool,
     #[arg(long, global = true)]
-    opencode: bool,
-    #[arg(long, global = true)]
     pi: bool,
     #[arg(long, global = true)]
     all: bool,
     #[arg(
         long,
         global = true,
-        help = "Select AGENT_HARNESS (claude/codex/cursor/devin/droid/opencode/pi)"
+        help = "Select AGENT_HARNESS (claude/codex/cursor/devin/droid/pi)"
     )]
     current: bool,
 }
@@ -287,6 +285,7 @@ fn execute(
         .ok_or_else(|| Error::InvalidArgument("HOME is required to resolve store roots".into()))?;
     let cwd = std::env::current_dir().map_err(output_error)?;
     let time_zone = zone(cli.common.time_zone.as_deref(), env)?;
+    let filter = filter(&cli.common, env, &home, &cwd)?;
     let config_path = config::path(&home, env);
     let config = configure(&cli.command, &config_path)?;
     let is_json = cli.common.format == "json";
@@ -307,7 +306,6 @@ fn execute(
         path: config_path,
         terminal,
     };
-    let filter = filter(&cli.common, env, &home, &cwd)?;
     match &cli.command {
         Command::Search(args) => {
             run_search(&ctx, refreshing, &mut gate, filter, args, is_json, out)
@@ -608,7 +606,6 @@ fn filter(
         (common.cursor, Agent::Cursor),
         (common.devin, Agent::Devin),
         (common.droid, Agent::Droid),
-        (common.opencode, Agent::Opencode),
         (common.pi, Agent::Pi),
     ]
     .into_iter()
@@ -622,8 +619,7 @@ fn filter(
                 .parse()
                 .map_err(|_| {
                     Error::InvalidArgument(
-                        "AGENT_HARNESS must name claude, codex, cursor, devin, droid, opencode, or pi"
-                            .into(),
+                        "AGENT_HARNESS must name claude, codex, cursor, devin, droid, or pi".into(),
                     )
                 })?,
         );

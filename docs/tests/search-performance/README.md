@@ -11,9 +11,9 @@ timeout 900 just build
 timeout 900 python3 scripts/benchmark.py
 ```
 
-The default generator creates 50 sessions per agent and 200 message entries per session, across seven supported formats (Claude, Codex, Cursor, Devin, Droid, OpenCode, Pi), in an owned temporary directory below `.local/`. Every tenth message contains `needle`, the next contains `café`, and the rest contain ASCII filler. Besides messages, each session carries reasoning blocks, tool calls and tool results in the agent's own record shape; tool-result lengths follow a seeded, deterministic mix (60% under 1 KB, 30% 1–16 KB, 10% 16–256 KB). Cursor has companion JSON metadata; OpenCode uses a synthetic SQLite DB; Devin uses a synthetic `cli/sessions.db` (WAL) with `sessions`, `message_nodes` and `subagent_heads`. Native titles exist for Cursor/Devin/Droid/OpenCode/Pi. This measures format plumbing and text volume: message text is repetitive filler and the tool-result size mix is chosen, not measured from real stores, so the corpus is not a realistic distribution of message or tool-result lengths.
+The default generator creates 50 sessions per agent and 200 message entries per session across six supported formats (Claude, Codex, Cursor, Devin, Droid, Pi) in an owned temporary directory below `.local/`. Every tenth message contains `needle`, the next contains `café`, and the rest contain ASCII filler. Each session also carries reasoning blocks, tool calls and tool results in the agent's own record shape. Tool-result lengths follow a seeded, deterministic mix (60% under 1 KB, 30% 1–16 KB, 10% 16–256 KB). Cursor has companion JSON metadata. Devin uses a synthetic `cli/sessions.db` (WAL) with `sessions`, `message_nodes` and `subagent_heads`. Cursor, Devin, Droid and Pi have native titles. The repetitive message text and preset tool-result size mix exercise format handling and text volume.
 
-The driver records one cold index, one index warmup, five warm indexes, five OpenCode-only and Claude-only inventories, then a warmup and five measurements each for `needle`, `ed`, `café`, and regex `needle|café`. Queries use `--scope all --max-snippets 0 --format json --time-zone UTC`. It appends one message to one synthetic Claude transcript and records a final incremental refresh. `--sessions`, `--entries` and `--repeat` adjust workload/repetitions; preserve them for comparisons.
+By default the driver records one cold index, one index warmup, five warm indexes and five Claude-only warm inventories. It then runs a warmup and five measurements each for `needle`, `ed`, `café` and regex `needle|café`. Queries use `--scope all --max-snippets 0 --format json --time-zone UTC`. The driver appends one message to a synthetic Claude transcript and records a final incremental refresh. The Claude-only inventory requires Claude in the selected agents, and the mutation also requires synthetic sources. Keep `--sessions`, `--entries` and `--repeat` consistent when comparing runs.
 
 `just bench` runs this synthetic procedure and validates complete coverage, warm reuse, exactly one changed-source reparse and cleanup. Scheduled CI retains its aggregate output as an artifact without a timing threshold.
 
@@ -29,7 +29,7 @@ Real sources require explicit opt-in:
 timeout 900 python3 scripts/benchmark.py --real
 ```
 
-This captures the existing environment's root overrides and selects all seven agents by default. For a declared subset, use e.g. `--real --agents pi opencode`; a subset does not establish all-agent coverage. The default per-command deadline is 180 seconds, and total driver budget is 840 seconds. Larger runs may override `--timeout` and `--total-timeout`; place an outer `timeout` above the total budget to leave time for cleanup. The driver terminates a timed-out child before deleting its workspace. A real run never performs the changed-source mutation.
+This captures the existing environment's root overrides and selects all six agents by default. To measure only Pi and Devin, use `--real --agents pi devin`. The default per-command deadline is 180 seconds, and the total driver budget is 840 seconds. Larger runs may override `--timeout` and `--total-timeout`. Set the outer `timeout` above the total budget to leave time for cleanup. The driver terminates a timed-out child before deleting its workspace. A real run never performs the changed-source mutation.
 
 ## Privacy, capacity and outputs
 
@@ -41,22 +41,20 @@ Cleanup runs in `finally`, including child failures, deadlines and SIGTERM. SIGK
 
 ## Interpretation
 
-Durations use `time.monotonic` around a complete CLI invocation. Warm query medians include discovery/refresh and all-agent OpenCode snapshots; they are not cache-only query latency. OpenCode-only inventory timing includes the entire CLI refresh and is not isolated copy overhead. Cold index means absent index, with OS caches uncontrolled. There is one concurrent CLI process, one cold sample and one synthetic mutation sample; warm queries have a discarded warmup plus the configured repeat count. Background machine load is uncontrolled. No p95 estimate is inferred from five samples.
+Durations use `time.monotonic` around a complete CLI invocation. Warm query medians include discovery and refresh, including a Devin database snapshot and enumeration when Devin is selected. Claude-only inventory timing includes the entire CLI refresh. A cold run starts with an absent index and leaves OS caches uncontrolled. The driver runs one CLI process at a time and takes one cold sample and one synthetic mutation sample. Warm queries have a discarded warmup plus the configured repeat count. Background machine load is uncontrolled. No p95 estimate is inferred from five samples.
 
 Record hardware/toolchain, binary hash, actual arguments, workload dimensions, status and diagnostics, and cleanup evidence. An exit-1 measurement is useful timing for incomplete coverage, not a successful full-corpus run. A deadline is a timed-out attempt, not a slow completed measurement. Code snapshots can be identified by the binary hash when the repository has no commit yet.
 
 ## Recorded runs
 
-The 2026-11-24 runs are the current baselines, recorded before later v3 changes (separately stored tool-result tails, `secure_delete=FAST` with incremental vacuum, chunked append verification) that have not been re-measured; the 2026-11-16 v2 runs are historical.
+The 2026-11-24 v3 runs covered seven agents, including OpenCode. They predate separately stored tool-result tails, `secure_delete=FAST` with incremental vacuum, chunked append verification and the removal of OpenCode. The six agents in the 2026-11-16 v2 all-agent runs included OpenCode and predated Devin support.
 
-- [2026-11-24 real per-agent cold builds](runs/2026-11-24-per-agent-real.md): index v3, each store indexed separately under compact and full coverage; source of the first-build estimate defaults.
-- [2026-11-24 synthetic per-agent measurements](runs/2026-11-24-per-agent-synthetic.md): the extended generator (reasoning, tool calls/results, Devin) under both coverages.
-- [2026-11-16 final-build synthetic measurements](runs/2026-11-16-final-synthetic.md): the last v2 default-workload baseline (six agents, messages only), after the final fallback-query fix; five warm samples and verified cleanup.
-- [2026-11-16 final-build real all-agent attempt](runs/2026-11-16-final-real-all.md): the v2 final build's cold build timed out at 900 seconds; no completed full-corpus warm/query evidence for v2.
-- [2026-11-16 final-build real Pi/OpenCode subset](runs/2026-11-16-final-real-subset.md): the v2 final build's complete subset measurements, separate from all-agent coverage.
-- [2026-11-16 earlier corrected v2 synthetic measurements](runs/2026-11-16-synthetic-v2.md): intermediate build, bundled-engine candidate plans/VM steps, and bounded long-session child-key comparison.
-
-- [2026-11-16 synthetic baseline](runs/2026-11-16-synthetic.md): the comparison baseline for the default 300-session/60,000-entry corpus.
-- [2026-11-16 real all-agent, 180-second deadline](runs/2026-11-16-real-180.md): cold timed out; index removed.
-- [2026-11-16 real all-agent, 900-second deadline](runs/2026-11-16-real-900.md): cold timed out; full-corpus warm/query performance remains unestablished; index removed.
-- [2026-11-16 real Pi/OpenCode subset](runs/2026-11-16-real-subset.md): completed cold/warm/fallback queries for 371 sessions; separate subset evidence, with index removed.
+- V3 measured each of seven real stores under compact and full coverage. These measurements supplied the first-build estimate defaults. [2026-11-24 real per-agent cold builds](runs/2026-11-24-per-agent-real.md)
+- V3 generated 350 sessions across seven agents, with reasoning, tool calls and tool results under both coverages. [2026-11-24 synthetic per-agent measurements](runs/2026-11-24-per-agent-synthetic.md)
+- The final v2 synthetic run used six agents and generated messages only. It recorded five warm samples and verified cleanup after the final fallback-query fix. [2026-11-16 final-build synthetic measurements](runs/2026-11-16-final-synthetic.md)
+- The final v2 six-agent real cold build timed out at 900 seconds. [2026-11-16 final-build real all-agent attempt](runs/2026-11-16-final-real-all.md)
+- The final v2 real subset completed for Pi and OpenCode. [2026-11-16 final-build real Pi/OpenCode subset](runs/2026-11-16-final-real-subset.md)
+- An intermediate v2 build recorded bundled-engine candidate plans and VM steps, plus a bounded long-session child-key comparison. [2026-11-16 earlier corrected v2 synthetic measurements](runs/2026-11-16-synthetic-v2.md)
+- The earlier synthetic baseline used 300 sessions and 60,000 entries across six agents. [2026-11-16 synthetic baseline](runs/2026-11-16-synthetic.md)
+- The earlier six-agent real cold builds timed out and removed their indexes. [2026-11-16 real all-agent attempt, 180-second deadline](runs/2026-11-16-real-180.md), [2026-11-16 real all-agent attempt, 900-second deadline](runs/2026-11-16-real-900.md)
+- The earlier Pi/OpenCode subset completed cold, warm and fallback measurements for 371 sessions and removed its index. [2026-11-16 real Pi/OpenCode subset](runs/2026-11-16-real-subset.md)

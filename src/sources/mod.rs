@@ -4,7 +4,6 @@ pub mod cursor;
 pub mod devin;
 pub mod droid;
 pub mod jsonl;
-pub mod opencode;
 pub mod pi;
 pub mod sqlite;
 mod state;
@@ -50,15 +49,7 @@ pub trait Source {
 }
 
 pub fn registry(ctx: &Context) -> Vec<Box<dyn Source>> {
-    vec![
-        Box::new(claude::Claude::new(ctx)),
-        Box::new(codex::Codex::new(ctx)),
-        Box::new(cursor::Cursor::new(ctx)),
-        Box::new(devin::Devin::new(ctx)),
-        Box::new(droid::Droid::new(ctx)),
-        Box::new(pi::Pi::new(ctx)),
-        Box::new(opencode::Opencode::new(ctx)),
-    ]
+    registry_at(ctx, None)
 }
 
 pub fn source_for(ctx: &Context, agent: Agent) -> Option<Box<dyn Source>> {
@@ -67,14 +58,22 @@ pub fn source_for(ctx: &Context, agent: Agent) -> Option<Box<dyn Source>> {
         .find(|source| source.agent() == agent)
 }
 
-pub(crate) fn registry_in(ctx: &Context, staging: &std::path::Path) -> Vec<Box<dyn Source>> {
+pub(crate) fn registry_in(ctx: &Context, staging: &Path) -> Vec<Box<dyn Source>> {
+    registry_at(ctx, Some(staging))
+}
+
+fn registry_at(ctx: &Context, staging: Option<&Path>) -> Vec<Box<dyn Source>> {
+    let cursor = staging.map_or_else(
+        || cursor::Cursor::new(ctx),
+        |path| cursor::Cursor::with_staging(ctx, path),
+    );
+    let devin = staging.map_or_else(|| devin::Devin::new(ctx), devin::Devin::with_staging);
     vec![
         Box::new(claude::Claude::new(ctx)),
         Box::new(codex::Codex::new(ctx)),
-        Box::new(cursor::Cursor::with_staging(ctx, staging)),
-        Box::new(devin::Devin::with_staging(staging)),
+        Box::new(cursor),
+        Box::new(devin),
         Box::new(droid::Droid::new(ctx)),
         Box::new(pi::Pi::new(ctx)),
-        Box::new(opencode::Opencode::with_staging(staging)),
     ]
 }

@@ -17,11 +17,10 @@ from collections import Counter
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-AGENTS = ("claude", "codex", "cursor", "devin", "droid", "opencode", "pi")
+AGENTS = ("claude", "codex", "cursor", "devin", "droid", "pi")
 RESERVE = 2 * 1024**3
 DIAGNOSTICS = {
     "source_unavailable",
-    "unsupported_legacy_store",
     "unsupported_transcript",
     "metadata_unavailable",
     "malformed_metadata",
@@ -93,7 +92,6 @@ def roots(env):
                 ),
             )
         ],
-        "opencode": [value("OPENCODE_DB", data / "opencode/opencode.db")],
     }
 
 
@@ -254,58 +252,6 @@ def jsonl_record(agent, event):
     return {"type": "message", "timestamp": TIMESTAMP, "message": message}
 
 
-def write_opencode(database, sessions, entries):
-    database.parent.mkdir(parents=True, exist_ok=True)
-    with contextlib.closing(sqlite3.connect(database)) as connection:
-        connection.executescript(
-            "CREATE TABLE session(id TEXT PRIMARY KEY, directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER); CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT); CREATE TABLE part(id TEXT PRIMARY KEY, message_id TEXT, time_created INTEGER, data TEXT);"
-        )
-        for number in range(sessions):
-            identity = f"bench-{number:05}"
-            connection.execute(
-                "INSERT INTO session VALUES(?,?,?,?,?)",
-                (
-                    identity,
-                    "/fixture/project",
-                    "Benchmark",
-                    1794787200000,
-                    1794787200000,
-                ),
-            )
-            count = 0
-            pending = {}
-            for event in events("opencode", number, entries):
-                kind = event["kind"]
-                if kind == "call":
-                    pending[event["id"]] = event["input"]
-                    continue
-                role = "user" if kind == "user" else "assistant"
-                if kind == "user":
-                    part = {"type": "text", "text": event["text"]}
-                elif kind == "reasoning":
-                    part = {"type": "reasoning", "text": event["text"]}
-                else:
-                    part = {
-                        "type": "tool",
-                        "tool": "shell",
-                        "state": {
-                            "input": pending.pop(event["id"], {}),
-                            "output": event["text"],
-                        },
-                    }
-                item = f"{identity}-{count}"
-                count += 1
-                connection.execute(
-                    "INSERT INTO message VALUES(?,?,?,?)",
-                    (item, identity, 1794787200000, json.dumps({"role": role})),
-                )
-                connection.execute(
-                    "INSERT INTO part VALUES(?,?,?,?)",
-                    (item, item, 1794787200000, json.dumps(part)),
-                )
-        connection.commit()
-
-
 def devin_message(role, source, content):
     return {
         "role": role,
@@ -389,7 +335,7 @@ def synthetic(base, sessions, entries):
     stores = roots(env)
     changed = None
     for agent in AGENTS:
-        if agent in ("opencode", "devin"):
+        if agent == "devin":
             continue
         for number in range(sessions):
             identity = f"bench-{number:05}"
@@ -442,7 +388,6 @@ def synthetic(base, sessions, entries):
                     stream.write(json.dumps(jsonl_record(agent, event)) + "\n")
             if agent == "claude" and number == 0:
                 changed = path
-    write_opencode(stores["opencode"][0], sessions, entries)
     write_devin(stores["devin"][0], sessions, entries)
     return env, changed
 
@@ -760,8 +705,6 @@ def main():
         emit({"indexed_dimensions": aggregate_index(index)})
         measure("warmup_index", ["index"])
         measure("warm_index", ["index"], args.repeat)
-        if "opencode" in args.agents:
-            measure("warm_opencode_inventory", ["index", "--opencode"], args.repeat)
         if "claude" in args.agents:
             measure("warm_claude_inventory", ["index", "--claude"], args.repeat)
         for label, query in (

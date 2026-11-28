@@ -27,7 +27,6 @@ const fn calibration(agent: Agent, coverage: Coverage) -> Rate {
         Agent::Cursor => (rate(238_000, 0.09), rate(238_000, 0.09)),
         Agent::Devin => (rate(31_000, 0.16), rate(28_000, 0.24)),
         Agent::Droid => (rate(34_000, 1.11), rate(7_200, 2.40)),
-        Agent::Opencode => (rate(63_000, 0.36), rate(57_000, 0.40)),
         Agent::Pi => (rate(30_000, 1.26), rate(13_000, 2.06)),
     };
     match coverage {

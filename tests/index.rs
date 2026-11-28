@@ -3,7 +3,7 @@ mod support;
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::json;
 use slimetrail::{
-    index::{DATABASE, IndexSession},
+    index::{DATABASE, IndexSession, VERSION},
     sources::{AppendState, SourceState},
     *,
 };
@@ -15,7 +15,7 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
-use support::{an_hour_later, context_at};
+use support::{an_hour_later, context_at, devin_session, devin_store};
 
 fn context(base: &Path) -> Context {
     context_at(base).cwd(base).build()
@@ -332,9 +332,9 @@ fn private_file(path: &Path, contents: &str) {
 }
 
 const OLDER: [&str; 3] = [
-    "index-v2.sqlite3",
-    "index-v2.sqlite3-wal",
-    "index-v2.sqlite3-shm",
+    "index-v3.sqlite3",
+    "index-v3.sqlite3-wal",
+    "index-v3.sqlite3-shm",
 ];
 
 fn older_present(ctx: &Context) -> Vec<bool> {
@@ -345,10 +345,10 @@ fn older_present(ctx: &Context) -> Vec<bool> {
 }
 
 #[test]
-fn older_index_is_kept_until_this_version_publishes_data() {
+fn v3_index_is_kept_until_v4_publishes_a_session() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = context(dir.path());
-    claude(&ctx, "one", "first text");
+    let transcript = claude(&ctx, "one", "first text");
     drop(IndexSession::open(&ctx).unwrap());
     for name in OLDER {
         private_file(&ctx.index_dir.join(name), "sentinel");
@@ -362,9 +362,27 @@ fn older_index_is_kept_until_this_version_publishes_data() {
     };
     let skipped = refresh(&ctx, &selected(Agent::Claude), &gated).unwrap();
     assert_eq!(codes(&skipped), ["index_required"]);
-    assert!(ctx.index_dir.join(DATABASE).exists());
+    let db = Connection::open_with_flags(
+        ctx.index_dir.join("index-v4.sqlite3"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let version: u32 = db
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 4);
+    drop(db);
     drop(IndexSession::open(&ctx).unwrap());
     assert_eq!(older_present(&ctx), [true, true, true]);
+
+    fs::remove_file(transcript).unwrap();
+    let empty = refresh(&ctx, &selected(Agent::Claude), &RefreshOptions::QUERY).unwrap();
+    assert!(!empty.incomplete);
+    assert_eq!(empty.data.unwrap().discovered, 0);
+    drop(IndexSession::open(&ctx).unwrap());
+    assert_eq!(older_present(&ctx), [true, true, true]);
+
+    claude(&ctx, "one", "first text");
     refresh(&ctx, &selected(Agent::Claude), &RefreshOptions::QUERY).unwrap();
     drop(IndexSession::open(&ctx).unwrap());
     assert_eq!(older_present(&ctx), [false, false, false]);
@@ -372,8 +390,9 @@ fn older_index_is_kept_until_this_version_publishes_data() {
 
 fn outdated_layout(ctx: &Context) {
     let db = Connection::open(ctx.index_dir.join(DATABASE)).unwrap();
-    db.execute_batch("CREATE TABLE settings(id INTEGER PRIMARY KEY); PRAGMA user_version=3;")
+    db.execute_batch("CREATE TABLE settings(id INTEGER PRIMARY KEY);")
         .unwrap();
+    db.pragma_update(None, "user_version", VERSION).unwrap();
     drop(db);
     fs::set_permissions(
         ctx.index_dir.join(DATABASE),
@@ -422,13 +441,10 @@ fn private_modes_and_exact_older_version_pruning() {
         "index-v2.sqlite3",
         "index-v2.sqlite3-wal",
         "index-v2.sqlite3-shm",
-        "index-v2.sqlite3-journal",
+        "index-v3.sqlite3-journal",
     ];
-    let kept = [
-        "index-v4.sqlite3",
-        "index-v00.sqlite3",
-        "index-v0.sqlite3.bak",
-    ];
+    let future = format!("index-v{}.sqlite3", VERSION + 1);
+    let kept = [future.as_str(), "index-v00.sqlite3", "index-v0.sqlite3.bak"];
     for name in older.iter().chain(&kept) {
         let path = ctx.index_dir.join(name);
         fs::write(&path, "sentinel").unwrap();
@@ -463,7 +479,7 @@ fn private_modes_and_exact_older_version_pruning() {
 }
 
 #[test]
-fn new_index_is_v3_in_wal_mode_with_incremental_auto_vacuum() {
+fn new_index_uses_wal_mode_with_incremental_auto_vacuum() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = context(dir.path());
     drop(IndexSession::open(&ctx).unwrap());
@@ -581,10 +597,10 @@ fn fts_documents_keep_original_text_and_native_titles_with_fallbacks() {
 fn database_wal_changes_and_partial_cache_preserve_full_inventory() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = context(dir.path());
-    fs::create_dir_all(ctx.roots.opencode_db.parent().unwrap()).unwrap();
-    let writer = Connection::open(&ctx.roots.opencode_db).unwrap();
-    writer.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE session(id TEXT,directory TEXT,title TEXT,time_created INTEGER,time_updated INTEGER); CREATE TABLE message(id TEXT,session_id TEXT,time_created INTEGER,data TEXT); CREATE TABLE part(id TEXT,message_id TEXT,time_created INTEGER,data TEXT); INSERT INTO session VALUES('one','/fixture','Title',1,2),('two','/fixture','Other',1,2); INSERT INTO message VALUES('m','one',1,'{\"role\":\"user\"}'); INSERT INTO part VALUES('p','m',1,'{\"type\":\"text\",\"text\":\"first\"}');").unwrap();
-    let agents = selected(Agent::Opencode);
+    let writer = devin_store(&ctx);
+    devin_session(&writer, "one", "first");
+    devin_session(&writer, "two", "second");
+    let agents = selected(Agent::Devin);
     assert_eq!(
         refresh(&ctx, &agents, &RefreshOptions::QUERY)
             .unwrap()
@@ -615,30 +631,28 @@ fn database_wal_changes_and_partial_cache_preserve_full_inventory() {
         (1, 1)
     );
     writer
-        .execute(
-            "UPDATE part SET data=?",
-            [json!({"type":"text","text":"later"}).to_string()],
+        .execute_batch(
+            "INSERT INTO message_nodes(session_id,node_id,parent_node_id,chat_message,created_at,metadata)
+             VALUES('one',2,1,'{\"role\":\"assistant\",\"content\":\"later\"}',1786356120,'{}');
+             UPDATE sessions SET main_chain_id=2 WHERE id='one';",
         )
         .unwrap();
     let mut lease = IndexSession::open(&ctx).unwrap();
-    assert_eq!(
-        lease
-            .refresh(&agents, &RefreshOptions::QUERY)
-            .unwrap()
-            .data
-            .unwrap()
-            .reparsed,
-        2
-    );
+    let updated = lease
+        .refresh(&agents, &RefreshOptions::QUERY)
+        .unwrap()
+        .data
+        .unwrap();
+    assert_eq!((updated.reused, updated.reparsed), (1, 1));
     assert_eq!(
         texts(
             &lease,
             &SessionKey {
-                agent: Agent::Opencode,
+                agent: Agent::Devin,
                 id: "one".into()
             }
         ),
-        ["later"]
+        ["first", "later"]
     );
     let staged: Vec<_> = fs::read_dir(ctx.index_dir.join("staging"))
         .unwrap()
@@ -815,7 +829,6 @@ fn namespace_canonicalization_does_not_bypass_reader_symlink_guards() {
 fn native_roots_below_index_are_rejected_before_cleanup() {
     for field in [
         "claude_projects",
-        "opencode_db",
         "codex_session_index",
         "devin_sessions_db",
     ] {
@@ -2373,16 +2386,17 @@ fn first_build_after_a_refused_query_takes_the_chosen_coverage() {
 fn shared_database_bytes_are_split_across_its_sessions() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = context(dir.path());
-    fs::create_dir_all(ctx.roots.opencode_db.parent().unwrap()).unwrap();
-    let writer = Connection::open(&ctx.roots.opencode_db).unwrap();
-    writer.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE session(id TEXT,directory TEXT,title TEXT,time_created INTEGER,time_updated INTEGER); CREATE TABLE message(id TEXT,session_id TEXT,time_created INTEGER,data TEXT); CREATE TABLE part(id TEXT,message_id TEXT,time_created INTEGER,data TEXT); INSERT INTO session VALUES('one','/fixture','A',1,2),('two','/fixture','B',1,2),('three','/fixture','C',1,2);").unwrap();
-    let expected: u64 = slimetrail::sources::sqlite::dependencies(&ctx.roots.opencode_db)
+    let writer = devin_store(&ctx);
+    for id in ["one", "two", "three"] {
+        devin_session(&writer, id, "needle");
+    }
+    let expected: u64 = slimetrail::sources::sqlite::dependencies(&ctx.roots.devin_sessions_db)
         .iter()
         .map(|path| fs::metadata(path).map_or(0, |m| m.len()).div_ceil(3) * 3)
         .sum();
     let estimate = IndexSession::open(&ctx)
         .unwrap()
-        .estimate(&selected(Agent::Opencode))
+        .estimate(&selected(Agent::Devin))
         .unwrap();
     assert_eq!(estimate.agents.len(), 1);
     assert_eq!(estimate.agents[0].sessions, 3);

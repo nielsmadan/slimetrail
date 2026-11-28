@@ -14,7 +14,6 @@ pub enum Agent {
     Cursor,
     Devin,
     Droid,
-    Opencode,
     Pi,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -125,8 +124,6 @@ pub struct Roots {
     pub devin_sessions_db: PathBuf,
     pub droid_sessions: PathBuf,
     pub pi_sessions: PathBuf,
-    pub opencode_db: PathBuf,
-    pub opencode_legacy_storage: PathBuf,
     pub archive: Option<PathBuf>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

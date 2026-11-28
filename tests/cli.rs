@@ -340,9 +340,7 @@ fn agent_selectors_are_additive_and_all_takes_precedence() {
     );
     assert_eq!(
         all["data"]["agents"],
-        json!([
-            "claude", "codex", "cursor", "devin", "droid", "opencode", "pi"
-        ])
+        json!(["claude", "codex", "cursor", "devin", "droid", "pi"])
     );
     assert_eq!(all["data"]["count"], 2);
     let invalid = fixture.json(&["sessions", "--all", "--current"], 2);
@@ -372,6 +370,49 @@ fn agent_selectors_are_additive_and_all_takes_precedence() {
     let selected: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(selected["data"]["agents"], all["data"]["agents"]);
     assert_eq!(selected["data"]["count"], 2);
+}
+
+#[test]
+fn removed_opencode_selectors_fail_before_writing_config_or_index() {
+    let fixture = Fixture::new();
+    for (args, message) in [
+        (["sessions", "--opencode"], "unexpected argument"),
+        (["read", "opencode:sample"], "unknown agent"),
+        (["entries", "opencode:sample"], "unknown agent"),
+    ] {
+        let output = fixture.run(&args);
+        assert_eq!(output.status.code(), Some(2));
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains(message), "{stderr}");
+    }
+    let config = fixture.root().join("config.toml");
+    let existing = "# Search preference\ncoverage = \"compact\"\n";
+    fs::write(&config, existing).unwrap();
+    let output = fixture
+        .command()
+        .env("AGENT_HARNESS", "opencode")
+        .env("SLIMETRAIL_CONFIG", &config)
+        .args([
+            "index",
+            "--current",
+            "--coverage",
+            "full",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let envelope: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(envelope["version"], 1);
+    assert_eq!(envelope["data"], Value::Null);
+    assert_eq!(envelope["diagnostics"][0]["code"], "fatal");
+    assert_eq!(
+        envelope["diagnostics"][0]["message"],
+        "invalid argument: AGENT_HARNESS must name claude, codex, cursor, devin, droid, or pi"
+    );
+    assert_eq!(fs::read_to_string(config).unwrap(), existing);
+    assert!(!fixture.root().join("index").exists());
 }
 
 #[test]

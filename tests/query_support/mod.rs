@@ -1,4 +1,4 @@
-use crate::support::context_at;
+use crate::support::{context_at, devin_session, devin_store};
 use serde_json::{Value, json};
 use slimetrail::*;
 use std::{
@@ -80,7 +80,7 @@ pub(crate) fn claude(
 pub(crate) fn event(role: &str, text: &str, time: Option<&str>) -> Value {
     json!({"type":role,"timestamp":time,"message":{"content":text}})
 }
-pub(crate) fn six(ctx: &Context) {
+pub(crate) fn supported_stores(ctx: &Context) {
     for (agent, root) in [
         (Agent::Claude, &ctx.roots.claude_projects),
         (Agent::Codex, &ctx.roots.codex_sessions),
@@ -102,39 +102,6 @@ pub(crate) fn six(ctx: &Context) {
         &ctx.roots.cursor_chats.join("hash/main/meta.json"),
         r#"{"cwd":"/fixture/project","title":"Cursor title","createdAtMs":1786356360000,"updatedAtMs":1786356480000}"#,
     );
-    fs::create_dir_all(ctx.roots.opencode_db.parent().unwrap()).unwrap();
-    let connection = rusqlite::Connection::open(&ctx.roots.opencode_db).unwrap();
-    connection.execute_batch("CREATE TABLE session(id TEXT PRIMARY KEY, directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER, parent_id TEXT, time_archived INTEGER);
-        CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT);
-        CREATE TABLE part(id TEXT PRIMARY KEY, message_id TEXT, time_created INTEGER, data TEXT);
-        INSERT INTO session VALUES('main', '/fixture/project', 'OpenCode title', 1786356000000, 1786356180000, NULL, NULL);
-        INSERT INTO message VALUES('m1', 'main', 1786356000000, '{\"role\":\"user\"}');
-        INSERT INTO message VALUES('m2', 'main', 1786356120000, '{\"role\":\"assistant\"}');").unwrap();
-    for (id, message, time, part) in [
-        (
-            "p1",
-            "m1",
-            1_786_356_060_000_i64,
-            json!({"type":"text","text":"needle opencode café 🦀"}),
-        ),
-        (
-            "p2",
-            "m2",
-            1_786_356_120_000_i64,
-            json!({"type":"reasoning","text":"Reason carefully"}),
-        ),
-        (
-            "p3",
-            "m2",
-            1_786_356_180_000_i64,
-            json!({"type":"tool","tool":"shell","state":{"input":{"command":"echo needle"},"output":"needle"}}),
-        ),
-    ] {
-        connection
-            .execute(
-                "INSERT INTO part VALUES(?,?,?,?)",
-                rusqlite::params![id, message, time, part.to_string()],
-            )
-            .unwrap();
-    }
+    let store = devin_store(ctx);
+    devin_session(&store, "main", "needle devin café 🦀");
 }

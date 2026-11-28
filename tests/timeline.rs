@@ -224,7 +224,7 @@ fn historical_until_uses_since_for_source_cutoff_not_today() {
 fn claude_cursor_children_excluded_while_other_agent_children_remain() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = context(dir.path());
-    six(&ctx);
+    supported_stores(&ctx);
     let child = ctx
         .roots
         .claude_projects

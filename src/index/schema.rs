@@ -8,8 +8,8 @@ use std::{
     time::Duration,
 };
 
-pub const VERSION: u32 = 3;
-pub const DATABASE: &str = "index-v3.sqlite3";
+pub const VERSION: u32 = 4;
+pub const DATABASE: &str = "index-v4.sqlite3";
 const LAYOUT: i32 = 2;
 const SIDECARS: [&str; 3] = ["-wal", "-shm", "-journal"];
 
@@ -57,7 +57,6 @@ CREATE INDEX documents_non_ascii ON search_documents(namespace,document_id) WHER
 CREATE INDEX documents_nul ON search_documents(namespace,document_id) WHERE has_nul=1;
 CREATE VIRTUAL TABLE search_fts USING fts5(ascii_lower,content='',contentless_delete=1,tokenize='trigram case_sensitive 1',detail=full);
 CREATE TABLE throughput(agent TEXT NOT NULL, coverage TEXT NOT NULL, bytes INTEGER NOT NULL, micros INTEGER NOT NULL, PRIMARY KEY(agent,coverage));
-PRAGMA user_version=3;
 ";
 
 pub(super) const DOCUMENTS_DELETE: &str = "CREATE TRIGGER documents_delete AFTER DELETE ON search_documents BEGIN DELETE FROM search_fts WHERE rowid=old.document_id; END;";
@@ -66,6 +65,7 @@ fn create(connection: &Connection) -> Result<()> {
     connection.execute_batch(SCHEMA)?;
     connection.execute_batch(DOCUMENTS_DELETE)?;
     connection.pragma_update(None, "application_id", LAYOUT)?;
+    connection.pragma_update(None, "user_version", VERSION)?;
     Ok(())
 }
 

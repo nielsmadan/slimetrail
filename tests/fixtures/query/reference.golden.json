@@ -207,59 +207,6 @@
     ],
     "daily": {}
   },
-  "opencode": {
-    "search": {
-      "needle": {
-        "score": 5.0,
-        "matches": 3,
-        "by_kind": {
-          "message": 1,
-          "tool": 2
-        },
-        "snippets": [
-          "[user/message] needle opencod…",
-          "[assistant/tool] …: \"echo needle\"} needl…",
-          "[assistant/tool] …eedle\"} needle"
-        ]
-      },
-      "café": {
-        "score": 3.0,
-        "matches": 1,
-        "by_kind": {
-          "message": 1
-        },
-        "snippets": [
-          "[user/message] …pencode café 🦀"
-        ]
-      },
-      "Native": null,
-      "title": {
-        "score": 5.0,
-        "matches": 1,
-        "by_kind": {
-          "title": 1
-        },
-        "snippets": [
-          "[title] …penCode title"
-        ]
-      }
-    },
-    "read": {
-      "lite": "2026-08-10T10:01:00Z [user/message]\nneedle opencode café 🦀\n\n",
-      "full": "2026-08-10T10:01:00Z [user/message]\nneedle opencode café 🦀\n\n2026-08-10T10:02:00Z [assistant/meta]\nReason carefully\n\n",
-      "log": "2026-08-10T10:01:00Z [user/message]\nneedle opencode café 🦀\n\n2026-08-10T10:02:00Z [assistant/meta]\nReason carefully\n\n2026-08-10T10:03:00Z [assistant/tool]\nshell\n{\"command\": \"echo needle\"}\nneedle\n\n"
-    },
-    "spans": [
-      {
-        "start": 1786356060000,
-        "end": 1786356180000,
-        "human_prompts": 1
-      }
-    ],
-    "daily": {
-      "2026-08-10": 120000
-    }
-  },
   "pi": {
     "search": {
       "needle": {

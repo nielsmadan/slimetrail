@@ -1,6 +1,6 @@
 #[allow(dead_code)]
 mod support;
-use rusqlite::{Connection, params};
+use rusqlite::Connection;
 use serde_json::{Value, json};
 use slimetrail::{
     sources::{
@@ -14,7 +14,6 @@ use std::{
     hash::{Hash, Hasher},
     os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
-    sync::Arc,
 };
 use support::{an_hour_later, context};
 
@@ -56,46 +55,6 @@ fn hex(value: &Value) -> String {
             write!(hex, "{byte:02x}").unwrap();
             hex
         })
-}
-
-fn opencode(ctx: &Context) -> Connection {
-    fs::create_dir_all(ctx.roots.opencode_db.parent().unwrap()).unwrap();
-    let connection = Connection::open(&ctx.roots.opencode_db).unwrap();
-    connection.execute_batch("PRAGMA journal_mode=WAL;
-        CREATE TABLE session(id TEXT PRIMARY KEY, directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER, parent_id TEXT, time_archived INTEGER);
-        CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT);
-        CREATE TABLE part(id TEXT PRIMARY KEY, message_id TEXT, time_created INTEGER, data TEXT);
-        INSERT INTO session VALUES('main', '/fixture/project', 'OpenCode title', 1786356000000, 1786356180000, NULL, NULL);
-        INSERT INTO message VALUES('m1', 'main', 1786356000000, '{\"role\":\"user\"}');
-        INSERT INTO message VALUES('m2', 'main', 1786356120000, '{\"role\":\"assistant\"}');").unwrap();
-    for (id, message, time, part) in [
-        (
-            "p1",
-            "m1",
-            1_786_356_060_000_i64,
-            json!({"type":"text", "text":"needle opencode café 🦀"}),
-        ),
-        (
-            "p2",
-            "m2",
-            1_786_356_120_000_i64,
-            json!({"type":"reasoning", "text":"Reason carefully"}),
-        ),
-        (
-            "p3",
-            "m2",
-            1_786_356_180_000_i64,
-            json!({"type":"tool", "tool":"shell", "state":{"input":{"command":"echo needle"},"output":"needle"}}),
-        ),
-    ] {
-        connection
-            .execute(
-                "INSERT INTO part VALUES(?,?,?,?)",
-                params![id, message, time, part.to_string()],
-            )
-            .unwrap();
-    }
-    connection
 }
 
 fn empty_cache() -> DiscoveryCache {
@@ -153,49 +112,50 @@ fn files(database: &Path) -> Vec<Option<(u64, Vec<u8>)>> {
 }
 
 #[test]
-fn checked_in_reference_goldens_cover_cursor_and_opencode() {
+fn cursor_matches_the_reference_golden() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = context(dir.path());
     cursor(&ctx, "main");
-    let _writer = opencode(&ctx);
-    for (agent, golden) in [
-        (
-            Agent::Cursor,
-            include_str!("fixtures/jsonl/cursor.golden.json"),
-        ),
-        (
-            Agent::Opencode,
-            include_str!("fixtures/jsonl/opencode.golden.json"),
-        ),
-    ] {
-        let source = source_for(&ctx, agent).unwrap();
-        let discovery = discover(source.as_ref(), &ctx);
-        assert_eq!(discovery.complete_agents, [agent].into());
-        let (parsed, entries) = parse(source.as_ref(), &discovery.sessions[0]);
-        assert!(parsed.complete, "{:?}", parsed.diagnostics);
-        assert_eq!(parsed.session.cwd, Some("/fixture/project".into()));
-        assert_eq!(parsed.session.title_origin, Some(TitleOrigin::Native));
-        assert!(entries.iter().all(|e| e.session == parsed.session.key));
-        assert!(entries.iter().all(|e| e.searchable == Searchable::Text));
-        let actual: Vec<_> = entries
-            .iter()
-            .map(|e| json!({"role":e.role,"kind":e.kind,"text":e.text,"timestamp":e.timestamp}))
-            .collect();
-        assert_eq!(actual, serde_json::from_str::<Vec<Value>>(golden).unwrap());
-        assert_eq!(
-            parse(source.as_ref(), &discovery.sessions[0]),
-            (parsed, entries)
-        );
-    }
+    let source = source_for(&ctx, Agent::Cursor).unwrap();
+    let discovery = discover(source.as_ref(), &ctx);
+    assert_eq!(discovery.complete_agents, [Agent::Cursor].into());
+    let (parsed, entries) = parse(source.as_ref(), &discovery.sessions[0]);
+    assert!(parsed.complete, "{:?}", parsed.diagnostics);
+    assert_eq!(parsed.session.cwd, Some("/fixture/project".into()));
+    assert_eq!(parsed.session.title_origin, Some(TitleOrigin::Native));
+    assert!(entries.iter().all(|e| e.session == parsed.session.key));
+    assert!(entries.iter().all(|e| e.searchable == Searchable::Text));
+    let actual: Vec<_> = entries
+        .iter()
+        .map(|e| json!({"role":e.role,"kind":e.kind,"text":e.text,"timestamp":e.timestamp}))
+        .collect();
+    let golden = include_str!("fixtures/jsonl/cursor.golden.json");
+    assert_eq!(actual, serde_json::from_str::<Vec<Value>>(golden).unwrap());
+    assert_eq!(
+        parse(source.as_ref(), &discovery.sessions[0]),
+        (parsed, entries)
+    );
+}
+
+fn wal_database(path: &Path) -> Connection {
+    let database = Connection::open(path).unwrap();
+    database
+        .execute_batch(
+            "PRAGMA journal_mode=WAL;
+            CREATE TABLE items(id INTEGER PRIMARY KEY);
+            INSERT INTO items VALUES(1),(2),(3);",
+        )
+        .unwrap();
+    database
 }
 
 #[test]
 fn wal_snapshot_preserves_sources_and_restricts_private_files() {
     let dir = tempfile::tempdir().unwrap();
-    let ctx = context(dir.path());
-    let _writer = opencode(&ctx);
-    let original = files(&ctx.roots.opencode_db);
-    let (snapshot, _) = sqlite::snapshot(&ctx.roots.opencode_db).unwrap();
+    let path = dir.path().join("source.db");
+    let _writer = wal_database(&path);
+    let original = files(&path);
+    let (snapshot, _) = sqlite::snapshot(&path).unwrap();
     assert_eq!(
         fs::metadata(snapshot.directory.path())
             .unwrap()
@@ -212,7 +172,7 @@ fn wal_snapshot_preserves_sources_and_restricts_private_files() {
     let private = sqlite::open(&snapshot).unwrap();
     assert_eq!(
         private
-            .query_row("SELECT count(*) FROM part", [], |r| r.get::<_, i64>(0))
+            .query_row("SELECT count(*) FROM items", [], |r| r.get::<_, i64>(0))
             .unwrap(),
         3
     );
@@ -222,7 +182,7 @@ fn wal_snapshot_preserves_sources_and_restricts_private_files() {
             .unwrap(),
         1
     );
-    assert!(private.execute("DELETE FROM part", []).is_err());
+    assert!(private.execute("DELETE FROM items", []).is_err());
     for entry in fs::read_dir(snapshot.directory.path()).unwrap() {
         assert_eq!(
             entry.unwrap().metadata().unwrap().permissions().mode() & 0o777,
@@ -232,18 +192,18 @@ fn wal_snapshot_preserves_sources_and_restricts_private_files() {
     drop(private);
     let private_path = snapshot.directory.path().to_path_buf();
     drop(snapshot);
-    assert_eq!(files(&ctx.roots.opencode_db), original);
+    assert_eq!(files(&path), original);
     assert!(!private_path.exists());
 }
 
 #[test]
 fn snapshot_copies_are_private_and_byte_identical() {
     let dir = tempfile::tempdir().unwrap();
-    let ctx = context(dir.path());
-    let _writer = opencode(&ctx);
-    let sources = sqlite::dependencies(&ctx.roots.opencode_db);
+    let path = dir.path().join("source.db");
+    let _writer = wal_database(&path);
+    let sources = sqlite::dependencies(&path);
     assert!(fs::metadata(&sources[1]).unwrap().len() > 0);
-    let (snapshot, _) = sqlite::snapshot(&ctx.roots.opencode_db).unwrap();
+    let (snapshot, _) = sqlite::snapshot(&path).unwrap();
     for (source, copy) in sources
         .iter()
         .zip(sqlite::dependencies(&snapshot.database))
@@ -260,11 +220,11 @@ fn snapshot_copies_are_private_and_byte_identical() {
 #[test]
 fn snapshots_support_wal_without_source_shm_and_readonly_sidecars() {
     let dir = tempfile::tempdir().unwrap();
-    let ctx = context(dir.path());
-    let _writer = opencode(&ctx);
+    let path = dir.path().join("source.db");
+    let _writer = wal_database(&path);
     let dest = dir.path().join("readonly/source.db");
     fs::create_dir(dest.parent().unwrap()).unwrap();
-    for (source, target) in sqlite::dependencies(&ctx.roots.opencode_db)
+    for (source, target) in sqlite::dependencies(&path)
         .iter()
         .zip(sqlite::dependencies(&dest))
         .take(2)
@@ -277,7 +237,7 @@ fn snapshots_support_wal_without_source_shm_and_readonly_sidecars() {
     let private = sqlite::open(&snapshot).unwrap();
     assert_eq!(
         private
-            .query_row("SELECT count(*) FROM part", [], |r| r.get::<_, i64>(0))
+            .query_row("SELECT count(*) FROM items", [], |r| r.get::<_, i64>(0))
             .unwrap(),
         3
     );
@@ -327,119 +287,6 @@ fn active_journals_and_symlink_dependencies_are_rejected() {
     let wal = sqlite::dependencies(&path)[1].clone();
     symlink(&path, wal).unwrap();
     assert!(sqlite::snapshot(&path).is_err());
-}
-
-#[test]
-fn opencode_reuses_cache_and_shares_one_changed_snapshot() {
-    let dir = tempfile::tempdir().unwrap();
-    let ctx = context(dir.path());
-    let writer = opencode(&ctx);
-    writer.execute_batch("INSERT INTO session VALUES('child', '/fixture/project', 'Child', 1786356000000, 1786356180000, 'main', 1786356180000);
-        INSERT INTO message VALUES('m3', 'child', 1786356000000, '{\"role\":\"user\"}');
-        INSERT INTO part VALUES('p4', 'm3', 1786356060000, '{\"type\":\"text\",\"text\":\"child prompt\"}');").unwrap();
-    let source = source_for(&ctx, Agent::Opencode).unwrap();
-    let initial = discover(source.as_ref(), &ctx);
-    assert_eq!(initial.sessions.len(), 2);
-    assert!(Arc::ptr_eq(
-        initial.sessions[0].snapshot.as_ref().unwrap(),
-        initial.sessions[1].snapshot.as_ref().unwrap()
-    ));
-    let cache = cached(&initial);
-    let unchanged = source.discover(&ctx, &cache).unwrap();
-    assert!(unchanged.sessions.iter().all(|r| r.snapshot.is_none()));
-    let child = initial
-        .sessions
-        .iter()
-        .find(|r| r.key.id == "child")
-        .unwrap();
-    let (child, entries) = parse(source.as_ref(), child);
-    assert_eq!(child.session.parent.unwrap().id, "main");
-    assert!(child.session.archived);
-    assert!(entries[0].automated);
-    writer
-        .execute(
-            "UPDATE part SET data=? WHERE id='p1'",
-            [json!({"type":"text","text":"updated opencode café 🦀"}).to_string()],
-        )
-        .unwrap();
-    let changed = source.discover(&ctx, &cache).unwrap();
-    assert!(changed.sessions.iter().all(|r| r.snapshot.is_some()));
-    assert!(
-        changed
-            .sessions
-            .iter()
-            .all(|r| r.fingerprint != cache.by_source[&r.source].fingerprint)
-    );
-    let main = changed
-        .sessions
-        .iter()
-        .find(|r| r.key.id == "main")
-        .unwrap();
-    assert_eq!(
-        parse(source.as_ref(), main).1[0].text,
-        "updated opencode café 🦀"
-    );
-    assert_eq!(
-        parse(
-            source.as_ref(),
-            initial
-                .sessions
-                .iter()
-                .find(|r| r.key.id == "main")
-                .unwrap()
-        )
-        .1[0]
-            .text,
-        "needle opencode café 🦀"
-    );
-}
-
-#[test]
-fn opencode_same_size_metadata_update_and_bad_json_invalidate() {
-    let dir = tempfile::tempdir().unwrap();
-    let ctx = context(dir.path());
-    let writer = opencode(&ctx);
-    let source = source_for(&ctx, Agent::Opencode).unwrap();
-    let first = discover(source.as_ref(), &ctx);
-    writer.execute_batch("UPDATE session SET title='Changed title!'; UPDATE part SET data='private malformed payload' WHERE id='p2';").unwrap();
-    let changed = source.discover(&ctx, &cached(&first)).unwrap();
-    assert_ne!(
-        first.sessions[0].fingerprint,
-        changed.sessions[0].fingerprint
-    );
-    let (parsed, entries) = parse(source.as_ref(), &changed.sessions[0]);
-    assert_eq!(parsed.session.title.as_deref(), Some("Changed title!"));
-    assert_eq!(entries.len(), 2);
-    assert!(!parsed.complete);
-    assert_eq!(
-        parsed.diagnostics[0].message,
-        "OpenCode contains malformed message or part records"
-    );
-}
-
-#[test]
-fn missing_legacy_and_schema_mismatch_stores_are_incomplete() {
-    let dir = tempfile::tempdir().unwrap();
-    let ctx = context(dir.path());
-    let source = source_for(&ctx, Agent::Opencode).unwrap();
-    assert_eq!(
-        discover(source.as_ref(), &ctx).diagnostics[0].code,
-        "source_unavailable"
-    );
-    fs::create_dir_all(&ctx.roots.opencode_legacy_storage).unwrap();
-    let legacy = discover(source.as_ref(), &ctx);
-    assert!(legacy.complete_agents.is_empty());
-    assert_eq!(legacy.diagnostics[0].code, "unsupported_legacy_store");
-    Connection::open(&ctx.roots.opencode_db)
-        .unwrap()
-        .execute_batch("CREATE TABLE session(private TEXT);")
-        .unwrap();
-    let broken = discover(source.as_ref(), &ctx);
-    assert!(broken.complete_agents.is_empty());
-    assert_eq!(
-        broken.diagnostics[0].message,
-        "OpenCode database could not be read consistently or has an unsupported schema"
-    );
 }
 
 #[test]
@@ -596,34 +443,6 @@ fn cursor_companion_directory_symlink_reports_incomplete() {
     assert!(found.sessions.is_empty());
     assert!(found.complete_agents.is_empty());
     assert_eq!(found.diagnostics[0].code, "source_unavailable");
-}
-
-#[test]
-fn opencode_enumerates_sessions_missing_from_partial_cache() {
-    let dir = tempfile::tempdir().unwrap();
-    let ctx = context(dir.path());
-    let writer = opencode(&ctx);
-    writer
-        .execute_batch(
-            "INSERT INTO session VALUES('other', '/fixture/project', 'Other', 1, 2, NULL, NULL)",
-        )
-        .unwrap();
-    let source = source_for(&ctx, Agent::Opencode).unwrap();
-    let initial = discover(source.as_ref(), &ctx);
-    let mut partial = cached(&initial);
-    partial
-        .by_source
-        .retain(|_, cached| cached.key.id == "main");
-    let found = source.discover(&ctx, &partial).unwrap();
-    assert_eq!(
-        found
-            .sessions
-            .iter()
-            .map(|raw| raw.key.id.as_str())
-            .collect::<std::collections::BTreeSet<_>>(),
-        std::collections::BTreeSet::from(["main", "other"])
-    );
-    assert!(found.complete_agents.contains(&Agent::Opencode));
 }
 
 #[test]

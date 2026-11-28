@@ -19,8 +19,8 @@ fn synthetic_roots_never_depend_on_process_environment() {
         temp.path().join("codex/session_index.jsonl")
     );
     assert_eq!(
-        roots.opencode_db,
-        temp.path().join("data/opencode/opencode.db")
+        roots.devin_sessions_db,
+        temp.path().join("data/devin/cli/sessions.db")
     );
     assert_eq!(roots.claude_projects, temp.path().join(".claude/projects"));
 }
@@ -40,7 +40,6 @@ fn explicit_roots_win_and_archives_keep_agent_home() {
         "PI_SESSIONS_DIR",
         "PI_CODING_AGENT_SESSION_DIR",
         "PI_CODING_AGENT_DIR",
-        "OPENCODE_DB",
         "XDG_DATA_HOME",
     ];
     let env = names
@@ -70,11 +69,6 @@ fn explicit_roots_win_and_archives_keep_agent_home() {
             "/fixture/FACTORY_HOME_OVERRIDE/.factory/sessions",
         ),
         (roots.pi_sessions, "/fixture/PI_SESSIONS_DIR"),
-        (roots.opencode_db, "/fixture/OPENCODE_DB"),
-        (
-            roots.opencode_legacy_storage,
-            "/fixture/XDG_DATA_HOME/opencode/storage",
-        ),
         (
             roots.archive.unwrap(),
             "/fixture/XDG_DATA_HOME/ringleader/archive",
@@ -131,8 +125,8 @@ fn enums_and_exact_references_round_trip() {
         Agent::Claude,
         Agent::Codex,
         Agent::Cursor,
+        Agent::Devin,
         Agent::Droid,
-        Agent::Opencode,
         Agent::Pi,
     ] {
         let key: SessionKey = format!("{agent}:synthetic:child").parse().unwrap();
@@ -206,10 +200,6 @@ fn agent_home_overrides_supply_default_subdirectories() {
         home.join(".local/share/devin/cli/sessions.db")
     );
     assert_eq!(defaults.pi_sessions, home.join(".pi/agent/sessions"));
-    assert_eq!(
-        defaults.opencode_db,
-        home.join(".local/share/opencode/opencode.db")
-    );
 }
 
 #[test]

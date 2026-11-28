@@ -1,3 +1,5 @@
+use rusqlite::{Connection, params};
+use serde_json::json;
 use slimetrail::{Context, Coverage, Roots, Session, SessionKey, TitleOrigin, resolve_roots};
 use std::{
     collections::BTreeMap,
@@ -19,6 +21,32 @@ fn env(base: &Path, codex_home: bool, data_home: bool) -> BTreeMap<String, Strin
 
 pub(crate) fn roots_at(base: &Path) -> Roots {
     resolve_roots(base, &env(base, true, true)).unwrap()
+}
+
+pub(crate) fn devin_store(ctx: &Context) -> Connection {
+    let path = &ctx.roots.devin_sessions_db;
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let store = Connection::open(path).unwrap();
+    store
+        .execute_batch(include_str!("../fixtures/devin-schema.sql"))
+        .unwrap();
+    store
+}
+
+pub(crate) fn devin_session(store: &Connection, id: &str, text: &str) {
+    store
+        .execute(
+            "INSERT INTO sessions VALUES(?, '/fixture/project', 'Devin title', 1786356000, 1786356300, 1, 0)",
+            [id],
+        )
+        .unwrap();
+    let chat = json!({"role":"user","content":text,"metadata":{"is_user_input":true,"telemetry":{"source":"user"}}});
+    store
+        .execute(
+            "INSERT INTO message_nodes(session_id,node_id,parent_node_id,chat_message,created_at,metadata) VALUES(?,1,NULL,?,1786356060,'{}')",
+            params![id, chat.to_string()],
+        )
+        .unwrap();
 }
 
 pub(crate) struct ContextBuilder {

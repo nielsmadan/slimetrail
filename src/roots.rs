@@ -44,8 +44,6 @@ pub fn resolve_roots(home: &Path, env: &BTreeMap<String, String>) -> Result<Root
                     .unwrap_or_else(|| home.join(".pi/agent"))
                     .join("sessions")
             }),
-        opencode_db: value("OPENCODE_DB").unwrap_or_else(|| xdg_data.join("opencode/opencode.db")),
-        opencode_legacy_storage: xdg_data.join("opencode/storage"),
         archive: Some(xdg_data.join("ringleader/archive")),
     })
 }

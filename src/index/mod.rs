@@ -341,25 +341,28 @@ fn skipped(diagnostics: Vec<Diagnostic>, started: Instant) -> Envelope<IndexStat
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{DiscoveryCache, Progress, sources, testing::context};
+    use crate::{
+        DiscoveryCache, Progress, sources,
+        testing::{context, devin_store},
+    };
     use std::{fs, os::unix::fs::PermissionsExt, path::Path};
 
-    fn opencode_fixture(base: &Path) -> (Context, Connection) {
+    fn devin_fixture(base: &Path) -> (Context, Connection) {
         let ctx = context(base);
-        fs::create_dir_all(ctx.roots.opencode_db.parent().unwrap()).unwrap();
-        let db = Connection::open(&ctx.roots.opencode_db).unwrap();
-        db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE session(id TEXT,directory TEXT,title TEXT,time_created INTEGER,time_updated INTEGER); CREATE TABLE message(id TEXT,session_id TEXT,time_created INTEGER,data TEXT); CREATE TABLE part(id TEXT,message_id TEXT,time_created INTEGER,data TEXT); INSERT INTO session VALUES('one','/fixture','Title',1,2);").unwrap();
+        let db = devin_store(&ctx);
+        db.execute_batch("INSERT INTO sessions VALUES('one','/fixture','Title',1,2,NULL,0);")
+            .unwrap();
         (ctx, db)
     }
 
     #[test]
     fn indexed_database_discovery_uses_owned_staging_and_private_files() {
         let dir = tempfile::tempdir().unwrap();
-        let (ctx, _db) = opencode_fixture(dir.path());
+        let (ctx, _db) = devin_fixture(dir.path());
         let index = IndexSession::open(&ctx).unwrap();
         let reader = sources::registry_in(&index.context, &index.staging.path)
             .into_iter()
-            .find(|s| s.agent() == Agent::Opencode)
+            .find(|s| s.agent() == Agent::Devin)
             .unwrap();
         let discovery = reader
             .discover(&index.context, &DiscoveryCache::default())
@@ -394,13 +397,13 @@ mod tests {
     #[test]
     fn repeated_query_refreshes_see_changes_and_pin_a_snapshot() {
         let dir = tempfile::tempdir().unwrap();
-        let (ctx, db) = opencode_fixture(dir.path());
-        let agents = BTreeSet::from([Agent::Opencode]);
+        let (ctx, db) = devin_fixture(dir.path());
+        let agents = BTreeSet::from([Agent::Devin]);
         let mut index = IndexSession::open(&ctx).unwrap();
         let first = index.refresh(&agents, &RefreshOptions::QUERY).unwrap();
         assert_eq!(first.data.unwrap().discovered, 1);
         assert!(!index.connection.is_autocommit());
-        db.execute_batch("INSERT INTO session VALUES('two','/fixture','Other',3,4);")
+        db.execute_batch("INSERT INTO sessions VALUES('two','/fixture','Other',3,4,NULL,0);")
             .unwrap();
         let second = index.refresh(&agents, &RefreshOptions::QUERY).unwrap();
         assert_eq!(second.data.unwrap().discovered, 2);
@@ -410,11 +413,11 @@ mod tests {
     #[test]
     fn query_reuses_runs_published_by_a_refresh_that_started_after_it() {
         let dir = tempfile::tempdir().unwrap();
-        let (ctx, db) = opencode_fixture(dir.path());
-        let agents = BTreeSet::from([Agent::Opencode]);
+        let (ctx, db) = devin_fixture(dir.path());
+        let agents = BTreeSet::from([Agent::Devin]);
         let mut waiting = IndexSession::open(&ctx).unwrap();
         waiting.refresh(&agents, &RefreshOptions::QUERY).unwrap();
-        db.execute_batch("INSERT INTO session VALUES('two','/fixture','Other',3,4);")
+        db.execute_batch("INSERT INTO sessions VALUES('two','/fixture','Other',3,4,NULL,0);")
             .unwrap();
         let since = waiting.current_seq().unwrap();
         let mut other = IndexSession::open(&ctx).unwrap();
@@ -435,7 +438,7 @@ mod tests {
         assert!(!coalesced.incomplete, "{:?}", coalesced.diagnostics);
         assert_eq!(coalesced.data.unwrap().discovered, 0);
         let two = crate::SessionKey {
-            agent: Agent::Opencode,
+            agent: Agent::Devin,
             id: "two".into(),
         };
         assert_eq!(waiting.session(&two).unwrap().unwrap().key, two);
@@ -453,8 +456,8 @@ mod tests {
     #[test]
     fn observer_hears_progress_for_each_session_and_a_busy_writer() {
         let dir = tempfile::tempdir().unwrap();
-        let (ctx, _db) = opencode_fixture(dir.path());
-        let agents = BTreeSet::from([Agent::Opencode]);
+        let (ctx, _db) = devin_fixture(dir.path());
+        let agents = BTreeSet::from([Agent::Devin]);
         let recorder = Recorder::default();
         let observed = RefreshOptions {
             observer: Some(&recorder),
@@ -576,8 +579,8 @@ mod tests {
     #[test]
     fn busy_writer_during_a_coverage_rebuild_reports_the_pending_rebuild() {
         let dir = tempfile::tempdir().unwrap();
-        let (ctx, _db) = opencode_fixture(dir.path());
-        let agents = BTreeSet::from([Agent::Opencode]);
+        let (ctx, _db) = devin_fixture(dir.path());
+        let agents = BTreeSet::from([Agent::Devin]);
         let mut index = IndexSession::open(&ctx).unwrap();
         index.refresh(&agents, &RefreshOptions::QUERY).unwrap();
         Connection::open(ctx.index_dir.join(DATABASE))

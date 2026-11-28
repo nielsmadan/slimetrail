@@ -8,12 +8,12 @@ use slimetrail::*;
 use std::{collections::BTreeSet, fs};
 
 #[test]
-fn six_agent_reference_search_read_and_timeline_goldens() {
+fn reference_search_read_and_timeline_goldens() {
     let dir = tempfile::tempdir().unwrap();
     let base = context(dir.path());
-    six(&base);
+    supported_stores(&base);
     let golden: Value =
-        serde_json::from_str(include_str!("fixtures/query/six.golden.json")).unwrap();
+        serde_json::from_str(include_str!("fixtures/query/reference.golden.json")).unwrap();
     for coverage in [Coverage::Full, Coverage::Compact] {
         let mut ctx = base.clone().with_coverage(coverage, false);
         ctx.index_dir = dir.path().join(format!("index-{coverage:?}"));
@@ -31,7 +31,6 @@ fn goldens(ctx: &Context, golden: &Value) {
         Agent::Codex,
         Agent::Cursor,
         Agent::Droid,
-        Agent::Opencode,
         Agent::Pi,
     ] {
         let selected = filter(agent);
@@ -196,25 +195,15 @@ fn partial_sources_preserve_results_and_status_across_all_apis() {
 fn default_selection_refreshes_all_and_callbacks_can_stop() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = context(dir.path());
-    six(&ctx);
-    assert_eq!(
-        refresh(&ctx, &BTreeSet::new(), &RefreshOptions::QUERY)
-            .unwrap()
-            .data
-            .unwrap()
-            .discovered,
-        6
-    );
+    supported_stores(&ctx);
+    let indexed = refresh(&ctx, &BTreeSet::new(), &RefreshOptions::QUERY).unwrap();
+    assert!(!indexed.incomplete, "{:?}", indexed.diagnostics);
+    assert_eq!(indexed.data.unwrap().discovered, 6);
     let mut f = filter(Agent::Claude);
     f.agents.clear();
-    assert_eq!(
-        sessions(&ctx, &f, &RefreshOptions::QUERY)
-            .unwrap()
-            .data
-            .unwrap()
-            .len(),
-        6
-    );
+    let listed = sessions(&ctx, &f, &RefreshOptions::QUERY).unwrap();
+    assert!(!listed.incomplete, "{:?}", listed.diagnostics);
+    assert_eq!(listed.data.unwrap().len(), 6);
     let mut count = 0;
     let result = entries(
         &ctx,

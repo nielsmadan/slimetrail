@@ -100,7 +100,6 @@ impl Agent {
             Self::Cursor => "cursor",
             Self::Devin => "devin",
             Self::Droid => "droid",
-            Self::Opencode => "opencode",
             Self::Pi => "pi",
         }
     }
@@ -131,7 +130,6 @@ impl std::str::FromStr for Agent {
             "cursor" => Ok(Self::Cursor),
             "devin" => Ok(Self::Devin),
             "droid" => Ok(Self::Droid),
-            "opencode" => Ok(Self::Opencode),
             "pi" => Ok(Self::Pi),
             _ => Err(crate::Error::InvalidArgument("unknown agent".into())),
         }
