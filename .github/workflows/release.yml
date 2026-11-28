@@ -34,7 +34,6 @@ jobs:
         timeout-minutes: 15
 
   build:
-    needs: check
     strategy:
       fail-fast: true
       matrix:
@@ -76,7 +75,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    needs: build
+    needs: [check, build]
     runs-on: macos-15
     timeout-minutes: 20
     permissions:

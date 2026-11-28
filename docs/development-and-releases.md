@@ -96,7 +96,7 @@ tag, then atomically pushes the branch and tag. This is a publication command, d
 from building or installing locally. Agents do not push or invoke a publishing release.
 
 The [tag workflow](../.github/workflows/release.yml) validates tag ancestry, runs quality,
-coverage and MSRV gates, builds all targets, verifies the compiled version against the
+coverage and MSRV gates, builds all targets alongside those gates (publishing waits for both), verifies the compiled version against the
 tag, emits checksums and build provenance, and publishes through Curtains. Release notes
 come from commit subjects since the preceding release. The publish job revalidates the
 tag and uses narrowly scoped write permissions. A successful local command does not
