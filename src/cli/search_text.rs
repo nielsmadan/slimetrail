@@ -1,10 +1,13 @@
-use slimetrail::{Envelope, dto::SearchDataDto};
+use slimetrail::{Envelope, api::SearchSnippet, dto::SearchDataDtoWithSnippets};
 use std::{
     fmt::{self, Write as _},
     io::{self, Write},
 };
 
-pub(super) fn render(out: &mut dyn Write, result: &Envelope<SearchDataDto>) -> io::Result<()> {
+pub(super) fn render(
+    out: &mut dyn Write,
+    result: &Envelope<SearchDataDtoWithSnippets<SearchSnippet>>,
+) -> io::Result<()> {
     let hits = result
         .data
         .as_ref()
@@ -42,13 +45,26 @@ pub(super) fn render(out: &mut dyn Write, result: &Envelope<SearchDataDto>) -> i
         }
         writeln!(out, "Occurrences: {} | Score: {}", hit.matches, hit.score)?;
         for snippet in &hit.snippets {
-            writeln!(out, "  {}", DisplayText(snippet))?;
+            if let Some((before, matched, after)) = snippet.match_parts() {
+                writeln!(
+                    out,
+                    "  {}\x1b[1;4m{}\x1b[0m{}",
+                    DisplayText(before),
+                    DisplayText(matched),
+                    DisplayText(after),
+                )?;
+            } else {
+                writeln!(out, "  {}", DisplayText(snippet.text()))?;
+            }
         }
     }
     Ok(())
 }
 
-pub(super) fn render_refs(out: &mut dyn Write, result: &Envelope<SearchDataDto>) -> io::Result<()> {
+pub(super) fn render_refs(
+    out: &mut dyn Write,
+    result: &Envelope<SearchDataDtoWithSnippets<SearchSnippet>>,
+) -> io::Result<()> {
     result
         .data
         .iter()

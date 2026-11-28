@@ -1,13 +1,16 @@
 use crate::{
     Agent, Context, Entry, Envelope, Error, Filter, IndexStats, ReadOptions, ReadPage,
-    RefreshOptions, Result, Scope, SearchOptions, SearchResult, Session, SessionKey,
-    TimelineOptions, TimelineResult,
+    RefreshOptions, Result, Scope, SearchOptions, SearchResult, SearchResultWithSnippets, Session,
+    SessionKey, TimelineOptions, TimelineResult,
     index::{IndexSession, Refreshed},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Component, Path, PathBuf},
 };
+
+#[doc(hidden)]
+pub use crate::search::SearchSnippet;
 
 pub fn refresh(
     ctx: &Context,
@@ -60,10 +63,29 @@ pub fn search(
     options: &SearchOptions,
     refresh: &RefreshOptions<'_>,
 ) -> Result<Envelope<SearchResult>> {
+    search_result(ctx, options, refresh, false)
+}
+
+#[doc(hidden)]
+pub fn search_for_display(
+    ctx: &Context,
+    options: &SearchOptions,
+    refresh: &RefreshOptions<'_>,
+    highlight: bool,
+) -> Result<Envelope<SearchResultWithSnippets<SearchSnippet>>> {
+    search_result(ctx, options, refresh, highlight)
+}
+
+fn search_result<Snippet: From<SearchSnippet>>(
+    ctx: &Context,
+    options: &SearchOptions,
+    refresh: &RefreshOptions<'_>,
+    highlight: bool,
+) -> Result<Envelope<SearchResultWithSnippets<Snippet>>> {
     let pattern = crate::search::pattern(options)?;
     let (index, refreshed) = prepared(ctx, &options.filter.agents, refresh)?;
     if !refreshed.available {
-        let empty = SearchResult {
+        let empty = SearchResultWithSnippets {
             query: options.query.clone(),
             agents: selected(&options.filter.agents).into_iter().collect(),
             sort: options.sort,
@@ -73,7 +95,7 @@ pub fn search(
         return Ok(with_data(refreshed.status, Some(empty)));
     }
     let status = refreshed.status;
-    let result = crate::search::run(ctx, &index, options, &pattern)?;
+    let result = crate::search::run(ctx, &index, options, &pattern, highlight)?;
     let mut envelope = with_data(status, Some(result));
     envelope.diagnostics.extend(crate::search::coverage_notes(
         index.coverage()?,

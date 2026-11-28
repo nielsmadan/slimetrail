@@ -1,8 +1,8 @@
 use crate::{
     Result,
     model::{
-        Agent, Coverage, Entry, Kind, ReadMode, ReadPage, SearchResult, Session, SessionKey, Sort,
-        TimelineResult, Timestamp,
+        Agent, Coverage, Entry, Kind, ReadMode, ReadPage, SearchResultWithSnippets, Session,
+        SessionKey, Sort, TimelineResult, Timestamp,
     },
 };
 use serde::Serialize;
@@ -22,22 +22,28 @@ pub struct SessionDto {
     pub parent_ref: Option<String>,
     pub archived: bool,
 }
+pub type SearchHitDto = SearchHitDtoWithSnippets<String>;
+
+#[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct SearchHitDto {
+pub struct SearchHitDtoWithSnippets<Snippet> {
     #[serde(flatten)]
     pub session: SessionDto,
     pub score: u64,
     pub matches: u64,
     pub by_kind: BTreeMap<String, u64>,
-    pub snippets: Vec<String>,
+    pub snippets: Vec<Snippet>,
 }
+pub type SearchDataDto = SearchDataDtoWithSnippets<String>;
+
+#[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct SearchDataDto {
+pub struct SearchDataDtoWithSnippets<Snippet> {
     pub query: String,
     pub agents: Vec<Agent>,
     pub sort: Sort,
     pub count: usize,
-    pub results: Vec<SearchHitDto>,
+    pub results: Vec<SearchHitDtoWithSnippets<Snippet>>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ReadDataDto {
@@ -230,9 +236,11 @@ pub struct SessionsDataDto {
     pub sessions: Vec<SessionDto>,
 }
 
-impl TryFrom<&SearchResult> for SearchDataDto {
+impl<Snippet: Clone> TryFrom<&SearchResultWithSnippets<Snippet>>
+    for SearchDataDtoWithSnippets<Snippet>
+{
     type Error = crate::Error;
-    fn try_from(result: &SearchResult) -> Result<Self> {
+    fn try_from(result: &SearchResultWithSnippets<Snippet>) -> Result<Self> {
         Ok(Self {
             query: result.query.clone(),
             agents: result.agents.clone(),
@@ -242,7 +250,7 @@ impl TryFrom<&SearchResult> for SearchDataDto {
                 .results
                 .iter()
                 .map(|hit| {
-                    Ok(SearchHitDto {
+                    Ok(SearchHitDtoWithSnippets {
                         session: SessionDto::try_from(&hit.session)?,
                         score: hit.score,
                         matches: hit.matches,

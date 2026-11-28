@@ -1,6 +1,6 @@
 use crate::{
-    CaseMode, Context, Coverage, Diagnostic, Error, Kind, Result, SearchHit, SearchOptions,
-    SearchResult, Sort,
+    CaseMode, Context, Coverage, Diagnostic, Error, Kind, Result, SearchHitWithSnippets,
+    SearchOptions, SearchResultWithSnippets, Sort,
     api::{accepts, selected},
     index::{
         Document, IndexSession,
@@ -14,6 +14,7 @@ use std::{
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet},
     convert::Infallible,
+    ops::Range,
 };
 
 pub(crate) struct Pattern {
@@ -145,12 +146,40 @@ fn case_sensitive(mode: CaseMode, query: &str, regex: Option<&Ast>) -> bool {
     }
 }
 
-pub(crate) fn run(
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchSnippet {
+    text: String,
+    range: Option<Range<usize>>,
+}
+
+impl SearchSnippet {
+    pub const fn text(&self) -> &str {
+        self.text.as_str()
+    }
+
+    pub fn match_parts(&self) -> Option<(&str, &str, &str)> {
+        let range = self.range.as_ref()?;
+        Some((
+            self.text.get(..range.start)?,
+            self.text.get(range.clone())?,
+            self.text.get(range.end..)?,
+        ))
+    }
+}
+
+impl From<SearchSnippet> for String {
+    fn from(snippet: SearchSnippet) -> Self {
+        snippet.text
+    }
+}
+
+pub(crate) fn run<Snippet: From<SearchSnippet>>(
     ctx: &Context,
     index: &IndexSession,
     options: &SearchOptions,
     pattern: &Pattern,
-) -> Result<SearchResult> {
+    highlight: bool,
+) -> Result<SearchResultWithSnippets<Snippet>> {
     let mut metadata = BTreeMap::new();
     index.visit_sessions(&mut |session| {
         if accepts(ctx, &options.filter, &session) {
@@ -159,7 +188,7 @@ pub(crate) fn run(
         Ok(())
     })?;
     let mut results = Vec::new();
-    let mut current: Option<SearchHit> = None;
+    let mut current: Option<SearchHitWithSnippets<Snippet>> = None;
     let keys: Vec<_> = metadata
         .values()
         .map(|session| session.key.clone())
@@ -179,7 +208,7 @@ pub(crate) fn run(
                 let Some(session) = metadata.remove(&document.session.reference()) else {
                     return Ok(());
                 };
-                current = Some(SearchHit {
+                current = Some(SearchHitWithSnippets {
                     session,
                     score: 0,
                     matches: 0,
@@ -187,14 +216,20 @@ pub(crate) fn run(
                     snippets: Vec::new(),
                 });
             }
-            accumulate(current.as_mut().unwrap(), &document, options, pattern);
+            accumulate(
+                current.as_mut().unwrap(),
+                &document,
+                options,
+                pattern,
+                highlight,
+            );
             Ok(())
         },
     )?;
     if let Some(hit) = current {
         retain(&mut results, hit, options);
     }
-    Ok(SearchResult {
+    Ok(SearchResultWithSnippets {
         query: options.query.clone(),
         agents: selected(&options.filter.agents).into_iter().collect(),
         sort: options.sort,
@@ -256,7 +291,11 @@ pub(crate) fn coverage_notes(
         .collect()
 }
 
-fn retain(results: &mut Vec<SearchHit>, hit: SearchHit, options: &SearchOptions) {
+fn retain<Snippet>(
+    results: &mut Vec<SearchHitWithSnippets<Snippet>>,
+    hit: SearchHitWithSnippets<Snippet>,
+    options: &SearchOptions,
+) {
     if hit.matches == 0 {
         return;
     }
@@ -269,7 +308,11 @@ fn retain(results: &mut Vec<SearchHit>, hit: SearchHit, options: &SearchOptions)
     }
 }
 
-fn compare(left: &SearchHit, right: &SearchHit, sort: Sort) -> Ordering {
+fn compare<Snippet>(
+    left: &SearchHitWithSnippets<Snippet>,
+    right: &SearchHitWithSnippets<Snippet>,
+    sort: Sort,
+) -> Ordering {
     let score = right.score.cmp(&left.score);
     let recent = right
         .session
@@ -284,11 +327,12 @@ fn compare(left: &SearchHit, right: &SearchHit, sort: Sort) -> Ordering {
     .then_with(|| left.session.key.id.cmp(&right.session.key.id))
 }
 
-fn accumulate(
-    hit: &mut SearchHit,
+fn accumulate<Snippet: From<SearchSnippet>>(
+    hit: &mut SearchHitWithSnippets<Snippet>,
     document: &Document,
     options: &SearchOptions,
     pattern: &Pattern,
+    highlight: bool,
 ) {
     if document.kind != "title"
         && !options.filter.kinds.is_empty()
@@ -320,45 +364,92 @@ fn accumulate(
                     document.kind
                 )
             };
-            hit.snippets.push(format!(
-                "[{label}] {}",
+            hit.snippets.push(
                 snippet(
+                    &label,
                     &document.text,
-                    found.start(),
-                    found.end(),
-                    options.context_chars
+                    found.range(),
+                    options.context_chars,
+                    highlight,
                 )
-            ));
+                .into(),
+            );
         }
     }
 }
 
-fn snippet(text: &str, start: usize, end: usize, context: usize) -> String {
-    let left = text[..start]
-        .char_indices()
-        .rev()
-        .nth(context.saturating_sub(1))
-        .map_or(0, |(i, _)| i);
-    let left = if context == 0 { start } else { left };
-    let right = text[end..]
+fn snippet(
+    label: &str,
+    text: &str,
+    found: Range<usize>,
+    context: usize,
+    highlight: bool,
+) -> SearchSnippet {
+    let left = if context == 0 {
+        found.start
+    } else {
+        text[..found.start]
+            .char_indices()
+            .rev()
+            .nth(context - 1)
+            .map_or(0, |(i, _)| i)
+    };
+    let right = text[found.end..]
         .char_indices()
         .nth(context)
-        .map_or(text.len(), |(i, _)| end + i);
-    let body = text[left..right]
-        .split(python_whitespace)
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ");
-    format!(
-        "{}{body}{}",
-        if left > 0 { "…" } else { "" },
-        if right < text.len() { "…" } else { "" }
-    )
+        .map_or(text.len(), |(i, _)| found.end + i);
+    let mut snippet = format!("[{label}] ");
+    if left > 0 {
+        snippet.push('…');
+    }
+    let body_start = snippet.len();
+    let mut range = None;
+    let mut space_start = None;
+    for (offset, ch) in text[left..right].char_indices() {
+        let offset = left + offset;
+        if python_whitespace(ch) {
+            if snippet.len() > body_start {
+                space_start.get_or_insert(offset);
+            }
+            continue;
+        }
+        if let Some(space) = space_start.take() {
+            let at = snippet.len();
+            snippet.push(' ');
+            if highlight && space < found.end && found.start < offset {
+                range.get_or_insert(at..at).end = snippet.len();
+            }
+        }
+        let at = snippet.len();
+        snippet.push(ch);
+        if highlight && found.contains(&offset) {
+            range.get_or_insert(at..at).end = snippet.len();
+        }
+    }
+    if right < text.len() {
+        snippet.push('…');
+    }
+    SearchSnippet {
+        text: snippet,
+        range,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn whitespace_match_tracks_only_the_visible_separator() {
+        let text = "a \t b";
+        let visible = snippet("user/message", text, 1..4, 1, true);
+        assert_eq!(visible.match_parts(), Some(("[user/message] a", " ", "b")));
+        let clipped = snippet("user/message", text, 1..4, 0, true);
+        assert_eq!(
+            (clipped.text(), clipped.match_parts()),
+            ("[user/message] ……", None)
+        );
+    }
 
     fn codes(index: Coverage, config: Coverage, explicit: bool, kinds: &[Kind]) -> Vec<String> {
         coverage_notes(index, config, explicit, &kinds.iter().copied().collect())

@@ -292,13 +292,16 @@ pub struct SearchOptions {
     pub max_snippets: usize,
     pub context_chars: usize,
 }
+pub type SearchHit = SearchHitWithSnippets<String>;
+
+#[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SearchHit {
+pub struct SearchHitWithSnippets<Snippet> {
     pub session: Session,
     pub score: u64,
     pub matches: u64,
     pub by_kind: BTreeMap<String, u64>,
-    pub snippets: Vec<String>,
+    pub snippets: Vec<Snippet>,
 }
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize, PartialOrd, Ord, Hash)]
 #[serde(rename_all = "snake_case")]
@@ -348,11 +351,14 @@ pub struct TimelineResult {
     pub sessions: Vec<TimelineSession>,
     pub daily_active_ms: BTreeMap<String, u64>,
 }
+pub type SearchResult = SearchResultWithSnippets<String>;
+
+#[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SearchResult {
+pub struct SearchResultWithSnippets<Snippet> {
     pub query: String,
     pub agents: Vec<Agent>,
     pub sort: Sort,
     pub count: usize,
-    pub results: Vec<SearchHit>,
+    pub results: Vec<SearchHitWithSnippets<Snippet>>,
 }

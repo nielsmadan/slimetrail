@@ -45,6 +45,8 @@ Search defaults: `--max-results 50`, `--max-snippets 3`, `--context 160`, `--sor
 
 Search text output shows one block per returned session: its full reference, available title and cwd, occurrence count, score and labelled snippets. The header counts returned sessions after the result limit. Empty searches say `No matches.`; partial searches explicitly say `search incomplete`, including when no matches were found in available sources. Terminal controls and bidirectional formatting controls are escaped for display, with ordinary Unicode preserved. With `-l`/`--refs-only`, stdout holds only the returned refs, one per line. Use `--format json` for automation and original unescaped field values, and pass `-i` or `-s` explicitly rather than relying on smart case.
 
+On terminal stdout, the occurrence behind each snippet appears in bold, underlined text. Redirected stdout, `TERM=dumb`, and a nonempty `NO_COLOR` such as `NO_COLOR=1` select plain text.
+
 ## Stores and index
 
 The default index is `$XDG_DATA_HOME/slimetrail`, falling back to `~/.local/share/slimetrail`. `--index-dir PATH` overrides it. The index contains transcript text and should be treated as sensitive. Its directory must be mode 0700 and its files must be mode 0600. Existing insecure destinations, symlink destinations and overlap with source roots are rejected. The current private index is `index-v4.sqlite3`. It runs in WAL mode with `index-v4.sqlite3-wal` and `index-v4.sqlite3-shm` sidecars.

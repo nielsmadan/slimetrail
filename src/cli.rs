@@ -7,8 +7,13 @@ use serde::Serialize;
 use slimetrail::{
     Admission, Agent, BuildPolicy, CaseMode, Context, Coverage, Diagnostic, Entry, Envelope, Error,
     Filter, JobEstimate, Kind, Observer, ReadMode, ReadOptions, RefreshOptions, Result, Scope,
-    SearchOptions, Session, SessionKey, Sort, TimelineOptions, config,
-    dto::{EntryDto, ReadDataDto, SearchDataDto, SessionDto, SessionsDataDto, TimelineDataDto},
+    SearchOptions, Session, SessionKey, Sort, TimelineOptions,
+    api::search_for_display,
+    config,
+    dto::{
+        EntryDto, ReadDataDto, SearchDataDto, SearchDataDtoWithSnippets, SessionDto,
+        SessionsDataDto, TimelineDataDto,
+    },
     entries, read, refresh, resolve_roots, search, sessions, timeline,
 };
 use std::{
@@ -27,6 +32,7 @@ const BATCH_BUILD_MS: u64 = 20_000;
 struct Terminal<'a> {
     tty: bool,
     stderr: bool,
+    stdout: bool,
     input: &'a mut dyn BufRead,
     prompt: &'a mut dyn Write,
 }
@@ -120,6 +126,12 @@ struct SearchArgs {
     max_snippets: usize,
     #[arg(long, default_value_t = 160)]
     context: usize,
+}
+
+#[derive(Clone, Copy)]
+enum SearchFormat {
+    Json,
+    Text { highlight: bool },
 }
 
 #[derive(Args)]
@@ -238,6 +250,7 @@ pub(crate) fn run() -> i32 {
     let terminal = Terminal {
         tty: io::stdin().is_terminal() && stderr,
         stderr,
+        stdout: stdout.is_terminal(),
         input: &mut io::stdin().lock(),
         prompt: &mut io::stderr(),
     };
@@ -308,7 +321,16 @@ fn execute(
     };
     match &cli.command {
         Command::Search(args) => {
-            run_search(&ctx, refreshing, &mut gate, filter, args, is_json, out)
+            let format = if is_json {
+                SearchFormat::Json
+            } else {
+                SearchFormat::Text {
+                    highlight: gate.terminal.stdout
+                        && env.get("NO_COLOR").is_none_or(String::is_empty)
+                        && env.get("TERM").is_none_or(|term| term != "dumb"),
+                }
+            };
+            run_search(&ctx, refreshing, &mut gate, filter, args, format, out)
         }
         Command::Read {
             session,
@@ -536,10 +558,10 @@ fn run_search(
     gate: &mut Gate<'_>,
     filter: Filter,
     args: &SearchArgs,
-    is_json: bool,
+    format: SearchFormat,
     out: &mut dyn Write,
 ) -> Result<i32> {
-    if args.refs_only && is_json {
+    if args.refs_only && matches!(format, SearchFormat::Json) {
         return Err(Error::InvalidArgument(
             "--refs-only applies to text output; JSON results already include ref".into(),
         ));
@@ -559,14 +581,23 @@ fn run_search(
         max_snippets: if args.refs_only { 0 } else { args.max_snippets },
         context_chars: args.context,
     };
+    let highlight = match format {
+        SearchFormat::Json => {
+            let result = gated(ctx, refreshing, gate, |ctx, refreshing| {
+                convert(search(ctx, &options, refreshing)?, |v| {
+                    SearchDataDto::try_from(v)
+                })
+            })?;
+            return emit(out, &result, true);
+        }
+        SearchFormat::Text { highlight } => highlight,
+    };
     let result = gated(ctx, refreshing, gate, |ctx, refreshing| {
-        convert(search(ctx, &options, refreshing)?, |v| {
-            SearchDataDto::try_from(v)
-        })
+        convert(
+            search_for_display(ctx, &options, refreshing, highlight)?,
+            |v| SearchDataDtoWithSnippets::try_from(v),
+        )
     })?;
-    if is_json {
-        return emit(out, &result, true);
-    }
     diagnostics(&result.diagnostics);
     if args.refs_only {
         search_text::render_refs(out, &result)
@@ -872,12 +903,16 @@ mod tests {
     }
 
     fn codex(root: &Path, text: &str) {
+        codex_session(root, "sample", text);
+    }
+
+    fn codex_session(root: &Path, id: &str, text: &str) {
         let records = [
-            serde_json::json!({"type":"session_meta","payload":{"id":"sample","cwd":"/fixture/app"}}),
+            serde_json::json!({"type":"session_meta","payload":{"id":id,"cwd":"/fixture/app"}}),
             serde_json::json!({"type":"response_item","timestamp":"2026-10-25T00:30:00Z","payload":{"type":"message","role":"user","content":text}}),
             serde_json::json!({"type":"response_item","timestamp":"2026-10-25T00:40:00Z","payload":{"type":"message","role":"assistant","content":"Second reply"}}),
         ];
-        let path = root.join("codex/sessions/sample.jsonl");
+        let path = root.join("codex/sessions").join(format!("{id}.jsonl"));
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(
             path,
@@ -890,6 +925,17 @@ mod tests {
     }
 
     fn invoke(root: &Path, args: &[&str], limit: u64, answer: &str) -> Run {
+        invoke_with_terminal(root, args, limit, answer, false, &[])
+    }
+
+    fn invoke_with_terminal(
+        root: &Path,
+        args: &[&str],
+        limit: u64,
+        answer: &str,
+        stdout_is_terminal: bool,
+        overrides: &[(&str, &str)],
+    ) -> Run {
         let index_dir = root.join("index");
         let cli = Cli::try_parse_from(
             ["slimetrail", "--index-dir", index_dir.to_str().unwrap()]
@@ -899,13 +945,18 @@ mod tests {
         )
         .unwrap();
         let path = |name: &str| root.join(name).to_string_lossy().into_owned();
-        let env = BTreeMap::from([
+        let mut env = BTreeMap::from([
             ("HOME".into(), path("")),
             ("CODEX_HOME".into(), path("codex")),
             ("XDG_DATA_HOME".into(), path("data")),
             ("SLIMETRAIL_CONFIG".into(), path("config.toml")),
             ("TZ".into(), "UTC".into()),
         ]);
+        env.extend(
+            overrides
+                .iter()
+                .map(|&(name, value)| (name.into(), value.into())),
+        );
         let (mut stdout, mut prompt) = (Vec::new(), Vec::new());
         let code = execute(
             &cli,
@@ -915,6 +966,7 @@ mod tests {
             Terminal {
                 tty: true,
                 stderr: false,
+                stdout: stdout_is_terminal,
                 input: &mut answer.as_bytes(),
                 prompt: &mut prompt,
             },
@@ -945,6 +997,51 @@ mod tests {
     }
 
     const SEARCH: [&str; 3] = ["--codex", "search", "needle"];
+
+    #[test]
+    fn terminal_search_highlights_ranked_snippets_and_respects_opt_outs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        codex_session(root, "a-first-in-index", "Prefix café needle\u{1b}");
+        codex_session(
+            root,
+            "z-first-by-score",
+            "🐌 CAFÉ\n\tNEEDLE\u{1b} / café  needle\u{1b} \u{202e}",
+        );
+        let title =
+            serde_json::json!({"id":"z-first-by-score","thread_name":"Native café  needle\u{1b}"});
+        fs::write(root.join("codex/session_index.jsonl"), format!("{title}\n")).unwrap();
+        let args = ["--codex", "search", "-E", r"\bcafé\s+needle\x1b"];
+        let run = invoke_with_terminal(root, &args, u64::MAX, "", true, &[]);
+        assert_eq!(run.code, 0);
+        assert_eq!(
+            run.stdout
+                .lines()
+                .filter(|line| line.starts_with("Ref: ") || line.starts_with("  ["))
+                .collect::<Vec<_>>(),
+            [
+                "Ref: codex:z-first-by-score",
+                "  [title] Native \x1b[1;4mcafé needle\\u{1b}\x1b[0m",
+                "  [user/message] 🐌 \x1b[1;4mCAFÉ NEEDLE\\u{1b}\x1b[0m / café needle\\u{1b} \\u{202e}",
+                "  [user/message] 🐌 CAFÉ NEEDLE\\u{1b} / \x1b[1;4mcafé needle\\u{1b}\x1b[0m \\u{202e}",
+                "Ref: codex:a-first-in-index",
+                "  [user/message] Prefix \x1b[1;4mcafé needle\\u{1b}\x1b[0m",
+            ]
+        );
+        let expected_plain = run.stdout.replace("\x1b[1;4m", "").replace("\x1b[0m", "");
+        for (stdout_is_terminal, overrides) in [
+            (false, &[][..]),
+            (true, &[("NO_COLOR", "1")][..]),
+            (true, &[("TERM", "dumb")][..]),
+        ] {
+            let plain =
+                invoke_with_terminal(root, &args, u64::MAX, "", stdout_is_terminal, overrides);
+            assert_eq!(
+                (plain.code, plain.stdout.as_str()),
+                (0, expected_plain.as_str())
+            );
+        }
+    }
 
     #[cfg(feature = "test-hooks")]
     fn only_pi_fits(root: &Path, limit: u64) {
