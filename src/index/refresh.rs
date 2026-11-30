@@ -1080,7 +1080,7 @@ mod tests {
             let calls = Rc::new(Cell::new(0));
             let reader = ChangingSource {
                 reader: sources::source_for(&ctx, Agent::Claude).unwrap(),
-                path: path.clone(),
+                path,
                 changes,
                 calls: Rc::clone(&calls),
                 fail: false,

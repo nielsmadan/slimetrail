@@ -842,9 +842,9 @@ fn native_roots_below_index_are_rejected_before_cleanup() {
         }
         let mut roots = serde_json::to_value(&ctx.roots).unwrap();
         roots[field] = json!(if field == "claude_projects" {
-            native.clone()
+            &native
         } else {
-            sentinel.clone()
+            &sentinel
         });
         ctx.roots = serde_json::from_value(roots).unwrap();
         assert!(IndexSession::open(&ctx).is_err());

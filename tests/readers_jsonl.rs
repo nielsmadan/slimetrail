@@ -675,7 +675,7 @@ fn resume_emits_only_new_entries_and_rejects_rewritten_prefixes() {
         .unwrap();
         let (cold, all) = parse(source.as_ref(), &discovery.sessions[0]);
         discovery.sessions[0].resume = Some(Resume {
-            state: state.clone(),
+            state,
             check: PrefixCheck::Ends,
         });
         let (resumed, tail) = collect(source.as_ref(), &discovery.sessions[0]);
