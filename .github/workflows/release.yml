@@ -18,7 +18,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: nielsmadan/curtaincall@ce208fe4317ffda4315c37d2c2f942782966e867 # v2.0.1
+      - uses: nielsmadan/curtaincall@60bcd1a64e8a4df426414f891c61eced04d14d80 # v2.1.0
       - name: Validate annotated tag and ancestry
         run: curtains ci validate-tag "$RELEASE_TAG" "$GITHUB_SHA"
       - uses: ./.github/actions/setup
@@ -87,7 +87,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: nielsmadan/curtaincall@ce208fe4317ffda4315c37d2c2f942782966e867 # v2.0.1
+      - uses: nielsmadan/curtaincall@60bcd1a64e8a4df426414f891c61eced04d14d80 # v2.1.0
       - name: Revalidate tag
         run: |
           RELEASE_COMMIT=$(curtains ci validate-tag "$RELEASE_TAG" "$GITHUB_SHA")
