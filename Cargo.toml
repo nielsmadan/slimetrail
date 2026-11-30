@@ -23,7 +23,7 @@ rusqlite = { version = "0.43", features = ["bundled", "fallible_uint"] }
 regex = "1.10"
 regex-syntax = "0.8"
 ruzstd = "0.9.1"
-toml = "=1.2.1"
+toml = "=1.2.2"
 
 [lints.rust]
 unsafe_code = "forbid"
