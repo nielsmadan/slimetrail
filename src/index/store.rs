@@ -83,10 +83,38 @@ fn kind_filter(parameter: u8) -> String {
     )
 }
 
-static CANDIDATE_SQL: LazyLock<String> = LazyLock::new(|| {
+fn candidate_filter() -> String {
     format!(
-        "WITH eligible AS MATERIALIZED (SELECT json_extract(value,'$.agent') AS agent,json_extract(value,'$.id') AS id FROM json_each(?3)), c AS MATERIALIZED (SELECT rowid AS document_id FROM search_fts WHERE search_fts MATCH ?2 UNION SELECT document_id FROM search_documents WHERE namespace=?1 AND has_nul=1) SELECT x.agent,x.id,x.document_id FROM c CROSS JOIN search_documents x ON x.document_id=c.document_id WHERE x.namespace=?1 AND (x.agent,x.id) IN (SELECT agent,id FROM eligible) AND {}",
-        kind_filter(4)
+        "x.namespace=?1 AND (x.agent,x.id) IN (SELECT json_extract(value,'$.agent'),json_extract(value,'$.id') FROM json_each(?2)) AND {}",
+        kind_filter(3)
+    )
+}
+
+fn fts_candidate_sql(join: &str) -> String {
+    format!(
+        "SELECT x.agent,x.id,x.document_id FROM search_fts {join} search_documents x ON x.document_id=search_fts.rowid AND x.has_nul=0 AND {} WHERE search_fts MATCH ?4",
+        candidate_filter()
+    )
+}
+
+static FTS_CANDIDATE_SQL: LazyLock<String> = LazyLock::new(|| fts_candidate_sql("CROSS JOIN"));
+// Count all FTS matches when deciding whether to scan recent sessions directly.
+static RECENT_FTS_CANDIDATE_SQL: LazyLock<String> =
+    LazyLock::new(|| fts_candidate_sql("LEFT JOIN"));
+static NUL_CANDIDATE_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT x.agent,x.id,x.document_id FROM search_documents x INDEXED BY documents_nul WHERE x.has_nul=1 AND {}",
+        candidate_filter()
+    )
+});
+
+const COMMON_FTS_MATCHES: usize = 8192;
+const DIRECT_SCAN_DOCUMENTS: i64 = 512;
+const DIRECT_SCAN_BYTES: i64 = 1024 * 1024;
+
+static SESSION_SIZE_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT count(*)<=?4 AND COALESCE(sum(bytes),0)<=?5 FROM (SELECT CASE WHEN x.entry_index IS NULL THEN 0 WHEN x.text_start>=e.tail_start THEN octet_length(e.text_tail) ELSE octet_length(e.text)+octet_length(e.text_tail) END AS bytes FROM search_documents x {ENTRY_JOIN} WHERE x.namespace=?1 AND x.agent=?2 AND x.id=?3 LIMIT (?4+1))"
     )
 });
 
@@ -123,6 +151,19 @@ impl Prefilter {
     }
 }
 
+fn collect_candidate(row: &Row<'_>, found: &mut BTreeMap<SessionKey, Vec<i64>>) -> Result<()> {
+    if let Some(agent) = row.get::<_, Option<String>>(0)? {
+        found
+            .entry(SessionKey {
+                agent: agent.parse()?,
+                id: row.get(1)?,
+            })
+            .or_default()
+            .push(row.get(2)?);
+    }
+    Ok(())
+}
+
 // Changing what this writes requires bumping schema::VERSION.
 fn fts_text(text: &str) -> String {
     if text.is_ascii() {
@@ -150,6 +191,7 @@ fn decode<T: serde::de::DeserializeOwned>(value: &str) -> Result<T> {
     Ok(serde_json::from_str(value)?)
 }
 
+#[derive(Default)]
 pub(super) struct Cached {
     pub discovery: DiscoveryCache,
     pub diagnostics: BTreeMap<String, Vec<Diagnostic>>,
@@ -839,37 +881,75 @@ impl IndexSession {
         })
     }
 
-    pub(crate) fn prefilter<'k>(
+    pub(crate) fn small_search_session(&self, key: &SessionKey) -> Result<bool> {
+        let mut statement = self.connection.prepare_cached(&SESSION_SIZE_SQL)?;
+        Ok(statement.query_row(
+            params![
+                self.namespace,
+                key.agent.as_str(),
+                key.id,
+                DIRECT_SCAN_DOCUMENTS,
+                DIRECT_SCAN_BYTES
+            ],
+            |r| r.get(0),
+        )?)
+    }
+
+    fn prefilter(
         &self,
         candidate_literal: Option<&str>,
-        keys: impl IntoIterator<Item = &'k SessionKey>,
+        keys: &[SessionKey],
         kinds: &BTreeSet<Kind>,
     ) -> Result<Prefilter> {
+        self.with_prefilter(candidate_literal, keys, kinds, false, |_, collect| {
+            collect()
+        })
+    }
+
+    pub(crate) fn with_prefilter<T>(
+        &self,
+        candidate_literal: Option<&str>,
+        keys: &[SessionKey],
+        kinds: &BTreeSet<Kind>,
+        probe_recent: bool,
+        run: impl FnOnce(bool, &mut dyn FnMut() -> Result<Prefilter>) -> Result<T>,
+    ) -> Result<T> {
         let Some(phrase) = candidate_literal.and_then(candidate_phrase) else {
-            return Ok(Prefilter::All);
+            return run(false, &mut || Ok(Prefilter::All));
         };
-        let keys: Vec<_> = keys.into_iter().collect();
-        let mut found = BTreeMap::<SessionKey, Vec<i64>>::new();
         if keys.is_empty() {
-            return Ok(Prefilter::Candidates(found));
+            return run(false, &mut || Ok(Prefilter::Candidates(BTreeMap::new())));
         }
-        let mut statement = self.connection.prepare_cached(&CANDIDATE_SQL)?;
-        let mut rows = statement.query(params![
-            self.namespace,
-            phrase,
-            encode(&keys)?,
-            encode(&kinds)?
-        ])?;
-        while let Some(row) = rows.next()? {
-            found
-                .entry(SessionKey {
-                    agent: row.get::<_, String>(0)?.parse()?,
-                    id: row.get(1)?,
-                })
-                .or_default()
-                .push(row.get(2)?);
+        let keys = encode(&keys)?;
+        let kinds = encode(&kinds)?;
+        let mut statement = self.connection.prepare_cached(if probe_recent {
+            &RECENT_FTS_CANDIDATE_SQL
+        } else {
+            &FTS_CANDIDATE_SQL
+        })?;
+        let mut rows = statement.query(params![self.namespace, keys, kinds, phrase])?;
+        let mut found = BTreeMap::new();
+        let mut common = false;
+        if probe_recent {
+            for offset in 0..=COMMON_FTS_MATCHES {
+                let Some(row) = rows.next()? else {
+                    break;
+                };
+                collect_candidate(row, &mut found)?;
+                common = offset == COMMON_FTS_MATCHES;
+            }
         }
-        Ok(Prefilter::Candidates(found))
+        run(common, &mut || {
+            while let Some(row) = rows.next()? {
+                collect_candidate(row, &mut found)?;
+            }
+            let mut statement = self.connection.prepare_cached(&NUL_CANDIDATE_SQL)?;
+            let mut rows = statement.query(params![self.namespace, keys, kinds])?;
+            while let Some(row) = rows.next()? {
+                collect_candidate(row, &mut found)?;
+            }
+            Ok(Prefilter::Candidates(std::mem::take(&mut found)))
+        })
     }
 
     pub(crate) fn session_documents(
@@ -1061,14 +1141,32 @@ mod tests {
     #[test]
     fn bundled_candidate_plan_uses_rowids_and_the_nul_fallback() {
         let (_dir, index, keys) = fixture(128);
-        let plan = plan(
-            &index,
-            &CANDIDATE_SQL,
-            params![index.namespace, "\"missing\"", encode(&keys).unwrap(), "[]"],
-        );
-        for expected in ["SEARCH x USING INTEGER PRIMARY KEY", "documents_nul"] {
-            assert!(plan.iter().any(|line| line.contains(expected)), "{plan:?}");
+        let keys = encode(&keys).unwrap();
+        for sql in [&*FTS_CANDIDATE_SQL, &*RECENT_FTS_CANDIDATE_SQL] {
+            let steps = plan(
+                &index,
+                sql,
+                params![index.namespace, keys, "[]", "\"missing\""],
+            );
+            for expected in [
+                "SCAN search_fts VIRTUAL TABLE",
+                "SEARCH x USING INTEGER PRIMARY KEY",
+            ] {
+                assert!(
+                    steps.iter().any(|line| line.contains(expected)),
+                    "{steps:?}"
+                );
+            }
         }
+        let steps = plan(
+            &index,
+            &NUL_CANDIDATE_SQL,
+            params![index.namespace, keys, "[]"],
+        );
+        assert!(
+            steps.iter().any(|line| line.contains("documents_nul")),
+            "{steps:?}"
+        );
     }
 
     #[test]

@@ -1,14 +1,18 @@
 pub mod coverage;
 pub mod estimate;
+mod exact;
+mod live;
 mod lock;
 mod refresh;
 mod schema;
+#[doc(hidden)]
+pub mod search_refresh;
 mod store;
 
-#[cfg(feature = "test-hooks")]
-pub use refresh::discoveries;
+pub(crate) use live::Live;
 pub use schema::{DATABASE, VERSION};
 pub use store::Document;
+pub(crate) use store::Prefilter;
 
 use crate::{
     Agent, Context, Coverage, Diagnostic, Envelope, IndexStats, Observer, RefreshEvent,
@@ -116,6 +120,10 @@ impl IndexSession {
 
     pub fn namespace(&self) -> &str {
         &self.namespace
+    }
+
+    pub(crate) fn coverage_rebuilding(&self) -> Result<bool> {
+        Ok(schema::coverage(&self.connection)?.is_some_and(|(_, pending)| pending.is_some()))
     }
 
     pub fn coverage(&self) -> Result<Coverage> {

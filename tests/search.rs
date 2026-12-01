@@ -32,6 +32,12 @@ fn indexed_literals_equal_independent_scalar_matcher() {
             &[event("user", text, None)],
         );
     }
+    refresh(
+        &ctx,
+        &BTreeSet::from([Agent::Claude]),
+        &RefreshOptions::FULL,
+    )
+    .unwrap();
     for query in [
         "a",
         "ab",
@@ -745,4 +751,143 @@ fn duplicate_tool_use_result_is_stored_but_scored_once() {
             ]
         );
     }
+}
+
+#[test]
+fn recent_common_literal_matches_direct_scan_and_candidate_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    let cwd = Some("/fixture/project");
+    let repeat = event("assistant", "repeated needle", Some("2026-11-02T00:00:00Z"));
+    let repeated = vec![repeat; 8_200];
+    claude(&ctx, "large", None, cwd, &repeated);
+    claude(
+        &ctx,
+        "newest",
+        Some("needle title"),
+        cwd,
+        &[event("user", "recent needle", Some("2026-11-03T00:00:00Z"))],
+    );
+    claude(
+        &ctx,
+        "nul",
+        None,
+        cwd,
+        &[
+            event("user", "first\0needle", Some("2026-11-01T00:00:00Z")),
+            event("user", "needle\0needle", Some("2026-11-01T00:00:00Z")),
+            json!({"type":"assistant","message":{"content":[{"type":"tool_result","content":"ignored needle"}]}}),
+        ],
+    );
+    claude(
+        &ctx,
+        "outside",
+        None,
+        Some("/fixture/elsewhere"),
+        &[event(
+            "user",
+            "outside needle",
+            Some("2026-11-04T00:00:00Z"),
+        )],
+    );
+    refresh(
+        &ctx,
+        &BTreeSet::from([Agent::Claude]),
+        &RefreshOptions::FULL,
+    )
+    .unwrap();
+
+    let mut opt = options("needle");
+    opt.sort = Sort::Recent;
+    opt.filter.scope = Scope::Current;
+    opt.filter.kinds = BTreeSet::from([Kind::Message]);
+    let expected = [("newest", 2), ("large", 8_200), ("nul", 3)];
+    for max_results in [1, expected.len()] {
+        opt.max_results = max_results;
+        opt.regex = false;
+        let literal = search(&ctx, &opt, &RefreshOptions::QUERY)
+            .unwrap()
+            .data
+            .unwrap();
+        assert_eq!(
+            literal
+                .results
+                .iter()
+                .map(|hit| (hit.session.key.id.as_str(), hit.matches))
+                .collect::<Vec<_>>(),
+            expected[..max_results]
+        );
+        opt.regex = true;
+        let scan = search(&ctx, &opt, &RefreshOptions::QUERY)
+            .unwrap()
+            .data
+            .unwrap();
+        assert_eq!(literal, scan);
+    }
+}
+
+#[test]
+fn live_append_and_replacements_match_refreshed_result() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    let original = event("user", "needle", Some("2026-10-01T00:00:00Z"));
+    let append = claude(
+        &ctx,
+        "append",
+        Some("needle title"),
+        None,
+        &[event("user", "earlier message", None), original.clone()],
+    );
+    let removed = claude(&ctx, "removed", None, None, std::slice::from_ref(&original));
+    claude(
+        &ctx,
+        "replaced",
+        None,
+        None,
+        std::slice::from_ref(&original),
+    );
+    let agents = BTreeSet::from([Agent::Claude]);
+    let mut existing = fs::read(&append).unwrap();
+    assert_eq!(existing.pop(), Some(b'\n'));
+    fs::write(&append, existing).unwrap();
+    refresh(&ctx, &agents, &RefreshOptions::FULL).unwrap();
+    writeln!(
+        fs::OpenOptions::new().append(true).open(append).unwrap(),
+        "\n{}",
+        event("assistant", "another needle", Some("2026-11-01T00:00:00Z"))
+    )
+    .unwrap();
+    fs::remove_file(removed).unwrap();
+    claude(
+        &ctx,
+        "replaced",
+        None,
+        None,
+        &[event("user", "different", None)],
+    );
+    claude(&ctx, "new", None, None, &[original]);
+    let query = |sort| {
+        let mut opts = options("needle");
+        opts.sort = sort;
+        let result = search(&ctx, &opts, &RefreshOptions::QUERY).unwrap();
+        assert!(!result.incomplete);
+        result.data.unwrap()
+    };
+    let lock = fs::File::open(ctx.index_dir.join("writer.lock")).unwrap();
+    lock.lock().unwrap();
+    let live = [query(Sort::Recent), query(Sort::Score)];
+    for result in &live {
+        assert_eq!(
+            result
+                .results
+                .iter()
+                .map(|hit| (hit.session.key.id.as_str(), hit.matches))
+                .collect::<Vec<_>>(),
+            [("append", 3), ("new", 1)]
+        );
+    }
+    drop(lock);
+    refresh(&ctx, &agents, &RefreshOptions::FULL).unwrap();
+    assert_eq!(live, [query(Sort::Recent), query(Sort::Score)]);
 }

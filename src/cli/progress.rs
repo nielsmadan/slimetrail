@@ -1,34 +1,56 @@
 use slimetrail::{
-    Observer, Progress, Rebuild, RefreshEvent,
+    Agent, Context, Observer, Progress, Rebuild, RefreshEvent, SessionKey,
     index::estimate::{count, duration, sessions, size, size_progress},
 };
 use std::{
     cell::Cell,
+    collections::BTreeSet,
     io::Write,
     time::{Duration, Instant},
 };
 
 const REDRAW: Duration = Duration::from_millis(250);
 
-pub(super) struct Stderr {
+pub(super) type LaunchWorker<'a> = dyn Fn(&Context, &BTreeSet<Agent>) + 'a;
+
+pub(super) struct Stderr<'a> {
     waiting: bool,
     progress: bool,
+    preview_snippet: bool,
+    launch_worker: &'a LaunchWorker<'a>,
     started: Cell<Option<Instant>>,
     shown: Cell<Option<Instant>>,
 }
 
-impl Stderr {
-    pub(super) const fn new(waiting: bool, progress: bool) -> Self {
+impl<'a> Stderr<'a> {
+    pub(super) const fn new(
+        waiting: bool,
+        progress: bool,
+        preview_snippet: bool,
+        launch_worker: &'a LaunchWorker<'a>,
+    ) -> Self {
         Self {
             waiting,
             progress,
+            preview_snippet,
+            launch_worker,
             started: Cell::new(None),
             shown: Cell::new(None),
         }
     }
 }
 
-impl Observer for Stderr {
+impl Observer for Stderr<'_> {
+    fn search_needs_refresh(&self, ctx: &Context, agents: &BTreeSet<Agent>) {
+        (self.launch_worker)(ctx, agents);
+    }
+
+    fn cold_search_match(&self, key: &SessionKey, snippet: Option<&str>) {
+        if self.progress {
+            eprintln!("{}", self.preview(key, snippet));
+        }
+    }
+
     fn observe(&self, event: RefreshEvent) {
         match event {
             RefreshEvent::Waiting if self.waiting => {
@@ -68,7 +90,17 @@ impl Observer for Stderr {
     }
 }
 
-impl Stderr {
+impl Stderr<'_> {
+    fn preview(&self, key: &SessionKey, snippet: Option<&str>) -> String {
+        use super::search_text::DisplayText;
+        let reference = key.reference();
+        let label = format!("Found {} while searching history…", DisplayText(&reference));
+        match snippet.filter(|_| self.preview_snippet) {
+            Some(text) => format!("{label}\n  {}", DisplayText(text)),
+            None => label,
+        }
+    }
+
     fn due(&self) -> bool {
         let due = self
             .shown
@@ -116,6 +148,18 @@ fn summary_line(indexed: u64, bytes: u64, millis: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interactive_preview_can_show_the_ref_without_snippet_text() {
+        let key = "codex:sample".parse::<SessionKey>().unwrap();
+        let label = "Found codex:sample while searching history…";
+        for (show_snippet, expected) in
+            [(true, format!("{label}\n  needle")), (false, label.into())]
+        {
+            let observer = Stderr::new(false, true, show_snippet, &|_, _| {});
+            assert_eq!(observer.preview(&key, Some("needle")), expected);
+        }
+    }
 
     #[test]
     fn progress_and_summary_lines_are_human_readable() {

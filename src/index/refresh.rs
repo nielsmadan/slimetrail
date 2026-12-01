@@ -18,7 +18,12 @@ use std::{
     time::Instant,
 };
 
-fn diagnostic(agent: Agent, source: Option<String>, code: &str, message: &str) -> Diagnostic {
+pub(super) fn diagnostic(
+    agent: Agent,
+    source: Option<String>,
+    code: &str,
+    message: &str,
+) -> Diagnostic {
     Diagnostic {
         agent: Some(agent),
         source,
@@ -28,14 +33,14 @@ fn diagnostic(agent: Agent, source: Option<String>, code: &str, message: &str) -
 }
 
 #[derive(PartialEq, Eq)]
-struct Stat {
+pub(super) struct Stat {
     identity: (u64, u64),
     size: u64,
     modified: (i64, i64),
     changed: (i64, i64),
 }
 
-fn stat(path: &Path) -> Option<Stat> {
+pub(super) fn stat(path: &Path) -> Option<Stat> {
     fs::symlink_metadata(path)
         .ok()
         .filter(fs::Metadata::is_file)
@@ -47,7 +52,7 @@ fn stat(path: &Path) -> Option<Stat> {
         })
 }
 
-fn stable(before: &Stat, after: Option<&Stat>) -> bool {
+pub(super) fn stable(before: &Stat, after: Option<&Stat>) -> bool {
     after.is_some_and(|after| {
         before.identity == after.identity && (after.size > before.size || after == before)
     })
@@ -84,6 +89,16 @@ fn ingest(
     Ok((ingest_once(index, writer, source, raw, generation)?, false))
 }
 
+pub(super) fn advance_entry(expected: &mut u64, index: u64) -> Result<()> {
+    if index != *expected {
+        return Err(Error::InvalidArgument(
+            "source emitted a non-dense entry index".into(),
+        ));
+    }
+    *expected += 1;
+    Ok(())
+}
+
 fn ingest_once(
     index: &IndexSession,
     writer: &mut Writer,
@@ -105,12 +120,7 @@ fn ingest_once(
     let mut write_failed = false;
     let mut expected_index = resume.unwrap_or(0);
     let parsed = source.parse(raw, &mut |entry| {
-        if entry.index != expected_index {
-            return Err(Error::InvalidArgument(
-                "source emitted a non-dense entry index".into(),
-            ));
-        }
-        expected_index += 1;
+        advance_entry(&mut expected_index, entry.index)?;
         let result = store::entry(&transaction, &index.namespace, raw, &entry, coverage);
         write_failed |= result.is_err();
         result
@@ -279,16 +289,6 @@ impl Ingested {
     }
 }
 
-#[cfg(feature = "test-hooks")]
-thread_local! {
-    static DISCOVERIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-#[cfg(feature = "test-hooks")]
-pub fn discoveries() -> usize {
-    DISCOVERIES.with(std::cell::Cell::get)
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Step {
     Reuse(Vec<Diagnostic>),
@@ -327,7 +327,7 @@ const fn spot_checked(cached: &CachedSource) -> bool {
     matches!(&cached.state, Some(SourceState::Append(state)) if state.spot_checked)
 }
 
-fn reusable(raw: &RawSession, previous: &DiscoveryCache) -> bool {
+pub(super) fn reusable(raw: &RawSession, previous: &DiscoveryCache) -> bool {
     raw.snapshot.is_none()
         && previous.by_source.get(&raw.source).is_some_and(|cached| {
             cached.key == raw.key
@@ -337,7 +337,7 @@ fn reusable(raw: &RawSession, previous: &DiscoveryCache) -> bool {
         })
 }
 
-fn resume_state(
+pub(super) fn resume_state(
     raw: &RawSession,
     previous: &DiscoveryCache,
     recheck: &BTreeMap<String, CachedSource>,
@@ -428,8 +428,6 @@ fn plan_agent(
     let mut cached = store::cache(connection, &index.namespace, agent)?;
     cached.discovery.verify = mode == RefreshMode::Full;
     let recheck = store::rechecked(connection, &index.namespace, agent)?;
-    #[cfg(feature = "test-hooks")]
-    DISCOVERIES.with(|n| n.set(n.get() + 1));
     let inventory = source.discover(&index.context, &cached.discovery).map_or(
         Inventory::Unavailable,
         |mut discovery| {
@@ -628,6 +626,17 @@ const fn combined(total: &IndexStats, run: &IndexStats) -> IndexStats {
     }
 }
 
+pub(super) fn extend_diagnostics(
+    target: &mut Vec<Diagnostic>,
+    diagnostics: impl IntoIterator<Item = Diagnostic>,
+) {
+    for diagnostic in diagnostics {
+        if !target.contains(&diagnostic) {
+            target.push(diagnostic);
+        }
+    }
+}
+
 struct AgentRun {
     diagnostics: Vec<Diagnostic>,
     enumeration_complete: bool,
@@ -639,11 +648,7 @@ struct AgentRun {
 
 impl AgentRun {
     fn note(&mut self, diagnostics: Vec<Diagnostic>) {
-        let unseen: Vec<_> = diagnostics
-            .into_iter()
-            .filter(|d| !self.diagnostics.contains(d))
-            .collect();
-        self.diagnostics.extend(unseen);
+        extend_diagnostics(&mut self.diagnostics, diagnostics);
     }
 
     fn reuse(&mut self, source: String, diagnostics: Vec<Diagnostic>) {

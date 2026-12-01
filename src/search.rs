@@ -3,7 +3,7 @@ use crate::{
     SearchOptions, SearchResultWithSnippets, Session, Sort,
     api::{accepts, selected},
     index::{
-        Document, IndexSession,
+        IndexSession,
         coverage::{TOOL_RESULT_TAIL, mismatch},
     },
     read::python_whitespace,
@@ -173,54 +173,235 @@ impl From<SearchSnippet> for String {
 pub(crate) type Emit<'a, Snippet> =
     dyn FnMut(&SearchHitWithSnippets<Snippet>) -> Result<ControlFlow<()>> + 'a;
 
+#[derive(Default)]
+struct Tally {
+    score: u64,
+    matches: u64,
+    by_kind: BTreeMap<String, u64>,
+    snippets: Vec<SearchSnippet>,
+}
+
+impl Tally {
+    fn hit<Snippet: From<SearchSnippet>>(self, session: Session) -> SearchHitWithSnippets<Snippet> {
+        SearchHitWithSnippets {
+            session,
+            score: self.score,
+            matches: self.matches,
+            by_kind: self.by_kind,
+            snippets: self.snippets.into_iter().map(Snippet::from).collect(),
+        }
+    }
+
+    fn append(&mut self, tail: Self, limit: usize) {
+        self.score += tail.score;
+        self.matches += tail.matches;
+        for (kind, count) in tail.by_kind {
+            *self.by_kind.entry(kind).or_default() += count;
+        }
+        self.snippets.extend(
+            tail.snippets
+                .into_iter()
+                .take(limit.saturating_sub(self.snippets.len())),
+        );
+    }
+}
+
+struct DocumentMatcher<'a> {
+    options: &'a SearchOptions,
+    pattern: &'a Pattern,
+    highlight: bool,
+}
+impl DocumentMatcher<'_> {
+    fn title(&self, session: &Session) -> Tally {
+        let mut tally = Tally::default();
+        if session.title_origin == Some(crate::TitleOrigin::Native)
+            && let Some(title) = &session.title
+        {
+            accumulate(
+                &mut tally,
+                title,
+                "title",
+                "",
+                self.options,
+                self.pattern,
+                self.highlight,
+            );
+        }
+        tally
+    }
+    fn entry(&self, tail: &mut Tally, entry: &crate::Entry, coverage: Coverage) {
+        if let Some(start) = crate::index::coverage::searchable_start(
+            coverage,
+            entry.kind,
+            entry.subtype.as_deref(),
+            entry.searchable,
+            &entry.text,
+        ) {
+            accumulate(
+                tail,
+                &entry.text[start..],
+                entry.kind.as_str(),
+                &entry.role,
+                self.options,
+                self.pattern,
+                self.highlight,
+            );
+        }
+    }
+    fn hydrate<S: From<SearchSnippet>>(
+        &self,
+        index: &IndexSession,
+        prefilter: &crate::index::Prefilter,
+        session: Session,
+        live: Option<crate::index::Live<Tally>>,
+    ) -> Result<SearchHitWithSnippets<S>> {
+        let mut hit = if live.is_some() {
+            self.title(&session)
+        } else {
+            Tally::default()
+        };
+        if live.as_ref().is_none_or(|v| v.prefix > 0)
+            && let Some(docs) = prefilter.documents(&session.key)
+        {
+            index.session_documents(&session.key, docs, &self.options.filter.kinds, &mut |d| {
+                if live
+                    .as_ref()
+                    .is_none_or(|v| d.entry_index.is_some_and(|i| i < v.prefix))
+                {
+                    accumulate(
+                        &mut hit,
+                        &d.text,
+                        &d.kind,
+                        d.role.as_deref().unwrap_or(""),
+                        self.options,
+                        self.pattern,
+                        self.highlight,
+                    );
+                }
+                Ok(())
+            })?;
+        }
+        if let Some(live) = live {
+            hit.append(live.tail, self.options.max_snippets);
+        }
+        Ok(hit.hit(session))
+    }
+}
+
+pub(crate) struct SearchOutcome<Snippet> {
+    pub(crate) result: SearchResultWithSnippets<Snippet>,
+    pub(crate) diagnostics: Vec<Diagnostic>,
+    pub(crate) dirty_agents: BTreeSet<crate::Agent>,
+}
+
 pub(crate) fn run<Snippet: From<SearchSnippet>>(
     ctx: &Context,
-    index: &IndexSession,
+    index: &mut IndexSession,
     options: &SearchOptions,
     pattern: &Pattern,
     highlight: bool,
     emit: &mut Emit<'_, Snippet>,
-) -> Result<SearchResultWithSnippets<Snippet>> {
-    let mut sessions = Vec::new();
-    index.visit_sessions(&mut |session| {
-        if accepts(ctx, &options.filter, &session) {
-            sessions.push(session);
-        }
-        Ok(())
-    })?;
-    let kinds = &options.filter.kinds;
-    let prefilter = index.prefilter(
-        (!options.regex).then_some(options.query.as_str()),
-        sessions.iter().map(|session| &session.key),
-        kinds,
-    )?;
-    let hydrate = |session: Session| {
-        let key = session.key.clone();
-        let mut hit = SearchHitWithSnippets {
-            session,
-            score: 0,
-            matches: 0,
-            by_kind: BTreeMap::new(),
-            snippets: Vec::new(),
-        };
-        if let Some(documents) = prefilter.documents(&key) {
-            index.session_documents(&key, documents, kinds, &mut |document| {
-                accumulate(&mut hit, &document, options, pattern, highlight);
-                Ok(())
-            })?;
-        }
-        Ok(hit)
+    refresh: &crate::RefreshOptions<'_>,
+) -> Result<SearchOutcome<Snippet>> {
+    let agents = selected(&options.filter.agents);
+    let refreshed = (refresh.mode == crate::RefreshMode::Full)
+        .then(|| index.refresh_gated(&agents, refresh))
+        .transpose()?;
+    index.pin()?;
+    let coverage = index.coverage()?;
+    let mut preview = refresh.observer;
+    let mut finished = Vec::new();
+    let matcher = DocumentMatcher {
+        options,
+        pattern,
+        highlight,
     };
-    let results = match options.sort {
-        Sort::Score => ranked(sessions, options.max_results, hydrate, emit),
-        Sort::Recent => newest_first(sessions, options.max_results, hydrate, emit),
-    }?;
-    Ok(SearchResultWithSnippets {
-        query: options.query.clone(),
-        agents: selected(&options.filter.agents).into_iter().collect(),
-        sort: options.sort,
-        count: results.len(),
-        results,
+    let mut inventory = index.search_inventory(
+        &agents,
+        refreshed,
+        |tail, entry| matcher.entry(tail, &entry, coverage),
+        |session, live, cold| {
+            if !accepts(ctx, &options.filter, &session) {
+                return None;
+            }
+            if live.prefix > 0 {
+                return Some((session, live));
+            }
+            let mut tally = matcher.title(&session);
+            tally.append(live.tail, options.max_snippets);
+            if cold
+                && tally.matches > 0
+                && let Some(observer) = preview.take()
+            {
+                observer.cold_search_match(
+                    &session.key,
+                    tally.snippets.first().map(SearchSnippet::text),
+                );
+            }
+            insert_ranked(
+                &mut finished,
+                tally.hit::<Snippet>(session),
+                options.sort,
+                options.max_results,
+            );
+            None
+        },
+    )?;
+    let mut sessions: Vec<_> = inventory
+        .sessions
+        .into_values()
+        .filter(|s| accepts(ctx, &options.filter, s))
+        .collect();
+    let keys: Vec<_> = sessions.iter().map(|s| s.key.clone()).collect();
+    let mut complete_hits: BTreeMap<_, _> = finished
+        .into_iter()
+        .map(|hit| (hit.session.key.clone(), hit))
+        .collect();
+    sessions.extend(complete_hits.values().map(|hit| hit.session.clone()));
+    let results = index.with_prefilter(
+        (!options.regex).then_some(options.query.as_str()),
+        &keys,
+        &options.filter.kinds,
+        options.sort == Sort::Recent,
+        |common, build_candidates| {
+            let mut probes = if common {
+                options.max_results.clamp(16, 128)
+            } else {
+                0
+            };
+            let mut candidates = None;
+            let hydrate = |session: Session| {
+                if let Some(hit) = complete_hits.remove(&session.key) {
+                    return Ok(hit);
+                }
+                let live = inventory.changes.remove(&session.key);
+                if probes > 0 && index.small_search_session(&session.key)? {
+                    probes -= 1;
+                    return matcher.hydrate(index, &crate::index::Prefilter::All, session, live);
+                }
+                probes = 0;
+                let candidates = match &candidates {
+                    Some(found) => found,
+                    None => candidates.insert(build_candidates()?),
+                };
+                matcher.hydrate(index, candidates, session, live)
+            };
+            match options.sort {
+                Sort::Score => ranked(sessions, options.max_results, hydrate, emit),
+                Sort::Recent => newest_first(sessions, options.max_results, hydrate, emit),
+            }
+        },
+    )?;
+    Ok(SearchOutcome {
+        result: SearchResultWithSnippets {
+            query: options.query.clone(),
+            agents: selected(&options.filter.agents).into_iter().collect(),
+            sort: options.sort,
+            count: results.len(),
+            results,
+        },
+        diagnostics: inventory.diagnostics,
+        dirty_agents: inventory.dirty_agents,
     })
 }
 
@@ -373,53 +554,48 @@ fn compare<Snippet>(
     .then_with(|| left.session.key.id.cmp(&right.session.key.id))
 }
 
-fn accumulate<Snippet: From<SearchSnippet>>(
-    hit: &mut SearchHitWithSnippets<Snippet>,
-    document: &Document,
+fn accumulate(
+    hit: &mut Tally,
+    text: &str,
+    kind: &str,
+    role: &str,
     options: &SearchOptions,
     pattern: &Pattern,
     highlight: bool,
 ) {
-    if document.kind != "title"
+    if kind != "title"
         && !options.filter.kinds.is_empty()
         && !options
             .filter
             .kinds
             .iter()
-            .any(|kind| kind.as_str() == document.kind)
+            .any(|selected| selected.as_str() == kind)
     {
         return;
     }
-    let weight = match document.kind.as_str() {
+    let weight = match kind {
         "title" => 5,
         "message" => 3,
         "meta" => 2,
         _ => 1,
     };
-    for found in pattern.find_iter(&document.text).filter(|m| !m.is_empty()) {
+    for found in pattern.find_iter(text).filter(|m| !m.is_empty()) {
         hit.matches += 1;
         hit.score += weight;
-        *hit.by_kind.entry(document.kind.clone()).or_default() += 1;
+        *hit.by_kind.entry(kind.into()).or_default() += 1;
         if hit.snippets.len() < options.max_snippets {
-            let label = if document.kind == "title" {
+            let label = if kind == "title" {
                 "title".into()
             } else {
-                format!(
-                    "{}/{}",
-                    document.role.as_deref().unwrap_or(""),
-                    document.kind
-                )
+                format!("{role}/{kind}")
             };
-            hit.snippets.push(
-                snippet(
-                    &label,
-                    &document.text,
-                    found.range(),
-                    options.context_chars,
-                    highlight,
-                )
-                .into(),
-            );
+            hit.snippets.push(snippet(
+                &label,
+                text,
+                found.range(),
+                options.context_chars,
+                highlight,
+            ));
         }
     }
 }

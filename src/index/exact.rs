@@ -1,0 +1,246 @@
+use super::{IndexSession, lock, refresh, store};
+use crate::{
+    Context, Diagnostic, DiscoveryCache, Entry, Envelope, Error, RawSession, Result, Session,
+    SessionKey,
+    sources::{PrefixCheck, Resume, Source},
+};
+use std::{
+    fs::File,
+    io::{BufReader, BufWriter, Seek},
+};
+
+struct Staged {
+    session: Session,
+    diagnostics: Vec<Diagnostic>,
+    prefix: u64,
+    tail: File,
+}
+
+struct ExactSource {
+    raw: Option<RawSession>,
+    indexed: Option<Session>,
+    diagnostics: Vec<Diagnostic>,
+}
+
+impl IndexSession {
+    pub(crate) fn exact_entries(
+        &mut self,
+        key: &SessionKey,
+        emit: &mut dyn FnMut(Entry) -> Result<()>,
+    ) -> Result<Envelope<Session>> {
+        self.pin()?;
+        let reader = crate::sources::registry_in(&self.context, &self.staging.path)
+            .into_iter()
+            .find(|reader| reader.agent() == key.agent)
+            .ok_or_else(|| Error::InvalidArgument("unknown session agent".into()))?;
+        let cached = store::cache(&self.connection, &self.namespace, key.agent)?;
+        let previous = &cached.discovery;
+        self.mark_stale(key.agent);
+        let ExactSource {
+            raw,
+            indexed,
+            mut diagnostics,
+        } = discover(
+            reader.as_ref(),
+            &self.context,
+            key,
+            previous,
+            self.session(key)?,
+        );
+        if let Some(session) = indexed.as_ref()
+            && raw
+                .as_ref()
+                .is_none_or(|raw| refresh::reusable(raw, previous))
+        {
+            refresh::extend_diagnostics(
+                &mut diagnostics,
+                cached
+                    .diagnostics
+                    .get(&session.source)
+                    .into_iter()
+                    .flatten()
+                    .cloned(),
+            );
+            self.visit_entries(key, emit)?;
+            return envelope(indexed, diagnostics);
+        }
+        let Some(mut raw) = raw else {
+            return envelope(None, diagnostics);
+        };
+        if indexed.is_some() {
+            let rechecked = store::rechecked(&self.connection, &self.namespace, key.agent)?;
+            raw.resume = refresh::resume_state(&raw, previous, &rechecked).map(|state| Resume {
+                state,
+                check: PrefixCheck::Whole,
+            });
+        }
+        self.visit_live_exact(reader.as_ref(), previous, raw, diagnostics, emit)
+    }
+
+    fn visit_live_exact(
+        &self,
+        reader: &dyn Source,
+        previous: &DiscoveryCache,
+        mut raw: RawSession,
+        mut diagnostics: Vec<Diagnostic>,
+        emit: &mut dyn FnMut(Entry) -> Result<()>,
+    ) -> Result<Envelope<Session>> {
+        let mut staged = self.stage_exact(reader, &raw)?;
+        if staged.is_none() {
+            let found = discover(reader, &self.context, &raw.key, previous, None);
+            diagnostics = found.diagnostics;
+            if let Some(fresh) = found.raw {
+                raw = fresh;
+                staged = self.stage_exact(reader, &raw)?;
+            }
+        }
+        let Some(staged) = staged else {
+            diagnostics.push(refresh::diagnostic(
+                raw.key.agent,
+                Some(raw.source),
+                "source_unavailable",
+                "Source could not be parsed consistently; previous entries are excluded",
+            ));
+            return envelope(None, diagnostics);
+        };
+        if staged.prefix != 0 {
+            self.visit_entries(&raw.key, &mut |entry| {
+                if entry.index < staged.prefix {
+                    emit(entry)?;
+                }
+                Ok(())
+            })?;
+        }
+        let tail = serde_json::Deserializer::from_reader(BufReader::new(staged.tail));
+        for entry in tail.into_iter::<Entry>() {
+            emit(entry?)?;
+        }
+        refresh::extend_diagnostics(&mut diagnostics, staged.diagnostics);
+        envelope(Some(staged.session), diagnostics)
+    }
+
+    fn stage_exact(&self, reader: &dyn Source, raw: &RawSession) -> Result<Option<Staged>> {
+        let transcript = reader.transcript(raw);
+        let before = transcript.and_then(refresh::stat);
+        if transcript.is_some() && before.is_none() {
+            return Ok(None);
+        }
+        // Keep entries private until parsing and the stability check both succeed.
+        let file = tempfile::tempfile_in(&self.staging.path)
+            .map_err(|error| lock::io(&self.staging.path, error))?;
+        let mut tail = BufWriter::new(file);
+        let prefix = raw.resume.as_ref().map_or(0, |resume| resume.state.entries);
+        let mut expected = prefix;
+        let mut stage_failed = false;
+        let parsed = reader.parse(raw, &mut |entry| {
+            refresh::advance_entry(&mut expected, entry.index)?;
+            let write = serde_json::to_writer(&mut tail, &entry);
+            stage_failed |= write.is_err();
+            write.map_err(Error::from)
+        });
+        if stage_failed {
+            return Err(parsed.err().unwrap_or_else(|| {
+                Error::InvalidArgument("source swallowed an entry staging failure".into())
+            }));
+        }
+        let Ok(mut parsed) = parsed else {
+            return Ok(None);
+        };
+        if parsed.session.key != raw.key
+            || parsed.session.source != raw.source
+            || transcript.zip(before).is_some_and(|(path, before)| {
+                !refresh::stable(&before, refresh::stat(path).as_ref())
+            })
+        {
+            return Ok(None);
+        }
+        if !parsed.complete && parsed.diagnostics.is_empty() {
+            parsed.diagnostics.push(refresh::diagnostic(
+                raw.key.agent,
+                Some(raw.source.clone()),
+                "partial_source",
+                "Source parsing was incomplete",
+            ));
+        }
+        let mut tail = tail
+            .into_inner()
+            .map_err(|error| lock::io(&self.staging.path, error.into_error()))?;
+        tail.rewind()
+            .map_err(|error| lock::io(&self.staging.path, error))?;
+        Ok(Some(Staged {
+            session: parsed.session,
+            diagnostics: parsed.diagnostics,
+            prefix,
+            tail,
+        }))
+    }
+}
+
+fn discover(
+    reader: &dyn Source,
+    context: &Context,
+    key: &SessionKey,
+    previous: &DiscoveryCache,
+    indexed: Option<Session>,
+) -> ExactSource {
+    let Ok(discovery) = reader.discover(context, previous) else {
+        return ExactSource {
+            raw: None,
+            indexed,
+            diagnostics: vec![refresh::diagnostic(
+                key.agent,
+                None,
+                "source_unavailable",
+                "Selected source could not be enumerated",
+            )],
+        };
+    };
+    let complete =
+        discovery.complete_agents.contains(&key.agent) && discovery.diagnostics.is_empty();
+    let mut diagnostics = discovery.diagnostics;
+    if diagnostics.is_empty() && !complete {
+        diagnostics.push(refresh::diagnostic(
+            key.agent,
+            None,
+            "incomplete_inventory",
+            "Selected source inventory is incomplete",
+        ));
+    }
+    let indexed = indexed.filter(|session| {
+        discovery
+            .sessions
+            .iter()
+            .find(|raw| raw.source == session.source)
+            .map_or(!complete, |raw| raw.key == *key)
+    });
+    refresh::extend_diagnostics(&mut diagnostics, discovery.advisories);
+    let mut matches = discovery.sessions.into_iter().filter(|raw| raw.key == *key);
+    let raw = matches.next();
+    diagnostics.extend(matches.map(|duplicate| {
+        refresh::diagnostic(
+            key.agent,
+            Some(duplicate.source),
+            "duplicate_identity",
+            "Source inventory contains an invalid or duplicate identity",
+        )
+    }));
+    let indexed =
+        indexed.filter(|session| raw.as_ref().is_none_or(|raw| raw.source == session.source));
+    ExactSource {
+        raw,
+        indexed,
+        diagnostics,
+    }
+}
+
+fn envelope(session: Option<Session>, diagnostics: Vec<Diagnostic>) -> Result<Envelope<Session>> {
+    if session.is_none() && diagnostics.is_empty() {
+        return Err(Error::InvalidArgument("session not found".into()));
+    }
+    Ok(Envelope {
+        version: 1,
+        incomplete: !diagnostics.is_empty(),
+        diagnostics,
+        data: session,
+    })
+}

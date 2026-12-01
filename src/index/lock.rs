@@ -146,7 +146,7 @@ pub(super) fn validate(ctx: &Context) -> Result<PathBuf> {
     Ok(index)
 }
 
-fn lock_file(path: &Path) -> Result<File> {
+pub(super) fn lock_file(path: &Path) -> Result<File> {
     let existed = check_file(path)?;
     if existed {
         OpenOptions::new().read(true).write(true).open(path)
@@ -191,6 +191,11 @@ fn poll(file: &File, path: &Path, mode: &Mode, timeout: Duration) -> Result<bool
             Err(std::fs::TryLockError::Error(e)) => return Err(io(path, e)),
         }
     }
+}
+
+pub(super) fn exclusive(path: &Path, timeout: Duration) -> Result<Option<File>> {
+    let file = lock_file(path)?;
+    Ok(poll(&file, path, &Mode::Exclusive, timeout)?.then_some(file))
 }
 
 pub(super) struct Lease {

@@ -124,6 +124,16 @@ fn partial_sources_preserve_results_and_status_across_all_apis() {
     let list = sessions(&ctx, &opt.filter, &RefreshOptions::QUERY).unwrap();
     assert!(list.incomplete);
     assert_eq!(list.data.unwrap().len(), 1);
+    let warm = search(&ctx, &options("needle"), &RefreshOptions::QUERY).unwrap();
+    assert!(warm.incomplete);
+    assert_eq!(warm.data.unwrap().results[0].session.key.id, "one");
+    assert_eq!(
+        warm.diagnostics
+            .iter()
+            .map(|d| d.code.as_str())
+            .collect::<Vec<_>>(),
+        ["malformed_records", "search_coverage"]
+    );
     let key = "claude:one".parse().unwrap();
     let mut seen = Vec::new();
     let streamed = entries(&ctx, &key, &RefreshOptions::QUERY, &mut |e| {
@@ -472,4 +482,146 @@ fn search_each_reads_one_snapshot_while_another_refresh_lands() {
     })
     .unwrap();
     assert_eq!(delivered, ["new", "old"]);
+}
+
+#[test]
+fn search_previews_a_new_store_then_requests_only_its_refresh_after_releasing_the_index() {
+    use std::{
+        cell::RefCell,
+        time::{Duration, SystemTime},
+    };
+
+    #[derive(Default)]
+    struct Observed {
+        preview: RefCell<Vec<String>>,
+        emitted: RefCell<Vec<String>>,
+        requests: RefCell<Vec<BTreeSet<Agent>>>,
+    }
+    impl Observer for Observed {
+        fn observe(&self, _: RefreshEvent) {}
+        fn cold_search_match(&self, key: &SessionKey, _: Option<&str>) {
+            assert!(self.emitted.borrow().is_empty());
+            self.preview.borrow_mut().push(key.id.clone());
+        }
+        fn search_needs_refresh(&self, ctx: &Context, agents: &BTreeSet<Agent>) {
+            assert_eq!(self.emitted.borrow().len(), 2);
+            let lease = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(ctx.index_dir.join("lifecycle.lock"))
+                .unwrap();
+            lease
+                .try_lock()
+                .expect("search must release the reader before scheduling writes");
+            self.requests.borrow_mut().push(agents.clone());
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    supported_stores(&ctx);
+    refresh(&ctx, &BTreeSet::from([Agent::Codex]), &RefreshOptions::FULL).unwrap();
+    for (id, when) in [("older", 1), ("newer", 2)] {
+        let path = claude(
+            &ctx,
+            id,
+            None,
+            None,
+            &[event("user", "mixed-store-hit", None)],
+        );
+        fs::File::open(path)
+            .unwrap()
+            .set_times(
+                fs::FileTimes::new()
+                    .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(when)),
+            )
+            .unwrap();
+    }
+    let observer = Observed::default();
+    let mut opt = options("mixed-store-hit");
+    opt.filter.agents.insert(Agent::Codex);
+    let status = search_each(
+        &ctx,
+        &opt,
+        &RefreshOptions {
+            observer: Some(&observer),
+            ..RefreshOptions::QUERY
+        },
+        &mut |hit| {
+            observer
+                .emitted
+                .borrow_mut()
+                .push(hit.session.key.id.clone());
+            Ok(ControlFlow::Continue(()))
+        },
+    )
+    .unwrap();
+    assert!(!status.incomplete, "{:?}", status.diagnostics);
+    assert_eq!(*observer.preview.borrow(), ["newer"]);
+    assert_eq!(
+        *observer.requests.borrow(),
+        [BTreeSet::from([Agent::Claude])]
+    );
+}
+
+#[test]
+fn shared_codex_title_index_diagnostic_is_reported_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    let rollout = include_str!("fixtures/jsonl/codex.jsonl");
+    for id in ["one", "two", "three"] {
+        write(
+            &ctx.roots.codex_sessions.join(format!("{id}.jsonl")),
+            &rollout.replace("codex-canonical", id),
+        );
+    }
+    fs::create_dir_all(&ctx.roots.codex_session_index).unwrap();
+    let mut opt = options("needle");
+    opt.filter = filter(Agent::Codex);
+    let result = search(&ctx, &opt, &RefreshOptions::QUERY).unwrap();
+    assert!(result.incomplete);
+    assert_eq!(result.data.unwrap().count, 3);
+    assert_eq!(
+        result
+            .diagnostics
+            .iter()
+            .map(|d| d.code.as_str())
+            .collect::<Vec<_>>(),
+        ["source_unavailable", "search_coverage"]
+    );
+}
+
+#[test]
+fn unavailable_inventory_can_still_read_a_published_ref_with_an_incomplete_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    claude(
+        &ctx,
+        "one",
+        None,
+        None,
+        &[event("user", "published entry", None)],
+    );
+    refresh(
+        &ctx,
+        &BTreeSet::from([Agent::Claude]),
+        &RefreshOptions::FULL,
+    )
+    .unwrap();
+    fs::rename(&ctx.roots.claude_projects, dir.path().join("offline")).unwrap();
+    let mut texts = Vec::new();
+    let result = entries(
+        &ctx,
+        &"claude:one".parse().unwrap(),
+        &RefreshOptions::QUERY,
+        &mut |entry| {
+            texts.push(entry.text);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(result.incomplete);
+    assert_eq!(texts, ["published entry"]);
+    assert_eq!(result.data.unwrap().key.id, "one");
+    assert_eq!(result.diagnostics[0].code, "source_unavailable");
 }

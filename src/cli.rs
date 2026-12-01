@@ -27,6 +27,7 @@ use std::{
 mod progress;
 mod prompt;
 mod search_text;
+mod search_worker;
 
 const INTERACTIVE_BUILD_MS: u64 = 120_000;
 const BATCH_BUILD_MS: u64 = 20_000;
@@ -114,6 +115,11 @@ struct SearchArgs {
     max_results: usize,
     #[arg(long, default_value_t = 3)]
     max_snippets: usize,
+    #[arg(
+        long,
+        help = "Omit the snippet from the interactive first-match preview"
+    )]
+    no_preview_snippet: bool,
     #[arg(long, default_value_t = 160)]
     context: usize,
 }
@@ -181,6 +187,8 @@ struct SyntaxArgs {
 
 #[derive(Subcommand)]
 enum Command {
+    #[command(hide = true)]
+    RefreshSearchIndex { directory: PathBuf },
     #[command(about = "Search session titles and entries")]
     Search(SearchArgs),
     #[command(about = "Read a session transcript")]
@@ -279,7 +287,14 @@ pub(crate) fn run() -> i32 {
         input: &mut io::stdin().lock(),
         prompt: &mut io::stderr(),
     };
-    match execute(&cli, &env, build_limit(&env), &mut stdout, terminal) {
+    match execute(
+        &cli,
+        &env,
+        build_limit(&env),
+        &mut stdout,
+        terminal,
+        &search_worker::schedule,
+    ) {
         Ok(code) => code,
         Err(error) if broken_pipe(&error) => 0,
         Err(error) => {
@@ -315,7 +330,11 @@ fn execute(
     build_limit: Option<u64>,
     out: &mut dyn Write,
     terminal: Terminal<'_>,
+    launch_worker: &progress::LaunchWorker<'_>,
 ) -> Result<i32> {
+    if let Command::RefreshSearchIndex { directory } = &cli.command {
+        return search_worker::run(directory).map(|()| 0);
+    }
     let home = env
         .get("HOME")
         .filter(|s| !s.is_empty())
@@ -335,8 +354,10 @@ fn execute(
         if indexing {
             terminal.stderr
         } else {
-            interactive
+            interactive && (!matches!(cli.command, Command::Search(_)) || terminal.stdout)
         },
+        matches!(&cli.command, Command::Search(args) if !args.no_preview_snippet),
+        launch_worker,
     );
     let refreshing = refresh_options(indexing, interactive, build_limit, &stderr);
     let mut gate = Gate {
@@ -355,7 +376,7 @@ fn execute(
                         && env.get("TERM").is_none_or(|term| term != "dumb"),
                 }
             };
-            run_search(&ctx, refreshing, &mut gate, filter, args, format, out)
+            run_search(&ctx, refreshing, filter, args, format, out)
         }
         Command::Read {
             session,
@@ -373,10 +394,8 @@ fn execute(
                 max_chars: *max_chars,
                 offset: *offset,
             };
-            let result = gated(&ctx, refreshing, &mut gate, |ctx, refreshing| {
-                convert(read(ctx, session, &options, refreshing)?, |v| {
-                    ReadDataDto::try_from(v)
-                })
+            let result = convert(read(&ctx, session, &options, &refreshing)?, |page| {
+                ReadDataDto::try_from(page)
             })?;
             if is_json {
                 emit(out, &result, true)
@@ -419,6 +438,7 @@ fn execute(
             })?;
             emit(out, &result, is_json)
         }
+        Command::RefreshSearchIndex { .. } => unreachable!(),
         Command::Index { .. } => emit(out, &refresh(&ctx, &filter.agents, &refreshing)?, is_json),
         Command::Sessions => {
             let result = gated(&ctx, refreshing, &mut gate, |ctx, refreshing| {
@@ -430,7 +450,9 @@ fn execute(
         }
         Command::Entries { session } => {
             validate_key(session, &filter.agents)?;
-            stream_entries(&ctx, refreshing, &mut gate, session, out, is_json)
+            write_entries(out, is_json, |emit| {
+                entries(&ctx, session, &refreshing, emit)
+            })
         }
     }
 }
@@ -580,7 +602,6 @@ fn gated<T>(
 fn run_search(
     ctx: &Context,
     refreshing: RefreshOptions<'_>,
-    gate: &mut Gate<'_>,
     filter: Filter,
     args: &SearchArgs,
     format: SearchFormat,
@@ -607,10 +628,8 @@ fn run_search(
     };
     let highlight = match format {
         SearchFormat::Json => {
-            let result = gated(ctx, refreshing, gate, |ctx, refreshing| {
-                convert(search(ctx, &options, refreshing)?, |v| {
-                    SearchDataDto::try_from(v)
-                })
+            let result = convert(search(ctx, &options, &refreshing)?, |v| {
+                SearchDataDto::try_from(v)
             })?;
             return emit(out, &result, true);
         }
@@ -618,18 +637,16 @@ fn run_search(
     };
     let mut first = true;
     let mut closed = false;
-    let result = gated(ctx, refreshing, gate, |ctx, refreshing| {
-        search_for_display(ctx, &options, refreshing, highlight, &mut |hit| {
-            let layout = if args.refs_only {
-                Layout::Refs
-            } else {
-                Layout::Block { first }
-            };
-            let flow = stream_hit(out, &SearchHitDtoWithSnippets::try_from(hit)?, layout)?;
-            first = false;
-            closed |= flow.is_break();
-            Ok(flow)
-        })
+    let result = search_for_display(ctx, &options, &refreshing, highlight, &mut |hit| {
+        let layout = if args.refs_only {
+            Layout::Refs
+        } else {
+            Layout::Block { first }
+        };
+        let flow = stream_hit(out, &SearchHitDtoWithSnippets::try_from(hit)?, layout)?;
+        first = false;
+        closed |= flow.is_break();
+        Ok(flow)
     })?;
     diagnostics(&result.diagnostics);
     if closed {
@@ -879,22 +896,6 @@ fn broken_pipe(error: &Error) -> bool {
     }
 }
 
-fn stream_entries(
-    ctx: &Context,
-    refreshing: RefreshOptions<'_>,
-    gate: &mut Gate<'_>,
-    key: &SessionKey,
-    out: &mut dyn Write,
-    is_json: bool,
-) -> Result<i32> {
-    let (ctx, refreshing) =
-        match write_entries(out, is_json, |emit| entries(ctx, key, &refreshing, emit)) {
-            Err(Error::IndexRequired(estimate)) => rerun(ctx, refreshing, gate, &estimate)?,
-            other => return other,
-        };
-    write_entries(out, is_json, |emit| entries(&ctx, key, &refreshing, emit))
-}
-
 fn write_entries(
     out: &mut dyn Write,
     is_json: bool,
@@ -950,7 +951,7 @@ fn write_entries(
 mod tests {
     use super::*;
     use slimetrail::index;
-    use std::fs;
+    use std::{cell::RefCell, fs};
 
     struct Failing(io::ErrorKind);
 
@@ -1018,6 +1019,7 @@ mod tests {
         code: i32,
         stdout: String,
         prompt: String,
+        launches: Vec<(PathBuf, BTreeSet<Agent>)>,
     }
 
     fn codex(root: &Path, text: &str) {
@@ -1076,6 +1078,7 @@ mod tests {
                 .map(|&(name, value)| (name.into(), value.into())),
         );
         let (mut stdout, mut prompt) = (Vec::new(), Vec::new());
+        let launches = RefCell::new(Vec::new());
         let code = execute(
             &cli,
             &env,
@@ -1088,12 +1091,18 @@ mod tests {
                 input: &mut answer.as_bytes(),
                 prompt: &mut prompt,
             },
+            &|ctx, agents| {
+                launches
+                    .borrow_mut()
+                    .push((ctx.index_dir.clone(), agents.clone()));
+            },
         )
         .unwrap();
         Run {
             code,
             stdout: String::from_utf8(stdout).unwrap(),
             prompt: String::from_utf8(prompt).unwrap(),
+            launches: launches.into_inner(),
         }
     }
 
@@ -1187,20 +1196,17 @@ mod tests {
     }
 
     #[test]
-    fn interactive_query_with_nothing_to_build_runs_once_without_prompting() {
+    fn interactive_search_reuses_the_current_index_without_prompting() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         codex(root, "Published needle");
         assert_eq!(invoke(root, &["--agent=codex", "index"], 0, "").code, 0);
         let before: i64 = settings(root, "refresh_seq");
-        #[cfg(feature = "test-hooks")]
-        let discovered = index::discoveries();
         let run = invoke(root, &SEARCH, 0, "y\n");
-        #[cfg(feature = "test-hooks")]
-        assert_eq!(index::discoveries() - discovered, 1);
         assert_eq!(run.code, 0);
         assert_eq!(run.prompt, "");
-        assert_eq!(settings::<i64>(root, "refresh_seq"), before + 1);
+        assert_eq!(run.launches, []);
+        assert_eq!(settings::<i64>(root, "refresh_seq"), before);
         assert!(
             run.stdout.ends_with("\nReturned sessions: 1\n"),
             "{}",
@@ -1209,7 +1215,7 @@ mod tests {
     }
 
     #[test]
-    fn interactive_query_while_another_process_writes_answers_stale_without_prompting() {
+    fn interactive_search_reads_live_changes_while_writer_is_locked() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         published_then_changed(root);
@@ -1219,18 +1225,23 @@ mod tests {
             .open(root.join("index/writer.lock"))
             .unwrap();
         lock.lock().unwrap();
-        let started = std::time::Instant::now();
         let run = invoke(root, &SEARCH, 0, "c\n");
-        assert!(started.elapsed() >= std::time::Duration::from_secs(5));
         drop(lock);
-        assert_eq!(run.code, 1);
+        assert_eq!(run.code, 0);
         assert_eq!(run.prompt, "");
-        assert!(run.stdout.contains("Published needle"), "{}", run.stdout);
+        assert_eq!(
+            run.launches,
+            [(
+                fs::canonicalize(root.join("index")).unwrap(),
+                BTreeSet::from([Agent::Codex]),
+            )],
+        );
+        assert!(run.stdout.contains("Changed needle"), "{}", run.stdout);
         assert!(!root.join("config.toml").exists());
     }
 
     #[test]
-    fn interactive_query_during_a_pending_rebuild_answers_stale_without_prompting() {
+    fn interactive_search_during_a_pending_rebuild_reads_live_changes_without_prompting() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         published_then_changed(root);
@@ -1239,9 +1250,9 @@ mod tests {
             .execute("UPDATE settings SET coverage_pending='full'", [])
             .unwrap();
         let run = invoke(root, &SEARCH, 0, "f\n");
-        assert_eq!(run.code, 1);
+        assert_eq!(run.code, 0);
         assert_eq!(run.prompt, "");
-        assert!(run.stdout.contains("Published needle"), "{}", run.stdout);
+        assert!(run.stdout.contains("Changed needle"), "{}", run.stdout);
         assert!(!root.join("config.toml").exists());
         assert_eq!(settings::<String>(root, "coverage_pending"), "full");
     }
@@ -1291,7 +1302,8 @@ mod tests {
         let root = dir.path();
         published_then_changed(root);
         fs::write(root.join("config.toml"), "coverage = \"full\"\n").unwrap();
-        let declined = invoke(root, &SEARCH, 0, "\n");
+        let args = ["sessions", "--agent=codex"];
+        let declined = invoke(root, &args, 0, "\n");
         assert_eq!(declined.code, 1);
         let lines: Vec<_> = declined.prompt.lines().collect();
         assert_eq!(lines.len(), 5, "{}", declined.prompt);
@@ -1305,21 +1317,12 @@ mod tests {
             "No builds only what fits in 1 s; `slimetrail index` builds the rest."
         );
         assert_eq!(lines[4], "Build now? [y/N]: ");
-        assert_eq!(
-            declined
-                .stdout
-                .matches("Returned sessions: 1 (search incomplete)\n")
-                .count(),
-            1,
-            "{}",
-            declined.stdout
-        );
         assert!(
             declined.stdout.contains("Published needle"),
             "{}",
             declined.stdout
         );
-        let accepted = invoke(root, &SEARCH, 0, "y\n");
+        let accepted = invoke(root, &args, 0, "y\n");
         assert_eq!(accepted.code, 0);
         assert!(
             accepted.stdout.contains("Changed needle"),
@@ -1334,26 +1337,33 @@ mod tests {
     }
 
     #[test]
-    fn interactive_entries_stream_once_after_the_prompt() {
+    fn interactive_exact_queries_bypass_the_build_prompt() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         codex(root, "Gated needle");
         let entries = ["entries", "codex:sample"];
-        let built = invoke(root, &entries, 0, "c\n");
-        assert_eq!(built.code, 0);
-        assert!(built.prompt.contains("[c]ompact"), "{}", built.prompt);
-        assert_eq!(built.stdout, "Gated needle\nSecond reply\n");
-        codex(root, "Changed text that is not indexed yet");
-        let declined = invoke(root, &entries, 0, "n\n");
-        assert_eq!(declined.code, 1);
-        assert!(declined.prompt.ends_with("Build now? [y/N]: "));
-        assert_eq!(declined.stdout, "Gated needle\nSecond reply\n");
-        let accepted = invoke(root, &entries, 0, "y\n");
-        assert_eq!(accepted.code, 0);
+        let read = ["read", "codex:sample"];
+        let cold = invoke(root, &entries, 0, "c\n");
+        assert_eq!(cold.code, 0);
+        assert_eq!(cold.prompt, "");
+        assert_eq!(cold.stdout, "Gated needle\nSecond reply\n");
+        let cold_read = invoke(root, &read, 0, "c\n");
+        assert_eq!(cold_read.code, 0);
+        assert_eq!(cold_read.prompt, "");
+        assert!(cold_read.stdout.contains("Gated needle"));
+        assert!(!root.join("config.toml").exists());
+        published_then_changed(root);
+        let changed = invoke(root, &entries, 0, "n\n");
+        assert_eq!(changed.code, 0);
+        assert_eq!(changed.prompt, "");
         assert_eq!(
-            accepted.stdout,
-            "Changed text that is not indexed yet\nSecond reply\n"
+            changed.stdout,
+            "Changed needle that is not indexed yet\nSecond reply\n"
         );
+        let changed_read = invoke(root, &read, 0, "n\n");
+        assert_eq!(changed_read.code, 0);
+        assert_eq!(changed_read.prompt, "");
+        assert!(changed_read.stdout.contains("Changed needle"));
     }
 
     #[test]

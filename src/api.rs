@@ -53,6 +53,9 @@ pub fn entries(
     refresh: &RefreshOptions<'_>,
     emit: &mut dyn FnMut(Entry) -> Result<()>,
 ) -> Result<Envelope<Session>> {
+    if refresh.mode == crate::RefreshMode::Query {
+        return IndexSession::open(ctx)?.exact_entries(key, emit);
+    }
     let (index, refreshed) = prepared(ctx, &BTreeSet::from([key.agent]), refresh)?;
     if !refreshed.available {
         return Ok(with_data(refreshed.status, None));
@@ -65,6 +68,7 @@ pub fn entries(
     Ok(with_data(status, session))
 }
 
+/// Query mode reads live changes and ignores the refresh build and writer-wait limits. Full mode refreshes synchronously.
 pub fn search(
     ctx: &Context,
     options: &SearchOptions,
@@ -75,6 +79,7 @@ pub fn search(
     })
 }
 
+/// Streams ordered hits with the same refresh options as [`search`].
 pub fn search_each(
     ctx: &Context,
     options: &SearchOptions,
@@ -103,21 +108,27 @@ fn search_result<Snippet: From<SearchSnippet>>(
     emit: &mut crate::search::Emit<'_, Snippet>,
 ) -> Result<Envelope<SearchResultWithSnippets<Snippet>>> {
     let pattern = crate::search::pattern(options)?;
-    let (index, refreshed) = prepared(ctx, &options.filter.agents, refresh)?;
-    if !refreshed.available {
-        let empty = SearchResultWithSnippets {
-            query: options.query.clone(),
-            agents: selected(&options.filter.agents).into_iter().collect(),
-            sort: options.sort,
-            count: 0,
-            results: Vec::new(),
-        };
-        return Ok(with_data(refreshed.status, Some(empty)));
+    let mut index = IndexSession::open(ctx)?;
+    let crate::search::SearchOutcome {
+        result,
+        diagnostics,
+        dirty_agents,
+    } = crate::search::run(ctx, &mut index, options, &pattern, highlight, emit, refresh)?;
+    let hint = siblings_hint(ctx, &options.filter, &diagnostics, result.count);
+    let mut envelope = Envelope {
+        version: 1,
+        incomplete: !diagnostics.is_empty(),
+        diagnostics,
+        data: Some(result),
+    };
+    if refresh.mode == crate::RefreshMode::Query && index.coverage_rebuilding()? {
+        envelope.diagnostics.push(Diagnostic {
+            agent: None,
+            source: None,
+            code: COVERAGE_REBUILD_PENDING.into(),
+            message: "Searching session sources while index coverage is being rebuilt. Run slimetrail index to resume an interrupted rebuild.".into(),
+        });
     }
-    let status = refreshed.status;
-    let result = crate::search::run(ctx, &index, options, &pattern, highlight, emit)?;
-    let hint = siblings_hint(ctx, &options.filter, &status.diagnostics, result.count);
-    let mut envelope = with_data(status, Some(result));
     envelope.diagnostics.extend(crate::search::coverage_notes(
         index.coverage()?,
         ctx.coverage,
@@ -125,6 +136,7 @@ fn search_result<Snippet: From<SearchSnippet>>(
         &options.filter.kinds,
     ));
     envelope.diagnostics.extend(hint);
+    index.finish_search(&dirty_agents, refresh.observer);
     Ok(envelope)
 }
 
@@ -173,15 +185,7 @@ pub fn read(
     if options.max_chars == 0 {
         return Err(Error::InvalidArgument("max_chars must be positive".into()));
     }
-    let (index, refreshed) = prepared(ctx, &BTreeSet::from([key.agent]), refresh)?;
-    if !refreshed.available {
-        return Ok(with_data(refreshed.status, None));
-    }
-    let status = refreshed.status;
-    let result = lookup(&index, key, status.incomplete)?
-        .map(|session| crate::read::run(&index, session, options))
-        .transpose()?;
-    Ok(with_data(status, result))
+    crate::read::run(options, |emit| entries(ctx, key, refresh, emit))
 }
 
 pub fn timeline(

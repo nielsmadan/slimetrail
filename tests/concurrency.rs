@@ -12,7 +12,7 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    time::{Duration, Instant},
+    time::Duration,
 };
 use support::context_at;
 
@@ -204,7 +204,7 @@ fn separate_process_sessions_share_the_lifecycle_lease() {
 }
 
 #[test]
-fn query_during_another_write_answers_from_the_published_index() {
+fn query_during_another_write_finds_new_and_indexed_sessions() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = context(dir.path());
     session(&ctx, "one");
@@ -216,24 +216,12 @@ fn query_during_another_write_answers_from_the_published_index() {
     .unwrap();
     let mut child = worker(&ctx, "writer");
     ready(&mut child);
-    let started = Instant::now();
+    session(&ctx, "two");
     let result = api::search(&ctx, &options(), &RefreshOptions::QUERY).unwrap();
-    let elapsed = started.elapsed();
-    assert!(elapsed >= Duration::from_secs(5), "{elapsed:?}");
-    assert!(elapsed < Duration::from_secs(7), "{elapsed:?}");
-    assert!(result.incomplete);
-    assert_eq!(
-        result
-            .diagnostics
-            .iter()
-            .map(|d| (d.code.as_str(), d.agent, d.source.as_deref()))
-            .collect::<Vec<_>>(),
-        [
-            ("refresh_in_progress", None, None),
-            ("search_coverage", None, None)
-        ]
-    );
-    assert_eq!(hits(&result), ["one"]);
+    assert!(!result.incomplete);
+    let mut ids = hits(&result);
+    ids.sort();
+    assert_eq!(ids, ["one", "two"]);
     release(&mut child);
     assert!(child.0.wait().unwrap().success());
 }
@@ -273,12 +261,6 @@ fn cold_searches_racing_on_an_empty_index_both_complete() {
     release(&mut second);
     assert!(first.0.wait().unwrap().success());
     assert!(second.0.wait().unwrap().success());
-    let db = Connection::open(ctx.index_dir.join(DATABASE)).unwrap();
-    assert_eq!(
-        db.query_row("SELECT count(*) FROM meta", [], |r| r.get::<_, i64>(0))
-            .unwrap(),
-        1
-    );
 }
 
 #[test]

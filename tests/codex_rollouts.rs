@@ -245,6 +245,31 @@ fn every_frame_of_a_multi_frame_rollout_is_read() {
 }
 
 #[test]
+fn corrupt_replacement_rollout_does_not_stream_entries_from_failed_attempts() {
+    let fixture = Fixture::new();
+    fs::create_dir_all(fixture.sessions()).unwrap();
+    let original = fixture.sessions().join("rollout-a.jsonl");
+    fs::write(&original, needle_rollout()).unwrap();
+    fixture.json(&["index", "--agent=codex"], 0);
+    fs::remove_file(original).unwrap();
+    let mut bytes = compress(&rollout("rollout", &json!("cli"), "unverified prompt"));
+    bytes.extend(b"broken zstd frame");
+    fs::write(fixture.sessions().join("rollout-a.jsonl.zst"), bytes).unwrap();
+
+    let entries = fixture.json(&["entries", "codex:rollout"], 1);
+    assert_eq!(entries["data"], json!({"entries":[],"session":null}));
+    assert_eq!(entries["diagnostics"].as_array().unwrap().len(), 1);
+    assert_eq!(entries["diagnostics"][0]["code"], "source_unavailable");
+    assert_eq!(
+        entries["diagnostics"][0]["message"],
+        "Source could not be parsed consistently; previous entries are excluded"
+    );
+    let read = fixture.json(&["read", "codex:rollout"], 1);
+    assert_eq!(read["data"], Value::Null);
+    assert_eq!(read["diagnostics"], entries["diagnostics"]);
+}
+
+#[test]
 fn corrupt_or_truncated_compressed_rollouts_are_diagnosed_and_partial() {
     let fixture = Fixture::new();
     fs::create_dir_all(fixture.sessions()).unwrap();

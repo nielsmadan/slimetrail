@@ -85,6 +85,8 @@ pub enum RefreshEvent {
     Finished(Progress),
 }
 pub trait Observer {
+    fn search_needs_refresh(&self, _ctx: &Context, _agents: &BTreeSet<Agent>) {}
+    fn cold_search_match(&self, _key: &SessionKey, _snippet: Option<&str>) {}
     fn observe(&self, event: RefreshEvent);
 }
 #[derive(Copy, Clone)]

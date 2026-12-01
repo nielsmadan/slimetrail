@@ -3,6 +3,7 @@ use std::{
     fs,
     path::Path,
     process::{Command, Output, Stdio},
+    time::{Duration, Instant},
 };
 use tempfile::TempDir;
 
@@ -36,6 +37,9 @@ impl Fixture {
         .unwrap();
     }
     fn command(&self) -> Command {
+        self.command_for_index(&self.root().join("index"))
+    }
+    fn command_for_index(&self, index: &Path) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_slimetrail"));
         command
             .env_clear()
@@ -44,7 +48,7 @@ impl Fixture {
             .env("XDG_DATA_HOME", self.root().join("data"))
             .env("TZ", "UTC")
             .arg("--index-dir")
-            .arg(self.root().join("index"));
+            .arg(index);
         command
     }
     fn run(&self, args: &[&str]) -> Output {
@@ -1172,7 +1176,7 @@ fn config_mismatch_is_noted_by_queries_and_reconciled_only_by_index() {
 }
 
 #[test]
-fn interrupted_coverage_rebuild_keeps_queries_stale_until_index_completes_it() {
+fn search_reads_sources_while_an_interrupted_coverage_rebuild_is_pending() {
     let fixture = Fixture::new();
     tool_session(&fixture);
     fixture.json(&["index", "--agent=codex"], 0);
@@ -1185,11 +1189,13 @@ fn interrupted_coverage_rebuild_keeps_queries_stale_until_index_completes_it() {
     .unwrap();
     db.execute("UPDATE settings SET coverage_pending='full'", [])
         .unwrap();
+    db.execute("DELETE FROM search_documents", []).unwrap();
     drop(db);
-    let stale = fixture.json(&search_args("late-literal"), 1);
-    assert_eq!(stale["incomplete"], true);
+    let live = fixture.json(&search_args("late-literal"), 0);
+    assert_eq!(live["data"]["count"], 1);
+    assert_eq!(live["incomplete"], false);
     assert_eq!(
-        codes(&stale),
+        codes(&live),
         ["coverage_rebuild_pending", "search_coverage"]
     );
     let listed = fixture.json(&["sessions", "--agent=codex", "--scope", "all"], 1);
@@ -1272,6 +1278,16 @@ fn config_file_location_and_validation() {
         let value: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(value["data"]["count"], 1);
         assert_eq!(value["diagnostics"], json!([]));
+        assert!(
+            fixture
+                .command()
+                .envs(env.iter().copied())
+                .args(["index", "--agent=codex"])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
         fs::remove_file(file).unwrap();
     }
     fs::write(&explicit, "coverage = \"full\"\nextra = 1\n").unwrap();
@@ -1292,7 +1308,7 @@ fn config_file_location_and_validation() {
 
 #[cfg(feature = "test-hooks")]
 #[test]
-fn non_interactive_over_limit_queries_return_index_required_shapes() {
+fn non_interactive_over_limit_listing_queries_return_index_required_shapes() {
     let fixture = Fixture::new();
     fixture.write("Gated needle");
     let gated = |args: &[&str]| {
@@ -1316,34 +1332,15 @@ fn non_interactive_over_limit_queries_return_index_required_shapes() {
         assert_eq!(value["diagnostics"][0]["agent"], "codex");
         value["data"].clone()
     };
-    assert_eq!(
-        gated(&["search", "needle"]),
-        json!({"query":"needle","agents":["codex"],"sort":"score","count":0,"results":[]})
-    );
     assert_eq!(gated(&["sessions"]), json!({"count":0,"sessions":[]}));
     assert_eq!(
         gated(&["timeline", "--days", "1"]),
         json!({"sessions":[],"daily_active_minutes":{}})
     );
-    assert_eq!(gated(&["read", "codex:sample"]), Value::Null);
-    assert_eq!(
-        gated(&["entries", "codex:sample"]),
-        json!({"entries":[],"session":null})
-    );
-    let text = fixture
-        .command()
-        .env("SLIMETRAIL_TEST_BUILD_LIMIT_MS", "0")
-        .args(["entries", "codex:sample"])
-        .output()
-        .unwrap();
-    assert_eq!(text.status.code(), Some(1));
-    assert_eq!(text.stdout, b"");
-    assert!(String::from_utf8_lossy(&text.stderr).contains("index_required: [codex]"));
 }
 
-#[cfg(feature = "test-hooks")]
 #[test]
-fn siblings_hint_is_left_out_when_an_agent_is_gated() {
+fn search_includes_scope_hint_when_unindexed_sources_match_outside_requested_scope() {
     let fixture = Fixture::new();
     let projects = fixture.root().join(".claude/projects/app");
     fs::create_dir_all(&projects).unwrap();
@@ -1356,7 +1353,6 @@ fn siblings_hint_is_left_out_when_an_agent_is_gated() {
     fixture.write("Gated needle");
     let output = fixture
         .command()
-        .env("SLIMETRAIL_TEST_BUILD_LIMIT_MS", "0")
         .args(["--format", "json", "--agent=codex,claude", "--cwd"])
         .arg(fixture.root().join("elsewhere/dir"))
         .args(["search", "needle"])
@@ -1365,20 +1361,10 @@ fn siblings_hint_is_left_out_when_an_agent_is_gated() {
     let value: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(
         (value["incomplete"].clone(), value["data"]["count"].clone()),
-        (json!(true), json!(0))
+        (json!(false), json!(0))
     );
-    let codes = value["diagnostics"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|d| (d["code"].as_str().unwrap(), d["agent"].as_str()))
-        .collect::<Vec<_>>();
-    assert!(
-        codes.contains(&("index_required", Some("codex"))),
-        "{value}"
-    );
-    assert!(codes.contains(&("search_coverage", None)), "{value}");
-    assert_eq!(siblings_hint(&value), None);
+    assert!(codes(&value).contains(&"search_coverage"), "{value}");
+    assert!(siblings_hint(&value).is_some());
 }
 
 #[cfg(feature = "test-hooks")]
@@ -1438,8 +1424,7 @@ fn index_required_names_the_index_coverage_when_config_differs() {
             "--agent=codex",
             "--scope",
             "all",
-            "search",
-            "needle",
+            "sessions",
         ])
         .output()
         .unwrap();
@@ -1452,18 +1437,307 @@ fn index_required_names_the_index_coverage_when_config_differs() {
 
 #[cfg(feature = "test-hooks")]
 #[test]
-fn non_interactive_stale_entries_stream_once_with_index_required() {
+fn non_interactive_exact_queries_read_the_requested_source_over_the_build_limit() {
     let fixture = Fixture::new();
     fixture.write("Published text");
+    let exact = |command: &str| {
+        let output = fixture
+            .command()
+            .env("SLIMETRAIL_TEST_BUILD_LIMIT_MS", "0")
+            .args(["--format", "json", command, "codex:sample"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(response["incomplete"], false);
+        assert_eq!(response["diagnostics"], json!([]));
+        response["data"].clone()
+    };
+    assert_eq!(exact("entries")["entries"][0]["text"], "Published text");
+    assert!(
+        exact("read")["body"]
+            .as_str()
+            .unwrap()
+            .contains("Published text")
+    );
+    let database = fixture
+        .root()
+        .join("index")
+        .join(slimetrail::index::DATABASE);
+    assert!(!database.exists());
+
     fixture.json(&["--agent=codex", "index"], 0);
     fixture.write("Changed text that is not indexed yet");
+    let entries = exact("entries");
+    let texts: Vec<_> = entries["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        texts,
+        ["Changed text that is not indexed yet", "Second reply"]
+    );
+    assert_eq!(
+        exact("read")["body"],
+        "2026-10-25T00:30:00Z [user/message]\nChanged text that is not indexed yet\n\n2026-10-25T00:40:00Z [assistant/message]\nSecond reply\n\n"
+    );
+}
+
+fn run_with_writer_held(fixture: &Fixture, args: &[&str]) -> Vec<u8> {
+    use std::time::{Duration, Instant};
+
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut child = fixture
+        .command()
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let output = child.wait_with_output().unwrap();
+            panic!("{args:?} waited for the held writer lock: {output:?}");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{args:?}: {output:?}");
+    output.stdout
+}
+
+#[test]
+fn search_ref_reads_appended_entries_before_the_writer_releases_the_index() {
+    use std::io::Write;
+
+    let fixture = Fixture::new();
+    fixture.write("Original café");
+    let path = fixture.root().join("codex/sessions/sample.jsonl");
+    let initial = fs::read_to_string(&path).unwrap();
+    fs::write(&path, initial.trim_end_matches('\n')).unwrap();
+    fixture.json(&["index", "--agent=codex"], 0);
+    let before = fixture.json(&["read", "codex:sample", "--mode", "log"], 0);
+    let prefix = before["data"]["total_chars"].as_u64().unwrap();
+    let lock = fs::File::open(fixture.root().join("index/writer.lock")).unwrap();
+    lock.try_lock().unwrap();
+    let mut transcript = fs::OpenOptions::new().append(true).open(path).unwrap();
+    writeln!(transcript).unwrap();
+    for record in [
+        json!({"type":"response_item","timestamp":"2026-10-25T00:50:00Z","payload":{"type":"message","role":"assistant","content":"appended 🐌 needle"}}),
+        json!({"type":"response_item","timestamp":"2026-10-25T00:51:00Z","payload":{"type":"function_call_output","call_id":"c1","output":"raw tool result"}}),
+    ] {
+        writeln!(transcript, "{record}").unwrap();
+    }
+
+    let run = |args: &[&str]| run_with_writer_held(&fixture, args);
+    let refs = run(&[
+        "search",
+        "--refs-only",
+        "--agent=codex",
+        "--scope=all",
+        "appended 🐌 needle",
+    ]);
+    let key = std::str::from_utf8(&refs).unwrap().trim();
+    assert_eq!(key, "codex:sample");
+
+    let suffix = "2026-10-25T00:50:00Z [assistant/message]\nappended 🐌 needle\n\n2026-10-25T00:51:00Z [function_call_output/tool]\nraw tool result\n\n";
+    let split = suffix.chars().position(|ch| ch == '🐌').unwrap() + 1;
+    let page = |offset: u64, limit: usize| {
+        let output = run(&[
+            "read",
+            key,
+            "--format=json",
+            "--mode=log",
+            "--agent=codex",
+            "--app=unrelated",
+            "--scope=current",
+            "--kind=meta",
+            "--offset",
+            &offset.to_string(),
+            "--max-chars",
+            &limit.to_string(),
+        ]);
+        let response: Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(response["incomplete"], false);
+        assert_eq!(response["diagnostics"], json!([]));
+        response["data"].clone()
+    };
+    let first = page(prefix, split);
+    assert_eq!(
+        first["body"],
+        suffix.chars().take(split).collect::<String>()
+    );
+    assert_eq!(first["total_chars"], prefix + suffix.chars().count() as u64);
+    let next = first["next_offset"].as_u64().unwrap();
+    assert_eq!(next, prefix + split as u64);
+    let second = page(next, 1000);
+    assert_eq!(
+        second["body"],
+        suffix.chars().skip(split).collect::<String>()
+    );
+    assert_eq!(second["next_offset"], Value::Null);
+
+    let output = run(&[
+        "entries",
+        key,
+        "--format=json",
+        "--agent=codex",
+        "--app=unrelated",
+        "--kind=meta",
+    ]);
+    let entries: Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(entries["incomplete"], false);
+    assert_eq!(
+        entries["data"]["session"]["last_ts"],
+        "2026-10-25T00:51:00Z"
+    );
+    let stream: Vec<_> = entries["data"]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| json!([entry["index"], entry["text"]]))
+        .collect();
+    assert_eq!(
+        stream,
+        [
+            json!([0, "Original café"]),
+            json!([1, "Second reply"]),
+            json!([2, "appended 🐌 needle"]),
+            json!([3, "raw tool result"])
+        ]
+    );
+    drop(lock);
+}
+
+#[test]
+fn search_worker_publishes_overlapping_requests_and_separate_roots_after_the_writer_releases() {
+    let fixture = Fixture::new();
+    let other = Fixture::new();
+    let index = fixture.root().join("index");
+    fixture.write("original");
+    fixture.json(&["index", "--agent=codex"], 0);
+    let lock = fs::File::open(index.join("writer.lock")).unwrap();
+    lock.lock().unwrap();
+    fixture.write("persisted first codex match");
     let output = fixture
         .command()
-        .env("SLIMETRAIL_TEST_BUILD_LIMIT_MS", "0")
-        .args(["entries", "codex:sample"])
+        .env("TZ", "Invalid/Zone")
+        .args(["--time-zone", "UTC", "--format", "json"])
+        .args(search_args("persisted first codex match"))
         .output()
         .unwrap();
-    assert_eq!(output.status.code(), Some(1));
-    assert_eq!(output.stdout, b"Published text\nSecond reply\n");
-    assert!(String::from_utf8_lossy(&output.stderr).contains("index_required: [codex]"));
+    assert!(output.status.success());
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["data"]["count"], 1);
+
+    let projects = fixture.root().join(".claude/projects/app");
+    fs::create_dir_all(&projects).unwrap();
+    fs::write(
+        projects.join("claude.jsonl"),
+        json!({"type":"user","sessionId":"claude-sample","uuid":"u1","cwd":fixture.root().join("work/app"),"message":{"content":"persisted claude match"}}).to_string() + "\n",
+    )
+    .unwrap();
+    let overlapping = fixture.json(
+        &[
+            "--agent=codex,claude",
+            "--scope",
+            "all",
+            "search",
+            "persisted",
+        ],
+        0,
+    );
+    assert_eq!(overlapping["data"]["count"], 2);
+
+    other.write("persisted other codex match");
+    let separate = other
+        .command_for_index(&index)
+        .current_dir(other.root())
+        .env("CODEX_HOME", "./codex")
+        .args(["--format", "json"])
+        .args(search_args("persisted other codex match"))
+        .output()
+        .unwrap();
+    assert!(separate.status.success(), "{separate:?}");
+    let value: Value = serde_json::from_slice(&separate.stdout).unwrap();
+    assert_eq!(value["data"]["count"], 1);
+
+    let lease = fs::File::open(index.join("search-refresh.lock")).unwrap();
+    assert!(matches!(
+        lease.try_lock(),
+        Err(fs::TryLockError::WouldBlock)
+    ));
+    drop(lock);
+    wait_for_published_matches(&index, "persisted %", (3, 2));
+}
+
+#[test]
+fn search_worker_yields_a_busy_writer_and_a_later_search_drains_its_requests() {
+    let fixture = Fixture::new();
+    let other = Fixture::new();
+    let index = fixture.root().join("index");
+    fixture.write("original");
+    fixture.json(&["index", "--agent=codex"], 0);
+    let writer = fs::File::open(index.join("writer.lock")).unwrap();
+    writer.lock().unwrap();
+
+    fixture.write("queued first codex match");
+    let first = fixture.json(&search_args("queued first codex match"), 0);
+    assert_eq!(first["data"]["count"], 1);
+    let lease = fs::File::open(index.join("search-refresh.lock")).unwrap();
+    assert!(matches!(
+        lease.try_lock(),
+        Err(fs::TryLockError::WouldBlock)
+    ));
+    let start = Instant::now();
+    loop {
+        match lease.try_lock() {
+            Ok(()) => break,
+            Err(fs::TryLockError::WouldBlock) => {
+                assert!(
+                    start.elapsed() < Duration::from_secs(8),
+                    "refresh worker stayed behind a busy writer"
+                );
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(error) => panic!("search refresh lease failed: {error}"),
+        }
+    }
+    drop(lease);
+    drop(writer);
+
+    other.write("queued other codex match");
+    let second = other
+        .command_for_index(&index)
+        .args(["--format", "json"])
+        .args(search_args("queued other codex match"))
+        .output()
+        .unwrap();
+    assert!(second.status.success(), "{second:?}");
+    let value: Value = serde_json::from_slice(&second.stdout).unwrap();
+    assert_eq!(value["data"]["count"], 1);
+    wait_for_published_matches(&index, "queued %", (2, 2));
+}
+
+fn wait_for_published_matches(index: &Path, pattern: &str, expected: (u64, u64)) {
+    let db = rusqlite::Connection::open(index.join(slimetrail::index::DATABASE)).unwrap();
+    let start = Instant::now();
+    loop {
+        let persisted: (u64, u64) = db.query_row(
+            "SELECT count(*), count(DISTINCT namespace) FROM entries WHERE (text || text_tail) LIKE ?1",
+            [pattern],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap();
+        if persisted == expected {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "background refresh did not publish {expected:?} matches for {pattern:?}, got {persisted:?}"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
 }

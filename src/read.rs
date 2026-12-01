@@ -1,24 +1,15 @@
 use crate::{
-    Kind, ReadMode, ReadOptions, ReadPage, Result, Session, dto::format_timestamp,
-    index::IndexSession,
+    Entry, Envelope, Kind, ReadMode, ReadOptions, ReadPage, Result, Session, dto::format_timestamp,
 };
 
 pub(crate) fn run(
-    index: &IndexSession,
-    session: Session,
     options: &ReadOptions,
-) -> Result<ReadPage> {
-    let mut page = ReadPage {
-        session,
-        mode: options.mode,
-        text: String::new(),
-        offset: options.offset,
-        next_offset: None,
-        total_chars: 0,
-        returned_chars: 0,
-        truncated: false,
-    };
-    index.visit_entries(&page.session.key.clone(), &mut |entry| {
+    visit: impl FnOnce(&mut dyn FnMut(Entry) -> Result<()>) -> Result<Envelope<Session>>,
+) -> Result<Envelope<ReadPage>> {
+    let mut text = String::new();
+    let mut total_chars = 0;
+    let mut returned_chars = 0;
+    let envelope = visit(&mut |entry| {
         if entry.kind == Kind::Tool && options.mode != ReadMode::Log
             || entry.kind == Kind::Meta && options.mode == ReadMode::Lite
         {
@@ -40,21 +31,34 @@ pub(crate) fn run(
             "\n\n",
         ] {
             let count = part.chars().count();
-            let start = options.offset.saturating_sub(page.total_chars);
-            let take = options.max_chars - page.returned_chars;
+            let start = options.offset.saturating_sub(total_chars);
+            let take = options.max_chars - returned_chars;
             if start < count && take > 0 {
                 let appended = (count - start).min(take);
-                page.text.extend(part.chars().skip(start).take(appended));
-                page.returned_chars += appended;
+                text.extend(part.chars().skip(start).take(appended));
+                returned_chars += appended;
             }
-            page.total_chars += count;
+            total_chars += count;
         }
         Ok(())
     })?;
-    let end = page.offset.saturating_add(page.returned_chars);
-    page.truncated = end < page.total_chars;
-    page.next_offset = page.truncated.then_some(end);
-    Ok(page)
+    let end = options.offset.saturating_add(returned_chars);
+    let truncated = end < total_chars;
+    Ok(Envelope {
+        version: envelope.version,
+        incomplete: envelope.incomplete,
+        diagnostics: envelope.diagnostics,
+        data: envelope.data.map(|session| ReadPage {
+            session,
+            mode: options.mode,
+            text,
+            offset: options.offset,
+            next_offset: truncated.then_some(end),
+            total_chars,
+            returned_chars,
+            truncated,
+        }),
+    })
 }
 
 pub(crate) fn python_whitespace(ch: char) -> bool {

@@ -48,7 +48,7 @@ pub(super) fn footer(out: &mut dyn Write, count: usize, incomplete: bool) -> io:
     }
 }
 
-struct DisplayText<'a>(&'a str);
+pub(super) struct DisplayText<'a>(pub(super) &'a str);
 
 impl fmt::Display for DisplayText<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

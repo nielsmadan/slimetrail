@@ -73,6 +73,36 @@ fn scalar_pages_concatenate_across_timestamps_headers_and_multibyte_text() {
 }
 
 #[test]
+fn full_read_refreshes_and_publishes_the_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    claude(&ctx, "one", None, None, &[event("user", "text", None)]);
+    let key = "claude:one".parse().unwrap();
+    let result = read(
+        &ctx,
+        &key,
+        &ReadOptions {
+            mode: ReadMode::Lite,
+            offset: 0,
+            max_chars: 100,
+        },
+        &RefreshOptions::FULL,
+    )
+    .unwrap();
+    assert!(!result.incomplete, "{:?}", result.diagnostics);
+    assert_eq!(result.data.unwrap().text, "[user/message]\ntext\n\n");
+    let stats = refresh(
+        &ctx,
+        &std::collections::BTreeSet::from([Agent::Claude]),
+        &RefreshOptions::QUERY,
+    )
+    .unwrap()
+    .data
+    .unwrap();
+    assert_eq!((stats.reused, stats.reparsed), (1, 0));
+}
+
+#[test]
 fn beyond_end_is_empty_and_zero_limit_is_rejected() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = context(dir.path());

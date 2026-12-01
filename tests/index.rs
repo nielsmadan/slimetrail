@@ -867,6 +867,35 @@ fn relative_index_symlink_is_checked_against_context_cwd() {
 }
 
 #[test]
+fn live_search_replaces_a_changed_source_identity_during_partial_discovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ctx = context(dir.path());
+    let archive = dir.path().join("archive");
+    ctx.roots.archive = Some(archive.clone());
+    let agent = Agent::Codex;
+    let path = transcript(&ctx, agent, "session");
+    let original = jsonl_fixture(agent);
+    write(&path, &original);
+    let mut options = query_options("needle");
+    options.filter.agents = selected(agent);
+    refresh(&ctx, &options.filter.agents, &RefreshOptions::QUERY).unwrap();
+
+    write(&archive, "unreadable as an archive directory");
+    write(&path, &original.replace("codex-canonical", "replacement"));
+    let result = search(&ctx, &options, &RefreshOptions::QUERY).unwrap();
+    assert!(result.incomplete);
+    let data = result.data.unwrap();
+    assert_eq!(data.count, 1);
+    assert_eq!(data.results[0].session.key.id, "replacement");
+    let superseded = entries(&ctx, &canonical(agent), &RefreshOptions::QUERY, &mut |_| {
+        panic!("superseded source emitted cached entries")
+    })
+    .unwrap();
+    assert!(superseded.incomplete);
+    assert_eq!(superseded.data, None);
+}
+
+#[test]
 fn displaced_duplicate_is_reparsed_after_incomplete_inventory() {
     let dir = tempfile::tempdir().unwrap();
     let mut ctx = context(dir.path());
@@ -2038,16 +2067,22 @@ fn over_limit_first_build_reports_the_estimate_and_writes_nothing() {
     assert_eq!(index_rows(&ctx), (0, 0));
     let mut options = query_options("text");
     options.filter.agents = selected(Agent::Claude);
-    let unavailable = search(&ctx, &options, &limited(1)).unwrap();
-    assert!(unavailable.incomplete);
-    let required: Vec<_> = unavailable
-        .diagnostics
-        .iter()
-        .map(|d| (d.code.as_str(), d.agent))
-        .collect();
-    assert_eq!(required, [("index_required", Some(Agent::Claude))]);
-    let data = unavailable.data.unwrap();
-    assert_eq!((data.agents, data.count), (vec![Agent::Claude], 0));
+    let live = search(&ctx, &options, &limited(1)).unwrap();
+    assert!(!live.incomplete);
+    let data = live.data.unwrap();
+    assert_eq!((data.agents, data.count), (vec![Agent::Claude], 2));
+    let gated = search(
+        &ctx,
+        &options,
+        &RefreshOptions {
+            mode: RefreshMode::Full,
+            ..limited(1)
+        },
+    )
+    .unwrap();
+    assert!(gated.incomplete);
+    assert!(gated.diagnostics.iter().any(|d| d.code == "index_required"));
+    assert_eq!(gated.data.unwrap().count, 0);
     assert_eq!(index_rows(&ctx), (0, 0));
 }
 
