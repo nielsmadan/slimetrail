@@ -8,9 +8,10 @@
 ## CI and dependency maintenance
 
 [CI](../.github/workflows/ci.yml) runs quality checks on Linux and macOS, checks the manifest's
-minimum Rust version, builds all four release targets and produces Linux coverage artifacts. The
-final `check` job succeeds only when every required job succeeds. Workflows use explicit
-permissions, pinned action commits, bounded jobs and Rust caches.
+minimum Rust version, builds all four release targets and produces Linux coverage artifacts, which
+it uploads to Codecov for the README badge (the upload needs the `CODECOV_TOKEN` secret and never
+fails the job). The final `check` job succeeds only when every required job succeeds. Workflows use
+explicit permissions, pinned action commits, bounded jobs and Rust caches.
 
 [Dependabot](../.github/dependabot.yml) checks Cargo, Actions and the Rust toolchain weekly on
 Monday at 08:00 Europe/Berlin, groups minor and patch updates, and uses a seven-day cooldown. The

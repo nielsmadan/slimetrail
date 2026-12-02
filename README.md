@@ -6,8 +6,8 @@
 
 <p align="center">
   <a href="https://github.com/nielsmadan/slimetrail/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/nielsmadan/slimetrail/ci.yml?branch=main&label=CI" alt="CI"></a>
+  <a href="https://codecov.io/gh/nielsmadan/slimetrail"><img src="https://img.shields.io/codecov/c/github/nielsmadan/slimetrail?label=coverage" alt="Coverage"></a>
   <a href="https://github.com/nielsmadan/slimetrail/releases/latest"><img src="https://img.shields.io/github/v/release/nielsmadan/slimetrail" alt="Latest release"></a>
-  <a href="Cargo.toml"><img src="https://img.shields.io/badge/rust-1.89%2B-orange" alt="Rust 1.89+"></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/nielsmadan/slimetrail" alt="MIT license"></a>
 </p>
 
