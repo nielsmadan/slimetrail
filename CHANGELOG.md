@@ -1,0 +1,45 @@
+# Changelog
+
+All notable user-facing changes to Slimetrail. While the project is on `0.x`, breaking changes may
+land in a minor release and are called out explicitly.
+
+## [0.2.0] - 2026-12-01
+
+### Features
+
+- Read compressed Codex rollouts
+- Let concurrent searches read while another process refreshes
+- Reparse only changed Devin sessions and verify content in slimetrail index
+- Parse only the appended tail of growing transcripts
+- Add compact search coverage with a config file
+- Estimate index builds and gate large ones behind slimetrail index
+- Add smart-case, whole-word and refs-only search flags
+- Highlight search matches
+- Replace agent flags with --agent and hint at wider scope
+- Stream search results newest-first
+
+### Bug Fixes
+
+- Treat Codex sessions with the vscode source as interactive
+- Keep refreshes stable while agent stores are being written
+- Resolve review findings in index refresh, readers and api
+- Make fresh sessions searchable immediately
+
+## [0.1.0] - 2026-11-21
+
+### Features
+
+- Add indexed agent session search
+- Add devin session support
+- Read Codex, Pi and Droid sessions from the ringleader archive
+- Read Cursor sessions from the ringleader archive
+
+### Bug Fixes
+
+- Align justfile commands
+- Render readable search results
+- Upgrade rusqlite to patch sqlite cve
+
+[0.2.0]: https://github.com/nielsmadan/slimetrail/compare/v0.1.0..v0.2.0
+[0.1.0]: https://github.com/nielsmadan/slimetrail/tree/v0.1.0
+

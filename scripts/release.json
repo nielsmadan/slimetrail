@@ -8,8 +8,11 @@
   "tools": ["git", "python3", "just", "cargo"],
   "stages": [
     {
-      "files": ["Cargo.toml", "Cargo.lock"],
-      "commands": [["python3", "scripts/prepare_release.py", "{version}"]],
+      "files": ["Cargo.toml", "Cargo.lock", "CHANGELOG.md"],
+      "commands": [
+        ["python3", "scripts/prepare_release.py", "{version}"],
+        ["just", "changelog", "--tag", "v{version}"]
+      ],
       "message": "chore: release {version}"
     }
   ],

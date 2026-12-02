@@ -82,6 +82,10 @@ build-release *targets:
     @timeout 900 bash scripts/build-release.sh "$@"
 
 [positional-arguments]
+changelog *args:
+    @git-cliff --output CHANGELOG.md "$@"
+
+[positional-arguments]
 release *args:
     @curtains "$@"
 
