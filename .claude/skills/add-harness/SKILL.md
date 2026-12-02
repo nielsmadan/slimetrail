@@ -39,7 +39,7 @@ Record the answers and `CLI --version` in `$NOTES/notes.md`.
 2. Load `research-tech` for the docs search. Look for: session storage location and every env var that overrides it, file format (JSONL, JSON, SQLite, other), headless/non-interactive mode, resume/continue, fork/branch, compaction, subagents/tasks, session naming, archive/delete.
 3. Search GitHub for other tools that already parse this harness's sessions (session viewers, checkpointing tools, trajectory converters): `gh search code "HARNESS" transcripts`, `gh search issues "HARNESS session" transcript`. Their parsers, tests and bug trackers often document the schema, write timing and storage quirks more precisely than official docs. Treat their env-var conventions as theirs until confirmed.
 4. If the harness is open source, read the source — it is authoritative over docs. Use `gh` (`gh repo view`, then `gh api --method GET repos/OWNER/REPO/contents/PATH -H "Accept: application/vnd.github.raw"`). Find the session writer, the record type definitions (TS types, Rust structs, Pydantic models), the store-path resolution including env overrides, and how subagent/fork/compaction write their records.
-5. Write a "Docs/source" section in the notes: store root precedence (in the README's table form), format, record types claimed, feature support, with links or file paths for each claim.
+5. Write a "Docs/source" section in the notes: store root precedence (in the table form of `docs/user/getting-started.md`), format, record types claimed, feature support, with links or file paths for each claim.
 
 Success: notes name a store root, its overrides, the format and which probe features exist.
 
@@ -95,8 +95,8 @@ Use the most recently added harness with the same storage style as the template,
 
 ```bash
 grep -rn "Agent::Pi\b" src tests          # every match/list over agents
-grep -rniw "pi" README.md docs/*.md src/cli.rs   # selector help, store tables, prose lists
-grep -rni "six\b\|all six" README.md docs src tests
+grep -rniw "pi" README.md AGENTS.md docs/*.md docs/user docs/reference src/cli.rs   # selector help, store tables, prose lists
+grep -rni "six\b\|all six" README.md AGENTS.md docs src tests
 ```
 
 Touchpoints, all of which a new agent needs:
@@ -113,10 +113,10 @@ Touchpoints, all of which a new agent needs:
 - `scripts/benchmark.py`: `AGENTS`, `roots()` (mirroring `src/roots.rs`) and a synthetic writer in `synthetic()` with reasoning, tool calls and tool results in the agent's record shape, plus a case in `scripts/test_benchmark_generator.py`.
 - `src/index/lock.rs`: a root that is a file (a database or index file) joins the file-root list in the index-overlap check. Search for the template's root field name, such as `devin_sessions_db`, and its `Agent::` variant to find the checks and fixtures.
 - `src/timeline.rs`: `excluded_child` decides whether the new agent's child sessions are dropped from timeline spans.
-- `src/index/schema.rs`: decide whether parser changes require an index version bump (see architecture.md "Index storage and search"). Agents are stored by name, so a new `Agent` variant can go in alphabetical order; a new `Roots` field changes the namespace hash, which isolates old cached rows without a bump.
+- `src/index/schema.rs`: decide whether parser changes require an index version bump (see `docs/architecture.md` "Index storage and search"). Agents are stored by name, so a new `Agent` variant can go in alphabetical order; a new `Roots` field changes the namespace hash, which isolates old cached rows without a bump.
 - Tests: every `for agent in [...]` list and root-default assertion the grep found; a synthetic `tests/fixtures/jsonl/AGENT.jsonl` (or database fixture) built from the observed skeleton; a golden; a test per probe feature (child session, fork, compaction, automation, title precedence, malformed record, missing store → incomplete).
-- Goldens: hand-write the expected entries for a new reader and review them against the format mapping. `tests/fixtures/query/generate.py` generates `reference.golden.json` for agents with a check-agent-logs reference reader. Record the coverage in `docs/compatibility.md`.
-- Docs: README intro list, selector text, store root table; `docs/compatibility.md` supported-stores row and boundaries, and its compact-coverage list of what counts as a tool result; `docs/json-protocol.md` agent values; `docs/performance.md` if the calibration came from a new measurement; any architecture or timeline rule the mapping introduced (e.g. child-session timeline exclusion).
+- Goldens: hand-write the expected entries for a new reader and review them against the format mapping. `tests/fixtures/query/generate.py` generates `reference.golden.json` for agents with a check-agent-logs reference reader. Record the coverage in the agent's `docs/reference/` file.
+- Docs: README intro and agent lists; `AGENTS.md` agent list; `docs/user/getting-started.md` agent list and store root table; a new `docs/reference/AGENT.md` (store, what is read and not read, format marker, timeline rule, evidence with the probed version and date; never name it `claude.md`), plus its rows in `docs/reference/overview.md`, including what counts as a tool result; `docs/user/json.md` agent values; `docs/user/sessions.md` if it changes the timeline exclusion; `docs/performance.md` if the calibration came from a new measurement; any architecture rule the mapping introduced.
 
 ### Step 8: Verify
 
@@ -149,7 +149,7 @@ Actions:
 6. Implement in a dedicated module if the shape differs from the JSONL readers, with a test per probe feature and docs updated.
 7. `just check` passes; the smoke search finds every probe marker in the expected session.
 
-Result: `slimetrail search X --agent gemini` works, and `docs/compatibility.md` documents its boundaries.
+Result: `slimetrail search X --agent gemini` works, and `docs/reference/gemini.md` documents its boundaries.
 
 ### Example: harness already in heavy use
 

@@ -1,37 +1,128 @@
 # Performance
 
-The target for an ordinary warm literal search is a first useful hit within two seconds. Search latency includes process startup, source discovery, database snapshots, parsing changed data, matching and output. Persistent indexing can proceed in another process. A warm index avoids unchanged transcript parsing, but does not avoid source enumeration or all database copying.
+The target for an ordinary warm literal search is a first useful hit within two seconds. Search
+latency includes process startup, source discovery, database snapshots, parsing changed data,
+matching and output. Persistent indexing can proceed in another process. A warm index avoids
+unchanged transcript parsing, but does not avoid source enumeration or all database copying.
 
-On 2026-11-30, a synthetic corpus of 1.85 million messages returned all three freshly written records in 20 out of 20 searches with the index writer locked. Median time to complete JSON was 0.39 s, p95 was 0.59 s, and the slowest search took 1.08 s. Starting with an empty index, interactive search showed a fresh match after 2.73 s and completed in 6.13 s. [Hybrid search measurements](tests/search-performance/runs/2026-11-30-hybrid-synthetic.md)
+On 2026-11-30, a synthetic corpus of 1.85 million messages returned all three freshly written
+records in 20 out of 20 searches with the index writer locked. Median time to complete JSON was 0.39
+s, p95 was 0.59 s, and the slowest search took 1.08 s. Starting with an empty index, interactive
+search showed a fresh match after 2.73 s and completed in 6.13 s. [Hybrid search
+measurements](tests/search-performance/runs/2026-11-30-hybrid-synthetic.md)
 
-On 2026-11-24, index v3 cold builds across seven agents, including OpenCode, took about 697 seconds in total with compact coverage and produced 15.3 GB of index. With full coverage they took about 1,942 seconds and produced 27.4 GB. These totals sum separate invocations on one 19.2 GB real corpus. Claude (14.3 GB of source, 10,835 sessions) took 457 seconds compact and 1,022 seconds full. Codex (3.5 GB) took 204 and 791 seconds, with the full timing drawn from the standard run because the later per-agent measurement hit the driver deadline. Compact builds ran 2.2–4.8 × faster on the JSONL stores with many tool results, and their indexes were 36–54 % smaller. Warm refreshes of the largest store took about 0.6 seconds. ASCII searches over Claude's 1.26 million entries took 5.3 seconds compact and 7.5 seconds full, and regex and fallback scans took about 9.5–9.7 seconds. This was a stress case measured on one Apple M1 Max. The recorded build predates separately stored tool-result tails, `secure_delete=FAST` with incremental vacuum, chunked append verification and the removal of OpenCode. [2026-11-24 real per-agent measurements](tests/search-performance/runs/2026-11-24-per-agent-real.md)
+On 2026-11-24, index v3 cold builds across seven agents, including OpenCode, took about 697 seconds
+in total with compact coverage and produced 15.3 GB of index. With full coverage they took about
+1,942 seconds and produced 27.4 GB. These totals sum separate invocations on one 19.2 GB real
+corpus. Claude (14.3 GB of source, 10,835 sessions) took 457 seconds compact and 1,022 seconds full.
+Codex (3.5 GB) took 204 and 791 seconds, with the full timing drawn from the standard run because
+the later per-agent measurement hit the driver deadline. Compact builds ran 2.2–4.8 × faster on the
+JSONL stores with many tool results, and their indexes were 36–54 % smaller. Warm refreshes of the
+largest store took about 0.6 seconds. ASCII searches over Claude's 1.26 million entries took 5.3
+seconds compact and 7.5 seconds full, and regex and fallback scans took about 9.5–9.7 seconds. This
+was a stress case measured on one Apple M1 Max. The recorded build predates separately stored
+tool-result tails, `secure_delete=FAST` with incremental vacuum, chunked append verification and the
+removal of OpenCode. [2026-11-24 real per-agent
+measurements](tests/search-performance/runs/2026-11-24-per-agent-real.md)
 
-On 2026-11-16, the v2 all-agent cold build attempted to index 16.2 GB of source across six agents and hit its 900-second deadline. [2026-11-16 final real all-agent attempt](tests/search-performance/runs/2026-11-16-final-real-all.md)
+On 2026-11-16, the v2 all-agent cold build attempted to index 16.2 GB of source across six agents
+and hit its 900-second deadline. [2026-11-16 final real all-agent
+attempt](tests/search-performance/runs/2026-11-16-final-real-all.md)
 
-On one large real corpus (18,483 sessions, 1.85 million search documents), the 2026-11-28 run of streaming search on index v5 brought literal searches from 55–97 seconds before the first output down to 1.7–12.3 seconds. A query matching about 740,000 documents printed its first newest-first block after 2.9–4.9 seconds, but still took 24–28 seconds ranked or as JSON. Regex searches still scan every in-scope session. The all-agent cold build took 1,498.6 seconds. [2026-11-28 streaming search measurements](tests/search-performance/runs/2026-11-28-streaming-v5-real.md)
+On one large real corpus (18,483 sessions, 1.85 million search documents), the 2026-11-28 run of
+streaming search on index v5 brought literal searches from 55–97 seconds before the first output
+down to 1.7–12.3 seconds. A query matching about 740,000 documents printed its first newest-first
+block after 2.9–4.9 seconds, but still took 24–28 seconds ranked or as JSON. Regex searches still
+scan every in-scope session. The all-agent cold build took 1,498.6 seconds. [2026-11-28 streaming
+search measurements](tests/search-performance/runs/2026-11-28-streaming-v5-real.md)
 
-The 2026-11-24 synthetic run used 350 sessions across seven agents, with reasoning and tool results. It took 4.766 seconds cold compact and 9.014 seconds full, with 0.14-second warm refreshes and 0.14–0.38-second queries. Each historical run reflects its own binary and workload. [2026-11-24 synthetic per-agent measurements](tests/search-performance/runs/2026-11-24-per-agent-synthetic.md), [recorded runs](tests/search-performance/README.md#recorded-runs)
+The 2026-11-24 synthetic run used 350 sessions across seven agents, with reasoning and tool results.
+It took 4.766 seconds cold compact and 9.014 seconds full, with 0.14-second warm refreshes and
+0.14–0.38-second queries. Each historical run reflects its own binary and workload. [2026-11-24
+synthetic per-agent measurements](tests/search-performance/runs/2026-11-24-per-agent-synthetic.md),
+[recorded runs](tests/search-performance/README.md#recorded-runs)
 
 ## What determines cost
 
-ASCII literals of at least three characters use FTS5 trigrams over the folded text, plus NUL-containing documents. Since v5, non-ASCII documents are no longer added to case-insensitive candidates. Short/non-ASCII literals and regexes scan the searchable slice of each eligible indexed document, reading only the stored 2 KB tail of a tool result under compact coverage.
+ASCII literals of at least three characters use FTS5 trigrams over the folded text, plus
+NUL-containing documents. Since v5, non-ASCII documents are no longer added to case-insensitive
+candidates. Short/non-ASCII literals and regexes scan the searchable slice of each eligible indexed
+document, reading only the stored 2 KB tail of a tool result under compact coverage.
 
-In the 2026-11-16 v2 synthetic run (six agents, messages only), 6,000 of 60,200 search documents (9.97%) contained non-ASCII text and were eligible for the case-insensitive fallback union. Median fallback queries took about 0.092–0.119 seconds longer than the ASCII query. In the Pi/OpenCode real subset, 24.22% of documents contained non-ASCII text and median fallback queries took about 0.004–0.019 seconds longer. These end-to-end comparisons include different match sets and uncontrolled variance. [2026-11-16 final synthetic run](tests/search-performance/runs/2026-11-16-final-synthetic.md), [2026-11-16 final real subset](tests/search-performance/runs/2026-11-16-final-real-subset.md)
+In the 2026-11-16 v2 synthetic run (six agents, messages only), 6,000 of 60,200 search documents
+(9.97%) contained non-ASCII text and were eligible for the case-insensitive fallback union. Median
+fallback queries took about 0.092–0.119 seconds longer than the ASCII query. In the Pi/OpenCode real
+subset, 24.22% of documents contained non-ASCII text and median fallback queries took about
+0.004–0.019 seconds longer. These end-to-end comparisons include different match sets and
+uncontrolled variance. [2026-11-16 final synthetic
+run](tests/search-performance/runs/2026-11-16-final-synthetic.md), [2026-11-16 final real
+subset](tests/search-performance/runs/2026-11-16-final-real-subset.md)
 
-A Devin refresh takes a private snapshot of the sessions database and enumerates it even when all sessions can be reused. Cursor snapshots a chat database when a dependent chat needs refreshing and shares the snapshot within the refresh. Unchanged dependencies allow Cursor to skip snapshotting.
+A Devin refresh takes a private snapshot of the sessions database and enumerates it even when all
+sessions can be reused. Cursor snapshots a chat database when a dependent chat needs refreshing and
+shares the snapshot within the refresh. Unchanged dependencies allow Cursor to skip snapshotting.
 
-A changed plain Claude, Codex, Droid or Pi transcript that only grew parses just its new tail. A query refresh first hashes at most 3 MiB of the already-indexed prefix (its first 1 MiB chunk and the chunks overlapping its last 1 MiB) to check for changes there. `slimetrail index` hashes the whole prefix. Cursor transcripts, compressed Codex rollouts, and rewritten, truncated or replaced files are reread fully. An unchanged malformed file is reused with its stored diagnostics and stays incomplete. A source stored for recheck, such as a final line still being written or an unreadable Codex title index or Cursor database, is reread on every refresh. A warm run over live or unhealthy stores may therefore still parse data. Queries sharing one index read concurrently. Refreshes serialize under an exclusive writer lock, and synchronous query commands that wait more than 5 s for it answer from the last published index with exit 1. Search reads a snapshot and reconciles live sources without acquiring the writer lock. Output size, storage speed, source count, large transcripts, concurrent writers and Unicode candidate fraction affect latency. [Append verification](architecture.md#refresh-and-query-lifecycle)
+A changed plain Claude, Codex, Droid or Pi transcript that only grew parses just its new tail. A
+query refresh first hashes at most 3 MiB of the already-indexed prefix (its first 1 MiB chunk and
+the chunks overlapping its last 1 MiB) to check for changes there. `slimetrail index` hashes the
+whole prefix. Cursor transcripts, compressed Codex rollouts, and rewritten, truncated or replaced
+files are reread fully. An unchanged malformed file is reused with its stored diagnostics and stays
+incomplete. A source stored for recheck, such as a final line still being written or an unreadable
+Codex title index or Cursor database, is reread on every refresh. A warm run over live or unhealthy
+stores may therefore still parse data. Queries sharing one index read concurrently. Refreshes
+serialize under an exclusive writer lock, and synchronous query commands that wait more than 5 s for
+it answer from the last published index with exit 1. Search reads a snapshot and reconciles live
+sources without acquiring the writer lock. Output size, storage speed, source count, large
+transcripts, concurrent writers and Unicode candidate fraction affect latency. [Append
+verification](architecture.md#append-mode)
 
-Index storage is original entry text, small search-document rows, FTS trigram postings for the searchable text, and SQLite overhead. No normalized copy of the searchable text is kept. Compact coverage also omits postings for reasoning and for tool results beyond their last 2 KB. On the 2026-11-24 real corpus the index was 0.09–1.45 × each store's source bytes in compact and 0.09–3.15 × in full. Cursor and Devin were at the low end because their databases hold more than transcript text. Every refresh that writes ends with an incremental vacuum, so space freed by reparsed or removed sessions goes back to the filesystem. Check disk capacity before indexing real stores. Deleting a stopped index recovers the space and requires a cold rebuild. [2026-11-24 real per-agent measurements](tests/search-performance/runs/2026-11-24-per-agent-real.md)
+Index storage is original entry text, small search-document rows, FTS trigram postings for the
+searchable text, and SQLite overhead. No normalized copy of the searchable text is kept. Compact
+coverage also omits postings for reasoning and for tool results beyond their last 2 KB. On the
+2026-11-24 real corpus the index was 0.09–1.45 × each store's source bytes in compact and 0.09–3.15
+× in full. Cursor and Devin were at the low end because their databases hold more than transcript
+text. Every refresh that writes ends with an incremental vacuum, so space freed by reparsed or
+removed sessions goes back to the filesystem. Check disk capacity before indexing real stores.
+Deleting a stopped index recovers the space and requires a cold rebuild. [2026-11-24 real per-agent
+measurements](tests/search-performance/runs/2026-11-24-per-agent-real.md)
 
 ## Build estimates
 
-Before a synchronous query refreshes, it estimates each selected agent's pending work, and a size gate decides which agents build inline. A full parse counts each source dependency's file size. For shared files such as Devin and Cursor databases, the estimate divides the bytes across the sessions that use them. An appended transcript counts its new tail and the prefix chunks it hashes (at most 3 MiB for a query, the whole prefix for `slimetrail index`). Estimated time divides parsed bytes by the agent's rate for the coverage and adds 2 ms per session. Hashing adds the checked bytes divided by 1,000,000 bytes/ms. The gate uses the projection for the index's coverage. Log size in `index_required` and the prompt count only bytes still to be parsed, so an appended transcript contributes its tail. Projected index size multiplies those bytes by the agent's index-to-source ratio. The estimates describe a refresh at the index's current coverage. [JSON protocol](json-protocol.md)
+Before a synchronous query refreshes, it estimates each selected agent's pending work, and a size
+gate decides which agents build inline. A full parse counts each source dependency's file size. For
+shared files such as Devin and Cursor databases, the estimate divides the bytes across the sessions
+that use them. An appended transcript counts its new tail and the prefix chunks it hashes (at most 3
+MiB for a query, the whole prefix for `slimetrail index`). Estimated time divides parsed bytes by
+the agent's rate for the coverage and adds 2 ms per session. Hashing adds the checked bytes divided
+by 1,000,000 bytes/ms. The gate uses the projection for the index's coverage. Log size in
+`index_required` and the prompt count only bytes still to be parsed, so an appended transcript
+contributes its tail. Projected index size multiplies those bytes by the agent's index-to-source
+ratio. The estimates describe a refresh at the index's current coverage. [JSON
+output](user/json.md#partial-results)
 
-The default rates and ratios come from the [per-agent real run](tests/search-performance/runs/2026-11-24-per-agent-real.md) (one corpus, Apple M1 Max) and live in `src/index/estimate.rs`. They range from 4,500 bytes/ms (Codex, full) to 238,000 bytes/ms (Cursor). After each agent's refresh, the index adds the bytes its successful source ingests parsed (excluding hashed prefixes, but the whole transcript when a rejected append resume fell back to a full parse) and the summed wall time of those ingests (parse and write, less the estimated prefix hashing) to its `throughput` table under the coverage the ingest ran at; time is kept in microseconds. Reused sources and per-refresh overhead are not timed, and a refresh that parsed less than 1 MiB for an agent records nothing, because small tails are dominated by noise. Once an agent has 64 MiB of observations at a coverage, its learned rate replaces the default for that coverage. The other coverage keeps its default until it has its own 64 MiB. Estimates are therefore machine-specific after first use, and only coarse before it.
+The default rates and ratios come from the [per-agent real
+run](tests/search-performance/runs/2026-11-24-per-agent-real.md) (one corpus, Apple M1 Max) and live
+in `src/index/estimate.rs`. They range from 4,500 bytes/ms (Codex, full) to 238,000 bytes/ms
+(Cursor). After each agent's refresh, the index adds the bytes its successful source ingests parsed
+(excluding hashed prefixes, but the whole transcript when a rejected append resume fell back to a
+full parse) and the summed wall time of those ingests (parse and write, less the estimated prefix
+hashing) to its `throughput` table under the coverage the ingest ran at; time is kept in
+microseconds. Reused sources and per-refresh overhead are not timed, and a refresh that parsed less
+than 1 MiB for an agent records nothing, because small tails are dominated by noise. Once an agent
+has 64 MiB of observations at a coverage, its learned rate replaces the default for that coverage.
+The other coverage keeps its default until it has its own 64 MiB. Estimates are therefore
+machine-specific after first use, and only coarse before it.
 
 ## Scope of evidence
 
-The benchmark records individual samples and medians, with a fresh index for cold measurement and one discarded warmup before each query series. "Cold" means no slimetrail index, not a flushed OS filesystem cache. It runs one CLI process at a time; no throughput or concurrent-load claim is made. Cold and changed-source cases are single observations. Warm samples include refresh, and query stdout goes directly to the null device with snippets disabled.
+The benchmark records individual samples and medians, with a fresh index for cold measurement and
+one discarded warmup before each query series. "Cold" means no slimetrail index, not a flushed OS
+filesystem cache. It runs one CLI process at a time; no throughput or concurrent-load claim is made.
+Cold and changed-source cases are single observations. Warm samples include refresh, and query
+stdout goes directly to the null device with snippets disabled.
 
-See [recorded runs](tests/search-performance/README.md#recorded-runs) for real-store coverage and any timeouts. Real-store metadata dimensions can include companion/unsupported files and are not a count of parsed sessions. Real measurements never modify source files, never open original DBs through benchmark SQLite code, and never retain source-containing benchmark indexes. Linux runtime performance has not been established by this local macOS run.
+See [recorded runs](tests/search-performance/README.md#recorded-runs) for real-store coverage and
+any timeouts. Real-store metadata dimensions can include companion/unsupported files and are not a
+count of parsed sessions. Real measurements never modify source files, never open original DBs
+through benchmark SQLite code, and never retain source-containing benchmark indexes. Linux runtime
+performance has not been established by this local macOS run.

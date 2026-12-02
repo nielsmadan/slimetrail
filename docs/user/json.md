@@ -1,0 +1,174 @@
+# JSON output
+
+- [Envelope](#envelope)
+- [Exit codes](#exit-codes)
+- [Partial results](#partial-results)
+- [Informational diagnostics](#informational-diagnostics)
+- [Session fields](#session-fields)
+- [Command data](#command-data)
+- [Entry](#entry)
+- [Streamed entries](#streamed-entries)
+- [Call slimetrail from a script](#call-slimetrail-from-a-script)
+
+Pass `--format json` to any command for one JSON document on stdout, followed by a newline. This is
+protocol **version 1**, the external contract of slimetrail. It is versioned independently of the
+crate and of the index schema, and internal Rust types are not the wire format. Object key order is
+not part of the contract.
+
+Text output is for people: it escapes control characters and may change. Scripts should request
+JSON.
+
+## Envelope
+
+```json
+{"version":1,"incomplete":false,"diagnostics":[],"data":{"count":0,"sessions":[]}}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `version` | Protocol version, currently `1` |
+| `incomplete` | Some selected source could not be covered, or a fatal error occurred |
+| `diagnostics` | Array of `{agent: string\|null, source: string\|null, code: string, message: string}` |
+| `data` | Command-specific value; `null` after a fatal error before any data, or for an exact read that could not be established |
+
+Diagnostics are also printed to stderr as `code: [agent source] message`, leaving out fields that
+are not known. Codes and messages are operational details. Completeness is signalled by `incomplete`
+and the exit code, never by an empty `diagnostics` array.
+
+## Exit codes
+
+| Exit | Meaning |
+| --- | --- |
+| **0** | Complete, including an empty result |
+| **1** | Partial source coverage, even if every selected store failed |
+| **2** | Invalid arguments, or a fatal runtime or index failure |
+
+A runtime fatal error still prints an envelope, with `incomplete: true`, `data: null` and a `fatal`
+diagnostic. Argument parsing errors can instead print clap's usage text to stderr with no JSON. A
+closed stdout pipe exits 0 quietly; it does not mean a downstream consumer received a whole
+document.
+
+## Partial results
+
+A result with `incomplete: true` can still carry useful data. Never treat it as complete, and never
+treat missing data from a partial result as proof that something does not exist.
+
+| Code | When | Effect |
+| --- | --- | --- |
+| `index_required` | `sessions` or `timeline` left an agent out because its pending work did not fit the 20 s limit for scripts. The message gives pending sessions, log bytes, estimated time and index size, and says to run `slimetrail index`. | One per agent, with `source: null`. An agent indexed before answers from that build; one never indexed contributes nothing. |
+| `refresh_in_progress` | `sessions` or `timeline` could not start its refresh within 5 s because another process was refreshing the same index. | Answers from the last completed index; sessions the other process is indexing may be missing or stale. `agent` and `source` are null. |
+| `coverage_rebuild_pending` | A coverage change was interrupted. `sessions` and `timeline` report it with exit 1 until `slimetrail index` completes the rebuild; retrying does not clear it. | Search scans the stores instead and reports it as informational. |
+| `source_unavailable`, `malformed_metadata`, … | A selected store, or a file in it, could not be read or parsed. | Names the agent and source when known. An unreadable or malformed Codex title index is reported once per agent. |
+
+When nothing selected has data to answer from, `data` is the command's empty shape: `{"count": 0,
+"sessions": []}` for `sessions`, `{"sessions": [], "daily_active_minutes": {}}` for `timeline`.
+
+JSON output never prompts. `slimetrail index` is never limited; it waits up to an hour for another
+refresh, and that wait timing out is a fatal exit 2. Opening an index also fails with exit 2 if it
+cannot take the shared lifecycle lock within 5 s.
+
+For an exact `read` or `entries` ref that does not exist, a complete inventory produces a fatal
+not-found error. If the inventory is partial, `read` returns `data: null` and `entries` returns
+empty entries with `session: null`, both incomplete. A ref that was indexed earlier can still be
+returned while discovery is incomplete; if discovery finds a replacement at the same path, the old
+entries are excluded.
+
+## Informational diagnostics
+
+These never set `incomplete` or the exit code by themselves, though they can appear alongside an
+incomplete result. All have `agent: null` and `source: null`.
+
+| Code | Meaning |
+| --- | --- |
+| `search_coverage` | A search on a compact index without a `coverage` setting. Names what was not searched: reasoning, and tool results before their last 2 KB. |
+| `coverage_excluded` | A search on a compact index whose explicit `--kind` includes `meta` or `tool`. Says which requested kind is limited. Replaces `search_coverage`. |
+| `coverage_mismatch` | The configured coverage (compact when unset) differs from the index's. Asks you to run `slimetrail index`; queries never rebuild for it. |
+| `siblings_scope` | An empty `search`, `sessions` or `timeline` result in `siblings` scope without `--app`. Names the parent directory and suggests `--scope all`. `sessions` and `timeline` omit it when their index may be missing sessions. |
+| `coverage_rebuild_pending` | On search only: the stores were scanned directly because a coverage rebuild is unfinished. |
+
+Coverage defaults to `compact`. slimetrail 0.1.0 searched all entry text, so the same search can now
+return fewer matches under protocol version 1; `search_coverage` signals it. See [choose search
+coverage](index.md#choose-search-coverage).
+
+## Session fields
+
+Session objects have these fields. Search hits, read pages and timeline sessions include them
+directly rather than in a nested `session` member.
+
+| Field | Type / meaning |
+| --- | --- |
+| `agent` | `claude`, `codex`, `cursor`, `devin`, `droid` or `pi` |
+| `id`, `ref` | Strings; `ref` is the exact `agent:id` |
+| `source` | Source path or provenance; database sources may include a session locator |
+| `title`, `cwd`, `branch` | String or null |
+| `first_ts`, `last_ts` | RFC 3339 UTC conversation timestamps, or null |
+| `parent_ref` | Exact parent `agent:id`, or null when the parent is not known |
+| `archived` | Boolean |
+
+Source freshness, which drives `--days`, is not a session field and differs from `last_ts`.
+
+## Command data
+
+| Command | `data` |
+| --- | --- |
+| `sessions` | `{count, sessions: [Session]}`; `count` is the number returned |
+| `search` | `{query, agents: [Agent], sort: "score"\|"recent", count, results: [SearchHit]}` |
+| `read` | Session fields plus `{mode, body, offset, next_offset, total_chars, returned_chars, truncated}` |
+| `entries` | `{entries: [Entry], session: Session\|null}` |
+| `timeline` | `{sessions: [TimelineSession], daily_active_minutes: {"YYYY-MM-DD": number}}` |
+| `index` | `{discovered, reused, reparsed, removed, failed, elapsed_ms}`; `elapsed_ms` includes any coverage rebuild |
+
+**Search.** JSON search is written once the search finishes. `sort` is `score` unless `--sort
+recent` is passed. A `SearchHit` adds `score`, `matches`, `by_kind` (occurrence counts per kind,
+including `title`) and `snippets` (strings labelled `[title]` or `[role/kind]`). `count` is the
+number of hits returned after `--max-results`, not an uncapped total. Scores sum the [occurrence
+weights](searching.md#ranking). The payload echoes `query` but not the case mode, so pass `-i` or
+`-s` explicitly when forwarding a user's query. Snippets can contain sensitive text.
+
+**Read.** `mode` is `lite`, `full` or `log`. `body` is the rendered page and `offset` echoes the
+requested start. `next_offset` is an integer only when `truncated` is true. Counts and offsets are
+Unicode scalar values (Python string indexing for ordinary text), not bytes or grapheme clusters.
+Concatenate pages by following `next_offset` with the same mode. Pages reflect the transcript at the
+time of each call, or its last indexed state when the agent was limited or the index busy, so a
+rewrite between calls can shift offsets. An offset past the end returns an empty, untruncated page
+with the full `total_chars`.
+
+**Timeline.** A `TimelineSession` adds `spans`, `active_minutes`, `start` and `end`. Each span is
+`{start, end, minutes, prompts}` with RFC 3339 instants and floating-point minutes, unrounded. A
+session's start and end describe its spans. `daily_active_minutes` uses the selected time zone and
+merges overlapping spans across sessions rather than summing them.
+
+## Entry
+
+| Field | Meaning |
+| --- | --- |
+| `index` | Dense position in the session |
+| `source_id` | Stable through unchanged rereads and appends, not through arbitrary rewrites |
+| `timestamp` | Original timestamp string when present, otherwise an RFC 3339 fallback, or null |
+| `timestamp_ms` | UTC epoch milliseconds, or null; can be null while `timestamp` is set |
+| `role` | String |
+| `kind` | `message`, `tool` or `meta` |
+| `subtype`, `tool_name` | String or null; reasoning and compaction are `meta` entries with a subtype |
+| `automated` | Boolean; true for subagent and automation sessions and for injected or hook content, which do not count as a person's prompts |
+| `text` | Full original text |
+
+## Streamed entries
+
+`entries` writes `data.entries` first, then the session metadata, then `incomplete` and
+`diagnostics`. Read through the end of the envelope and check the exit code before accepting the
+entries as complete. An error after entries were written ends the document with `session: null`,
+`incomplete: true`, a fatal diagnostic and exit 2; it cannot take back what was already written. A
+fatal error before any entry uses the normal `data: null` envelope. A killed process or failed write
+can still leave truncated JSON. For large sessions, use a streaming JSON parser and wait for the
+final fields.
+
+## Call slimetrail from a script
+
+Pass arguments as an array, never through shell interpolation of a query. In Python, use
+`subprocess.run([...], capture_output=True, text=True)` without `check=True`, inspect the exit code,
+and parse stdout only when a complete document is present. An exit 1 can carry useful results; do
+not turn it into a complete empty result in a wrapper. Pin the protocol version you expect
+independently of slimetrail's index version.
+
+Source paths, titles, identifiers and entry text are private user data. Do not log whole envelopes
+by default.
