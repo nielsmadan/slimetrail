@@ -60,17 +60,20 @@ uppercase letter. `-E` switches to Rust regular expressions, `-w` counts whole w
 / `-s` force the case mode. Results are grouped by session and ranked by occurrences, with titles
 weighted above messages, metadata and tool output.
 
-Text output streams the newest matching sessions first, each with its `ref`, title, working
-directory and highlighted snippets. `-l` prints only the refs, one per line.
+By default text output streams the newest matching sessions first, each with its `ref`, title,
+working directory and highlighted snippets. `-l` prints only the refs, one per line.
 
 | Parameter | Purpose |
 | --- | --- |
 | `--agent NAME[,NAME…]` | Search only these agents; `all` (default) or `current` (from `AGENT_HARNESS`). |
-| `--scope current\|siblings\|all` | Sessions from this directory, it and its siblings (default), or everywhere. |
+| `--scope current\|siblings\|subtree\|all` | Sessions from this directory, it and its siblings (default), it and everything below it, or everywhere. |
+| `--session REF[,REF…]` | Only these sessions, wherever they ran. |
+| `--branch NAME` | Only sessions the agent recorded on this git branch. |
+| `--archived include\|only\|exclude` | Keep archived sessions (default), show only them, or leave them out. |
 | `--cwd PATH` / `--app TEXT` | Change the target directory, or match a substring of the session's directory. |
 | `--days N` | Only sessions whose source changed in the last N days. |
 | `--kind message,tool,meta` | Only search these entry kinds. |
-| `--sort recent\|score` | Newest first (text default) or best match first (JSON default). |
+| `--sort recent\|least-recent\|oldest\|first-match\|score` | Last activity newest first (text default) or oldest first, first activity, earliest matching entry, or best match (JSON default). |
 | `--max-results N` | Return at most N sessions; default 50. |
 | `--format json` | Print one JSON document; see [JSON output](docs/user/json.md). |
 

@@ -18,9 +18,7 @@ pub(crate) fn filter(agent: Agent) -> Filter {
         agents: BTreeSet::from([agent]),
         cwd: "/fixture/project".into(),
         scope: Scope::All,
-        app: None,
-        days: None,
-        kinds: BTreeSet::new(),
+        ..Filter::default()
     }
 }
 pub(crate) fn options(query: &str) -> SearchOptions {

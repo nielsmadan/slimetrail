@@ -36,9 +36,9 @@ between calls; there is no continuation token pinned to a revision. An offset pa
 an empty page.
 
 `read` and `entries` resolve the ref against the agent's store directly, so a session is readable as
-soon as it exists, even before it is indexed and while another process is updating the index.
-`--cwd`, `--app`, `--days` and `--kind` do not filter an explicit ref, but `--agent` must include
-its agent.
+soon as it exists, even before it is indexed and while another process is updating the index. Scope,
+`--app`, `--days`, `--kind`, `--branch` and `--archived` do not filter an explicit ref, but
+`--agent` must include its agent.
 
 ## Stream entries
 
@@ -60,8 +60,9 @@ slimetrail sessions --app slimetrail --days 14 --format json
 
 `sessions` lists session metadata — ref, title, working directory, branch, first and last
 timestamps, parent session and whether the session is archived — with the same `--agent`, scope,
-`--app` and `--days` filters as [search](searching.md#narrow-the-sessions-searched). It refreshes
-the index first; see [refreshes before answering](index.md#refreshes-before-answering).
+`--app`, `--days`, `--session`, `--branch` and `--archived` filters as
+[search](searching.md#narrow-the-sessions-searched). It refreshes the index first; see [refreshes
+before answering](index.md#refreshes-before-answering).
 
 ## Summarize activity
 
@@ -92,5 +93,6 @@ relative to today. Entries without a usable timestamp are skipped, with one coun
 and make the timeline incomplete. `--kind` does not remove timeline events.
 
 Subagent sessions of Claude Code and Cursor (with a parent session or under a `subagents` path) and
-Devin subagent sessions are left out of the timeline; search still includes them. Other agents'
-child sessions are included.
+Devin subagent sessions are left out of the timeline, even when named with `--session`; search still
+includes them. Other agents' child sessions are included. The timeline takes the same session
+filters as search.

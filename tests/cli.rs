@@ -477,6 +477,14 @@ fn empty_siblings_results_point_to_scope_all() {
     for args in [
         &["search", "needle", "--scope", "current"][..],
         &["search", "needle", "--app", "elsewhere"],
+        &[
+            "search",
+            "needle",
+            "--session",
+            "codex:sample",
+            "--branch",
+            "other",
+        ],
     ] {
         let result = at("elsewhere/dir", args);
         assert_eq!(result["data"]["count"], 0, "{args:?}");
@@ -1740,4 +1748,133 @@ fn wait_for_published_matches(index: &Path, pattern: &str, expected: (u64, u64))
         );
         std::thread::sleep(Duration::from_millis(25));
     }
+}
+
+#[test]
+fn session_filters_and_time_sorts_reach_search_output() {
+    let fixture = Fixture::new();
+    fixture.write("needle");
+    let app = fixture.root().join("work");
+    let app = app.to_str().unwrap();
+    let refs = |args: &[&str]| -> Vec<String> {
+        let value = fixture.json(&[&["search", "needle", "--agent=codex"], args].concat(), 0);
+        value["data"]["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|hit| hit["ref"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let sample = vec!["codex:sample".to_owned()];
+    assert_eq!(refs(&["--cwd", app, "--scope", "subtree"]), sample);
+    assert_eq!(
+        refs(&[
+            "--scope",
+            "all",
+            "--branch",
+            "main",
+            "--archived",
+            "exclude"
+        ]),
+        sample
+    );
+    assert_eq!(
+        refs(&["--scope", "all", "--archived", "only"]),
+        Vec::<String>::new()
+    );
+    assert_eq!(refs(&["--scope", "all", "--branch", ""]), sample);
+    assert_eq!(
+        refs(&["--scope", "all", "--branch", "other"]),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        refs(&["--cwd", "/elsewhere", "--session", "codex:sample"]),
+        sample
+    );
+    let first = fixture.json(
+        &[
+            "search",
+            "needle",
+            "--agent=codex",
+            "--scope",
+            "all",
+            "--sort",
+            "first-match",
+        ],
+        0,
+    );
+    assert_eq!(first["data"]["sort"], "first-match");
+    assert_eq!(
+        first["data"]["results"][0]["first_match_ts"],
+        "2026-10-25T00:30:00Z"
+    );
+    let text = fixture.run(&[
+        "search",
+        "Second",
+        "--agent=codex",
+        "--scope",
+        "all",
+        "--sort",
+        "first-match",
+    ]);
+    let text = String::from_utf8(text.stdout).unwrap();
+    assert!(
+        text.contains("\nFirst match: 2026-10-25T00:40:00Z\n"),
+        "{text}"
+    );
+    let conflict = fixture.json(
+        &["sessions", "--agent=claude", "--session", "codex:sample"],
+        2,
+    );
+    assert!(
+        conflict["diagnostics"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("session reference conflicts with agent selection")
+    );
+    let oldest = fixture.run(&[
+        "search",
+        "Second",
+        "--agent=codex",
+        "--sort",
+        "oldest",
+        "--scope",
+        "all",
+    ]);
+    let oldest = String::from_utf8(oldest.stdout).unwrap();
+    assert!(
+        oldest.contains("\nStarted: 2026-10-25T00:30:00Z\n"),
+        "{oldest}"
+    );
+}
+
+#[test]
+fn session_refs_limit_agents_and_timeline_applies_session_branch_and_archived_filters() {
+    let fixture = Fixture::new();
+    fixture.write("needle");
+    let sample = vec!["codex:sample".to_owned()];
+    let listed = fixture.json(&["sessions", "--session", "codex:sample"], 0);
+    assert_eq!(listed["data"]["sessions"][0]["ref"], "codex:sample");
+    assert_eq!(listed["data"]["count"], 1);
+    let window = ["timeline", "--since", "2026-10-01", "--until", "2026-11-01"];
+    let timeline = |args: &[&str]| -> Vec<String> {
+        fixture.json(&[&window[..], args].concat(), 0)["data"]["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|session| session["ref"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(
+        timeline(&["--cwd", "/elsewhere", "--session", "codex:sample"]),
+        sample
+    );
+    assert_eq!(
+        timeline(&["--agent=codex", "--scope", "all", "--branch", "main"]),
+        sample
+    );
+    assert_eq!(
+        timeline(&["--agent=codex", "--scope", "all", "--archived", "only"]),
+        Vec::<String>::new()
+    );
 }

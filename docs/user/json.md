@@ -83,7 +83,7 @@ incomplete result. All have `agent: null` and `source: null`.
 | `search_coverage` | A search on a compact index without a `coverage` setting. Names what was not searched: reasoning, and tool results before their last 2 KB. |
 | `coverage_excluded` | A search on a compact index whose explicit `--kind` includes `meta` or `tool`. Says which requested kind is limited. Replaces `search_coverage`. |
 | `coverage_mismatch` | The configured coverage (compact when unset) differs from the index's. Asks you to run `slimetrail index`; queries never rebuild for it. |
-| `siblings_scope` | An empty `search`, `sessions` or `timeline` result in `siblings` scope without `--app`. Names the parent directory and suggests `--scope all`. `sessions` and `timeline` omit it when their index may be missing sessions. |
+| `siblings_scope` | An empty `search`, `sessions` or `timeline` result in `siblings` scope without `--app` or `--session`. Names the parent directory and suggests `--scope all`. `sessions` and `timeline` omit it when their index may be missing sessions. |
 | `coverage_rebuild_pending` | On search only: the stores were scanned directly because a coverage rebuild is unfinished. |
 
 Coverage defaults to `compact`. slimetrail 0.1.0 searched all entry text, so the same search can now
@@ -112,18 +112,20 @@ Source freshness, which drives `--days`, is not a session field and differs from
 | Command | `data` |
 | --- | --- |
 | `sessions` | `{count, sessions: [Session]}`; `count` is the number returned |
-| `search` | `{query, agents: [Agent], sort: "score"\|"recent", count, results: [SearchHit]}` |
+| `search` | `{query, agents: [Agent], sort: "score"\|"recent"\|"least-recent"\|"oldest"\|"first-match", count, results: [SearchHit]}` |
 | `read` | Session fields plus `{mode, body, offset, next_offset, total_chars, returned_chars, truncated}` |
 | `entries` | `{entries: [Entry], session: Session\|null}` |
 | `timeline` | `{sessions: [TimelineSession], daily_active_minutes: {"YYYY-MM-DD": number}}` |
 | `index` | `{discovered, reused, reparsed, removed, failed, elapsed_ms}`; `elapsed_ms` includes any coverage rebuild |
 
-**Search.** JSON search is written once the search finishes. `sort` is `score` unless `--sort
-recent` is passed. A `SearchHit` adds `score`, `matches`, `by_kind` (occurrence counts per kind,
-including `title`) and `snippets` (strings labelled `[title]` or `[role/kind]`). `count` is the
-number of hits returned after `--max-results`, not an uncapped total. Scores sum the [occurrence
-weights](searching.md#ranking). The payload echoes `query` but not the case mode, so pass `-i` or
-`-s` explicitly when forwarding a user's query. Snippets can contain sensitive text.
+**Search.** JSON search is written once the search finishes. `sort` echoes `--sort` and is `score`
+when none is passed. A `SearchHit` adds `score`, `matches`, `by_kind` (occurrence counts per kind,
+including `title`), `snippets` (strings labelled `[title]` or `[role/kind]`) and `first_match_ts`,
+the RFC 3339 UTC time of the earliest matching entry that has a timestamp, or null; title matches
+have none. It is set whatever the sort. `count` is the number of hits returned after
+`--max-results`, not an uncapped total. Scores sum the [occurrence weights](searching.md#ranking).
+The payload echoes `query` but not the case mode, so pass `-i` or `-s` explicitly when forwarding a
+user's query. Snippets can contain sensitive text.
 
 **Read.** `mode` is `lite`, `full` or `log`. `body` is the rendered page and `offset` echoes the
 requested start. `next_offset` is an integer only when `truncated` is true. Counts and offsets are

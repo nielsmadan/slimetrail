@@ -66,6 +66,7 @@ pub struct Document {
     pub entry_index: Option<u64>,
     pub kind: String,
     pub text: String,
+    pub timestamp: Option<i64>,
 }
 
 pub(crate) struct Event {
@@ -120,7 +121,7 @@ static SESSION_SIZE_SQL: LazyLock<String> = LazyLock::new(|| {
 
 fn session_documents_sql(source: &str) -> String {
     format!(
-        "SELECT x.entry_index,x.kind,CASE WHEN x.text_start>=e.tail_start THEN e.text_tail ELSE e.text||e.text_tail END,CASE WHEN x.entry_index IS NULL THEN t.metadata END,e.role,CASE WHEN x.text_start>=e.tail_start THEN x.text_start-e.tail_start ELSE x.text_start END FROM {source} {SESSION_JOIN} {ENTRY_JOIN} {VISIBLE} AND x.agent=?2 AND x.id=?3 AND {} ORDER BY x.entry_index,x.document_id",
+        "SELECT x.entry_index,x.kind,CASE WHEN x.text_start>=e.tail_start THEN e.text_tail ELSE e.text||e.text_tail END,CASE WHEN x.entry_index IS NULL THEN t.metadata END,e.role,CASE WHEN x.text_start>=e.tail_start THEN x.text_start-e.tail_start ELSE x.text_start END,e.timestamp FROM {source} {SESSION_JOIN} {ENTRY_JOIN} {VISIBLE} AND x.agent=?2 AND x.id=?3 AND {} ORDER BY x.entry_index,x.document_id",
         kind_filter(4)
     )
 }
@@ -994,6 +995,7 @@ impl IndexSession {
                 entry_index,
                 kind: row.get(1)?,
                 text,
+                timestamp: row.get(6)?,
             })?;
         }
         Ok(())

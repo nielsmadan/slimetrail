@@ -253,14 +253,28 @@ pub struct JobEstimate {
     pub coverage: Coverage,
     pub coverage_locked: bool,
 }
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Copy, Clone, Default, PartialEq, Eq, Serialize, Deserialize, PartialOrd, Ord, Hash,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum Scope {
     Current,
+    #[default]
     Siblings,
+    Subtree,
     All,
 }
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Copy, Clone, Default, PartialEq, Eq, Serialize, Deserialize, PartialOrd, Ord, Hash,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum Archived {
+    #[default]
+    Include,
+    Only,
+    Exclude,
+}
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Filter {
     pub agents: BTreeSet<Agent>,
     pub cwd: PathBuf,
@@ -268,12 +282,18 @@ pub struct Filter {
     pub app: Option<String>,
     pub days: Option<u32>,
     pub kinds: BTreeSet<Kind>,
+    pub archived: Archived,
+    pub branch: Option<String>,
+    pub sessions: BTreeSet<SessionKey>,
 }
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize, PartialOrd, Ord, Hash)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "kebab-case")]
 pub enum Sort {
     Score,
     Recent,
+    LeastRecent,
+    Oldest,
+    FirstMatch,
 }
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize, PartialOrd, Ord, Hash)]
 #[serde(rename_all = "snake_case")]
@@ -304,6 +324,7 @@ pub struct SearchHitWithSnippets<Snippet> {
     pub matches: u64,
     pub by_kind: BTreeMap<String, u64>,
     pub snippets: Vec<Snippet>,
+    pub first_match_at: Option<Timestamp>,
 }
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize, PartialOrd, Ord, Hash)]
 #[serde(rename_all = "snake_case")]

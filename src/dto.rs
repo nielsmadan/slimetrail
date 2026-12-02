@@ -1,7 +1,7 @@
 use crate::{
     Result,
     model::{
-        Agent, Coverage, Entry, Kind, ReadMode, ReadPage, SearchHitWithSnippets,
+        Agent, Archived, Coverage, Entry, Kind, ReadMode, ReadPage, SearchHitWithSnippets,
         SearchResultWithSnippets, Session, SessionKey, Sort, TimelineResult, Timestamp,
     },
 };
@@ -33,6 +33,7 @@ pub struct SearchHitDtoWithSnippets<Snippet> {
     pub matches: u64,
     pub by_kind: BTreeMap<String, u64>,
     pub snippets: Vec<Snippet>,
+    pub first_match_ts: Option<String>,
 }
 pub type SearchDataDto = SearchDataDtoWithSnippets<String>;
 
@@ -172,14 +173,67 @@ impl std::str::FromStr for Coverage {
     }
 }
 
+impl Sort {
+    pub const ALL: [Self; 5] = [
+        Self::Score,
+        Self::Recent,
+        Self::LeastRecent,
+        Self::Oldest,
+        Self::FirstMatch,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Score => "score",
+            Self::Recent => "recent",
+            Self::LeastRecent => "least-recent",
+            Self::Oldest => "oldest",
+            Self::FirstMatch => "first-match",
+        }
+    }
+}
+
+impl std::fmt::Display for Sort {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.pad(self.as_str())
+    }
+}
+
 impl std::str::FromStr for Sort {
     type Err = crate::Error;
     fn from_str(value: &str) -> Result<Self> {
-        match value {
-            "score" => Ok(Self::Score),
-            "recent" => Ok(Self::Recent),
-            _ => Err(crate::Error::InvalidArgument("sort is invalid".into())),
+        Self::ALL
+            .into_iter()
+            .find(|sort| sort.as_str() == value)
+            .ok_or_else(|| crate::Error::InvalidArgument("sort is invalid".into()))
+    }
+}
+
+impl Archived {
+    pub const ALL: [Self; 3] = [Self::Include, Self::Only, Self::Exclude];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Include => "include",
+            Self::Only => "only",
+            Self::Exclude => "exclude",
         }
+    }
+}
+
+impl std::fmt::Display for Archived {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.pad(self.as_str())
+    }
+}
+
+impl std::str::FromStr for Archived {
+    type Err = crate::Error;
+    fn from_str(value: &str) -> Result<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|archived| archived.as_str() == value)
+            .ok_or_else(|| crate::Error::InvalidArgument("archived is invalid".into()))
     }
 }
 
@@ -281,6 +335,7 @@ impl<Snippet: Clone> TryFrom<&SearchHitWithSnippets<Snippet>>
             matches: hit.matches,
             by_kind: hit.by_kind.clone(),
             snippets: hit.snippets.clone(),
+            first_match_ts: hit.first_match_at.map(format_timestamp).transpose()?,
         })
     }
 }
@@ -365,4 +420,21 @@ impl TryFrom<&[Session]> for SessionsDataDto {
 )]
 const fn minutes(milliseconds: u64) -> f64 {
     milliseconds as f64 / 60_000.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_sort_and_archived_values_echo_their_cli_spelling() {
+        for sort in Sort::ALL {
+            assert_eq!(serde_json::to_value(sort).unwrap(), sort.as_str());
+            assert_eq!(sort.as_str().parse::<Sort>().unwrap(), sort);
+        }
+        for archived in Archived::ALL {
+            assert_eq!(serde_json::to_value(archived).unwrap(), archived.as_str());
+            assert_eq!(archived.as_str().parse::<Archived>().unwrap(), archived);
+        }
+    }
 }

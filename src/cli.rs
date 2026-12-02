@@ -6,9 +6,9 @@ use clap::{
 use jiff::{Timestamp, civil, tz::TimeZone};
 use serde::Serialize;
 use slimetrail::{
-    Admission, Agent, BuildPolicy, CaseMode, Context, Coverage, Diagnostic, Entry, Envelope, Error,
-    Filter, JobEstimate, Kind, Observer, ReadMode, ReadOptions, RefreshOptions, Result, Scope,
-    SearchOptions, Session, SessionKey, Sort, TimelineOptions,
+    Admission, Agent, Archived, BuildPolicy, CaseMode, Context, Coverage, Diagnostic, Entry,
+    Envelope, Error, Filter, JobEstimate, Kind, Observer, ReadMode, ReadOptions, RefreshOptions,
+    Result, Scope, SearchOptions, Session, SessionKey, Sort, TimelineOptions,
     api::search_for_display,
     config,
     dto::{
@@ -65,7 +65,7 @@ struct Common {
     time_zone: Option<String>,
     #[arg(long, global = true)]
     cwd: Option<PathBuf>,
-    #[arg(long, global = true, default_value = "siblings", value_parser = ["current", "siblings", "all"])]
+    #[arg(long, global = true, default_value = "siblings", value_parser = ["current", "siblings", "subtree", "all"])]
     scope: String,
     #[arg(long, global = true)]
     app: Option<String>,
@@ -78,9 +78,30 @@ struct Common {
         global = true,
         value_delimiter = ',',
         value_parser = agent_values(),
-        help = "Agents to include, comma-separated or repeated (default: all); current reads AGENT_HARNESS"
+        help = "Agents to include, comma-separated or repeated (default: all, or the agents of --session refs); current reads AGENT_HARNESS"
     )]
     agent: Vec<String>,
+    #[arg(
+        long,
+        global = true,
+        default_value_t = Archived::Include,
+        value_parser = PossibleValuesParser::new(Archived::ALL.map(Archived::as_str)).try_map(|v| v.parse::<Archived>()),
+        help = "Include, keep only or leave out archived sessions"
+    )]
+    archived: Archived,
+    #[arg(
+        long,
+        global = true,
+        help = "Only sessions recorded on this git branch"
+    )]
+    branch: Option<String>,
+    #[arg(
+        long,
+        global = true,
+        value_delimiter = ',',
+        help = "Only these sessions (agent:id), comma-separated or repeated; ignores --scope, --cwd and --app"
+    )]
+    session: Vec<SessionKey>,
 }
 
 const CASE_FLAGS: [&str; 3] = ["ignore_case", "case_sensitive", "smart_case"];
@@ -107,8 +128,8 @@ struct SearchArgs {
     refs_only: bool,
     #[arg(
         long,
-        value_parser = PossibleValuesParser::new(["score", "recent"]).try_map(|v| v.parse::<Sort>()),
-        help = "Order results (default: recent for text, score for JSON)"
+        value_parser = PossibleValuesParser::new(Sort::ALL.map(Sort::as_str)).try_map(|v| v.parse::<Sort>()),
+        help = "Order results: score; recent or least-recent by last activity; oldest by first activity; first-match by earliest matching entry (default: recent for text, score for JSON)"
     )]
     sort: Option<Sort>,
     #[arg(long, default_value_t = 50)]
@@ -641,7 +662,10 @@ fn run_search(
         let layout = if args.refs_only {
             Layout::Refs
         } else {
-            Layout::Block { first }
+            Layout::Block {
+                first,
+                sort: options.sort,
+            }
         };
         let flow = stream_hit(out, &SearchHitDtoWithSnippets::try_from(hit)?, layout)?;
         first = false;
@@ -662,7 +686,7 @@ fn run_search(
 #[derive(Clone, Copy)]
 enum Layout {
     Refs,
-    Block { first: bool },
+    Block { first: bool, sort: Sort },
 }
 
 fn stream_hit(
@@ -672,7 +696,7 @@ fn stream_hit(
 ) -> Result<ControlFlow<()>> {
     let written = match layout {
         Layout::Refs => search_text::reference(out, hit),
-        Layout::Block { first } => search_text::hit(out, hit, first),
+        Layout::Block { first, sort } => search_text::hit(out, hit, first, sort),
     };
     match written.map_err(output_error) {
         Ok(()) => Ok(ControlFlow::Continue(())),
@@ -712,6 +736,14 @@ fn filter(
         .into_iter()
         .flatten()
         .collect();
+    for key in &common.session {
+        validate_key(key, &agents)?;
+    }
+    let agents = if agents.is_empty() {
+        common.session.iter().map(|key| key.agent).collect()
+    } else {
+        agents
+    };
     let target = common.cwd.as_deref().unwrap_or(cwd);
     let target = if target == Path::new("~") {
         home.to_path_buf()
@@ -725,6 +757,7 @@ fn filter(
         cwd: target,
         scope: match common.scope.as_str() {
             "current" => Scope::Current,
+            "subtree" => Scope::Subtree,
             "all" => Scope::All,
             _ => Scope::Siblings,
         },
@@ -740,6 +773,9 @@ fn filter(
                 _ => None,
             })
             .collect(),
+        archived: common.archived,
+        branch: common.branch.clone().filter(|branch| !branch.is_empty()),
+        sessions: common.session.iter().cloned().collect(),
     })
 }
 
@@ -983,6 +1019,7 @@ mod tests {
             matches: 1,
             by_kind: BTreeMap::new(),
             snippets: Vec::new(),
+            first_match_ts: None,
         }
     }
 

@@ -486,9 +486,8 @@ fn devin_subagent_child_is_searchable_but_excluded_from_timeline() {
         agents: [Agent::Devin].into(),
         cwd: "/fixture/project".into(),
         scope: Scope::All,
-        app: None,
-        days: None,
         kinds: [Kind::Message, Kind::Tool, Kind::Meta].into(),
+        ..Filter::default()
     };
     let hits = search(
         &ctx,

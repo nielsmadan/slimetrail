@@ -543,10 +543,7 @@ fn scope_app_and_source_mtime_follow_reference_rules() {
             cwd,
             &[event("user", "needle", Some("1970-01-01T00:00:00Z"))],
         );
-        fs::File::open(path)
-            .unwrap()
-            .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(17_193_600))
-            .unwrap();
+        backdate(&path);
     }
     let mut opt = options("needle");
     opt.filter.days = Some(1);
@@ -890,4 +887,295 @@ fn live_append_and_replacements_match_refreshed_result() {
     drop(lock);
     refresh(&ctx, &agents, &RefreshOptions::FULL).unwrap();
     assert_eq!(live, [query(Sort::Recent), query(Sort::Score)]);
+}
+
+fn backdate(path: &std::path::Path) {
+    fs::File::open(path)
+        .unwrap()
+        .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(17_193_600))
+        .unwrap();
+}
+
+fn branch_event(text: &str, branch: &str) -> serde_json::Value {
+    json!({"type":"user","timestamp":"2026-11-10T10:00:00Z","gitBranch":branch,"message":{"content":text}})
+}
+
+fn matching_ids(ctx: &Context, opt: &SearchOptions) -> BTreeSet<String> {
+    session_matches(ctx, opt).into_keys().collect()
+}
+
+fn filter_fixture(ctx: &Context) {
+    claude(
+        ctx,
+        "main",
+        None,
+        Some("/work/app"),
+        &[branch_event("needle", "main")],
+    );
+    claude(
+        ctx,
+        "nested",
+        None,
+        Some("/work/app/crates/core"),
+        &[branch_event("needle", "feature")],
+    );
+    claude(
+        ctx,
+        "prefix",
+        None,
+        Some("/work/application"),
+        &[event("user", "needle", None)],
+    );
+    records(
+        &ctx.roots.archive.clone().unwrap().join("project/old.jsonl"),
+        &[
+            json!({"type":"system","sessionId":"old","cwd":"/work/app"}),
+            branch_event("needle", "main"),
+        ],
+    );
+}
+
+#[test]
+fn filters_select_archive_status_branch_refs_and_cwd_subtree() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    filter_fixture(&ctx);
+    backdate(&ctx.roots.claude_projects.join("project/nested.jsonl"));
+    let ids = |values: &[&str]| {
+        values
+            .iter()
+            .map(ToString::to_string)
+            .collect::<BTreeSet<_>>()
+    };
+    let with = |change: &dyn Fn(&mut Filter)| {
+        let mut opt = options("needle");
+        change(&mut opt.filter);
+        opt
+    };
+    for refresh_first in [false, true] {
+        if refresh_first {
+            refresh(
+                &ctx,
+                &BTreeSet::from([Agent::Claude]),
+                &RefreshOptions::FULL,
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            matching_ids(&ctx, &with(&|f| f.archived = Archived::Only)),
+            ids(&["old"])
+        );
+        assert_eq!(
+            matching_ids(&ctx, &with(&|f| f.archived = Archived::Exclude)),
+            ids(&["main", "nested", "prefix"])
+        );
+        assert_eq!(
+            matching_ids(&ctx, &with(&|f| f.branch = Some("main".into()))),
+            ids(&["main", "old"])
+        );
+        assert_eq!(
+            matching_ids(&ctx, &with(&|f| f.branch = Some("Main".into()))),
+            ids(&[])
+        );
+        assert_eq!(
+            matching_ids(
+                &ctx,
+                &with(&|f| {
+                    f.scope = Scope::Current;
+                    f.cwd = "/elsewhere".into();
+                    f.sessions = BTreeSet::from(["claude:nested".parse().unwrap()]);
+                })
+            ),
+            ids(&["nested"])
+        );
+        assert_eq!(
+            matching_ids(
+                &ctx,
+                &with(&|f| {
+                    f.sessions = BTreeSet::from(["claude:main".parse().unwrap()]);
+                    f.branch = Some("feature".into());
+                })
+            ),
+            ids(&[])
+        );
+        assert_eq!(
+            matching_ids(
+                &ctx,
+                &with(&|f| {
+                    f.sessions = BTreeSet::from([
+                        "claude:main".parse().unwrap(),
+                        "claude:nested".parse().unwrap(),
+                    ]);
+                    f.days = Some(30);
+                })
+            ),
+            ids(&["main"])
+        );
+        assert_eq!(
+            matching_ids(
+                &ctx,
+                &with(&|f| {
+                    f.scope = Scope::Subtree;
+                    f.cwd = "/work/app".into();
+                })
+            ),
+            ids(&["main", "nested", "old"])
+        );
+    }
+}
+
+fn iso_day(day: u8) -> String {
+    format!("2026-11-{day:02}T10:00:00Z")
+}
+
+fn timed(text: &str, day: u8) -> serde_json::Value {
+    event("user", text, Some(&iso_day(day)))
+}
+
+fn time_fixture(ctx: &Context) {
+    let sessions: [(&str, Option<&str>, Vec<serde_json::Value>); 6] = [
+        ("early", None, vec![timed("other", 1), timed("needle", 10)]),
+        ("late", None, vec![timed("needle", 5), timed("needle", 15)]),
+        ("mid", None, vec![timed("needle", 3), timed("other", 8)]),
+        ("titled", Some("needle"), vec![timed("other", 2)]),
+        ("undated", None, vec![event("user", "needle", None)]),
+        ("tail", None, vec![timed("other", 6), timed("other", 7)]),
+    ];
+    for (id, title, events) in sessions {
+        claude(ctx, id, title, None, &events);
+    }
+}
+
+fn first_matches(ctx: &Context, sort: Sort) -> Vec<(String, Option<i64>)> {
+    let mut opt = options("needle");
+    opt.sort = sort;
+    search(ctx, &opt, &RefreshOptions::QUERY)
+        .unwrap()
+        .data
+        .unwrap()
+        .results
+        .into_iter()
+        .map(|hit| (hit.session.key.id, hit.first_match_at))
+        .collect()
+}
+
+fn refresh_claude(ctx: &Context) {
+    refresh(ctx, &BTreeSet::from([Agent::Claude]), &RefreshOptions::FULL).unwrap();
+}
+
+#[test]
+fn time_sorts_order_by_activity_and_first_timed_match() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    time_fixture(&ctx);
+    let ids = |sort: Sort| {
+        first_matches(&ctx, sort)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect::<Vec<_>>()
+    };
+    for refresh_first in [false, true] {
+        if refresh_first {
+            refresh_claude(&ctx);
+        }
+        assert_eq!(
+            ids(Sort::Recent),
+            ["late", "early", "mid", "titled", "undated"]
+        );
+        assert_eq!(
+            ids(Sort::LeastRecent),
+            ["titled", "mid", "early", "late", "undated"]
+        );
+        assert_eq!(
+            ids(Sort::Oldest),
+            ["early", "titled", "mid", "late", "undated"]
+        );
+        assert_eq!(
+            first_matches(&ctx, Sort::FirstMatch),
+            [
+                ("mid".into(), Some(ts(&iso_day(3)))),
+                ("late".into(), Some(ts(&iso_day(5)))),
+                ("early".into(), Some(ts(&iso_day(10)))),
+                ("titled".into(), None),
+                ("undated".into(), None),
+            ]
+        );
+    }
+}
+
+#[test]
+fn first_match_merges_appended_entries_with_indexed_matches() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    time_fixture(&ctx);
+    refresh_claude(&ctx);
+    let append = |id: &str, day: u8| {
+        let path = ctx
+            .roots
+            .claude_projects
+            .join(format!("project/{id}.jsonl"));
+        let mut text = fs::read_to_string(&path).unwrap();
+        text.push_str(&(timed("needle", day).to_string() + "\n"));
+        fs::write(path, text).unwrap();
+    };
+    append("tail", 4);
+    append("mid", 20);
+    assert_eq!(
+        first_matches(&ctx, Sort::FirstMatch)[..2],
+        [
+            ("mid".into(), Some(ts(&iso_day(3)))),
+            ("tail".into(), Some(ts(&iso_day(4)))),
+        ]
+    );
+}
+
+#[test]
+fn sessions_list_takes_the_subtree_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    filter_fixture(&ctx);
+    let mut filter = filter(Agent::Claude);
+    filter.scope = Scope::Subtree;
+    filter.cwd = "/work/app/crates".into();
+    let listed: Vec<_> = sessions(&ctx, &filter, &RefreshOptions::FULL)
+        .unwrap()
+        .data
+        .unwrap()
+        .into_iter()
+        .map(|session| session.key.id)
+        .collect();
+    assert_eq!(listed, ["nested"]);
+}
+
+#[test]
+fn first_match_counts_only_selected_kinds() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    claude(
+        &ctx,
+        "mixed",
+        None,
+        None,
+        &[
+            timed("needle", 3),
+            json!({"type":"user","timestamp":iso_day(7),"message":{"content":[{"type":"tool_result","content":"needle"}]}}),
+        ],
+    );
+    let mut opt = options("needle");
+    opt.sort = Sort::FirstMatch;
+    opt.filter.kinds = BTreeSet::from([Kind::Tool]);
+    for refresh_first in [false, true] {
+        if refresh_first {
+            refresh_claude(&ctx);
+        }
+        let times: Vec<_> = search(&ctx, &opt, &RefreshOptions::QUERY)
+            .unwrap()
+            .data
+            .unwrap()
+            .results
+            .into_iter()
+            .map(|hit| hit.first_match_at)
+            .collect();
+        assert_eq!(times, [Some(ts(&iso_day(7)))], "refreshed: {refresh_first}");
+    }
 }

@@ -18,8 +18,9 @@ receive a `Context` and explicit options. Refreshes take `RefreshOptions`: a mod
 that receives `RefreshEvent`s (waiting, rebuild progress, ingest progress). The library writes
 nothing to stderr; the CLI renders those events. The CLI resolves `--agent` values, including
 `current` from `AGENT_HARNESS`, into the `Filter`'s agent set; an empty set means every agent in
-`Agent::ALL`, the one list the library and CLI derive their agent sets and names from. The removed
-0.1.0 agent flags are recognised only from clap's own unknown-argument error, so option values and
+`Agent::ALL`, the one list the library and CLI derive their agent sets and names from. With
+`--session` and no `--agent`, the CLI fills the agent set from the refs instead. The removed 0.1.0
+agent flags are recognised only from clap's own unknown-argument error, so option values and
 `--help` keep clap's normal handling. Library callers choose `CaseMode::Smart`, `Sensitive` or
 `Insensitive` in `SearchOptions`; the CLI's case flags map onto it, and the library resolves smart
 case before choosing candidates. The Rust library is an implementation seam; the external
@@ -335,15 +336,17 @@ in-scope session keys (FTS rowids ∪ NUL documents, kind filter applied) withou
 regexes and other unprefiltered queries scan every in-scope session instead. Each session is then
 hydrated on its own with visibility and kinds re-applied, native titles preserved and text read only
 for accepted documents: candidate ids are fetched by rowid seek, a scan walks the session index in
-entry order with no sort. `--sort recent` walks sessions newest first (missing `updated_at` counts
-as 0, ties ordered by score, agent, id), emits each session once its tie group is complete and stops
-after `--max-results`; `--sort score` keeps a bounded top-N and emits it at the end. Sessions
-sharing an activity timestamp must all be scored before the first hit in that group can be emitted.
-`search_each` streams hits to a callback that returns `ControlFlow`; after `Break` the returned
-result holds exactly the hits delivered, including the one that broke, and `search` is `search_each`
-with a callback that always continues. Read pages stream entries but must visit the complete
-rendered session to calculate `total_chars`. Timeline selects event metadata only, retaining
-in-window events and missing-timestamp counts without loading entry text. See
+entry order with no sort. `--sort recent`, `least-recent` and `oldest` walk sessions by `updated_at`
+newest or oldest first or by `started_at` oldest first (sessions without that time last, ties
+ordered by score, agent, id), emit each session once its tie group is complete and stop after
+`--max-results`; `--sort score` and `first-match` keep a bounded top-N and emit it at the end. A
+hit's first-match time is the earliest timestamp of a matching entry, from the indexed prefix and
+the live tail alike. Sessions sharing a walk timestamp must all be scored before the first hit in
+that group can be emitted. `search_each` streams hits to a callback that returns `ControlFlow`;
+after `Break` the returned result holds exactly the hits delivered, including the one that broke,
+and `search` is `search_each` with a callback that always continues. Read pages stream entries but
+must visit the complete rendered session to calculate `total_chars`. Timeline selects event metadata
+only, retaining in-window events and missing-timestamp counts without loading entry text. See
 [performance](performance.md) for measured costs.
 
 ## Private SQLite snapshots

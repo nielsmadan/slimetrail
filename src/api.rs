@@ -1,7 +1,7 @@
 use crate::{
-    Agent, Context, Diagnostic, Entry, Envelope, Error, Filter, IndexStats, ReadOptions, ReadPage,
-    RefreshOptions, Result, Scope, SearchHit, SearchHitWithSnippets, SearchOptions, SearchResult,
-    SearchResultWithSnippets, Session, SessionKey, TimelineOptions, TimelineResult,
+    Agent, Archived, Context, Diagnostic, Entry, Envelope, Error, Filter, IndexStats, ReadOptions,
+    ReadPage, RefreshOptions, Result, Scope, SearchHit, SearchHitWithSnippets, SearchOptions,
+    SearchResult, SearchResultWithSnippets, Session, SessionKey, TimelineOptions, TimelineResult,
     index::{
         COVERAGE_REBUILD_PENDING, IndexSession, REFRESH_IN_PROGRESS, Refreshed,
         estimate::INDEX_REQUIRED,
@@ -154,6 +154,7 @@ fn siblings_hint(
 ) -> Option<Diagnostic> {
     let applies = count == 0
         && filter.scope == Scope::Siblings
+        && filter.sessions.is_empty()
         && effective_app(filter).is_none()
         && !diagnostics
             .iter()
@@ -272,6 +273,22 @@ pub(crate) fn accepts(ctx: &Context, filter: &Filter, session: &Session) -> bool
             return false;
         }
     }
+    let archived = match filter.archived {
+        Archived::Include => true,
+        Archived::Only => session.archived,
+        Archived::Exclude => !session.archived,
+    };
+    if !archived {
+        return false;
+    }
+    if let Some(branch) = &filter.branch
+        && session.branch.as_ref() != Some(branch)
+    {
+        return false;
+    }
+    if !filter.sessions.is_empty() {
+        return filter.sessions.contains(&session.key);
+    }
     let app = effective_app(filter);
     let Some(cwd) = session.cwd.as_ref().filter(|s| !s.as_os_str().is_empty()) else {
         return filter.scope == Scope::All && app.is_none();
@@ -287,6 +304,7 @@ pub(crate) fn accepts(ctx: &Context, filter: &Filter, session: &Session) -> bool
     match filter.scope {
         Scope::All => true,
         Scope::Current => actual == target,
+        Scope::Subtree => actual.starts_with(&target),
         Scope::Siblings => actual == target || actual.parent() == target.parent(),
     }
 }
@@ -326,12 +344,8 @@ mod tests {
     fn siblings_hint_is_left_out_while_sessions_are_known_to_be_missing() {
         let ctx = crate::testing::context(Path::new("/work/app"));
         let filter = Filter {
-            agents: BTreeSet::new(),
             cwd: "/work/app".into(),
-            scope: Scope::Siblings,
-            app: None,
-            days: None,
-            kinds: BTreeSet::new(),
+            ..Filter::default()
         };
         let with = |code: &str| {
             let diagnostic = Diagnostic {

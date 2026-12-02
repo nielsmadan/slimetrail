@@ -66,22 +66,36 @@ the empty string counts only its non-empty matches.
 | --- | --- |
 | `--scope siblings` | Default. Sessions whose working directory is the target directory or shares its parent. |
 | `--scope current` | Sessions whose working directory is the target directory. |
+| `--scope subtree` | Sessions whose working directory is the target directory or anywhere below it. |
 | `--scope all` | Every session, including those with an unknown working directory. |
 | `--cwd PATH` | Use PATH as the target directory instead of the current one; `~` is expanded. |
 | `--app TEXT` | Sessions whose working directory contains TEXT, ignoring case. Overrides `--scope`. |
 | `--days N` | Sessions whose source changed in the last N days. |
 | `--kind message,tool,meta` | Only search these entry kinds; default `all`. |
 | `--agent NAME[,NAME…]` | Only these agents; see [choose agents](getting-started.md#choose-agents). |
+| `--session REF[,REF…]` | Only these sessions (`agent:id`), comma-separated or repeated. |
+| `--branch NAME` | Sessions the agent recorded on this git branch. |
+| `--archived include\|only\|exclude` | Keep archived sessions (default), keep only them, or leave them out. |
 
-Scope compares normalized paths lexically. A stored `~` in a session's directory is not expanded.
+Scope compares normalized paths lexically and by whole path components, so `subtree` from
+`/work/app` covers `/work/app/crates` but not `/work/application`. A stored `~` in a session's
+directory is not expanded.
+
+`--session` ignores `--scope`, `--cwd` and `--app`; `--agent`, `--days`, `--kind`, `--branch` and
+`--archived` still apply. A ref outside `--agent` is a usage error. Without `--agent`, only the
+refs' agents are read. A ref that matches no session gives an empty result, not an error.
+
+`--branch` matches the branch the agent recorded, exactly and case-sensitively. Cursor and Devin
+record no branch, so their sessions never match it. An empty `--branch` is ignored. Archived
+sessions are those read from Codex's archived sessions or the ringleader archive.
 
 `--days` uses **source freshness**, not conversation timestamps: the file's modification time for
 file-backed sessions, and the native update time for database-backed ones. A session you touched
 recently but whose conversation is older still counts.
 
-An empty result in `siblings` scope without `--app` adds a `siblings_scope` note naming the parent
-directory that was searched and suggesting `--scope all`. Use `--scope all` when the conversation
-may have started somewhere else.
+An empty result in `siblings` scope without `--app` or `--session` adds a `siblings_scope` note
+naming the parent directory that was searched and suggesting `--scope all`. Use `--scope all` when
+the conversation may have started somewhere else.
 
 ## Ranking
 
@@ -90,18 +104,28 @@ Results are grouped by session. A session's score sums its non-overlapping occur
 title slimetrail derived from the first prompt is shown but never matched. A native title is
 searched even when `--kind` excludes the rest.
 
-`--sort recent` orders sessions by their last activity, newest first, breaking ties by score.
-`--sort score` orders by score, breaking ties by last conversation timestamp, newest first.
-Remaining ties go by agent and session id. Snippets follow the order of the session, with the title
+| `--sort` | Order |
+| --- | --- |
+| `recent` | Last activity, newest first. |
+| `least-recent` | Last activity, oldest first. |
+| `oldest` | First activity, oldest first. |
+| `first-match` | Time of the session's earliest matching entry, earliest first. |
+| `score` | Score, highest first; ties by last activity, newest first. |
+
+`first-match` uses only entries with a timestamp; a title match or an untimed entry does not set the
+time. In every time order, sessions without the time come last. Ties in a time order go by score,
+and remaining ties by agent and session id. Snippets follow the order of the session, with the title
 first, not the strength of the match.
 
 ## Read the output
 
 Text output prints one block per returned session as soon as its place is final: its `ref`, title
 (when there is one), working directory and last update, the occurrence count and score, and labelled
-snippets. With the default `--sort recent` the newest matching sessions print first and the search
-stops once `--max-results` blocks are out. `--sort score` ranks everything and prints at the end. A
-closing `Returned sessions: N` line counts the sessions printed.
+snippets. Under `--sort oldest` a block also shows when the session started, and under `--sort
+first-match` the time of its first match. `recent`, `least-recent` and `oldest` print each session
+as soon as its place is final and stop once `--max-results` blocks are out. `score` and
+`first-match` rank everything and print at the end. A closing `Returned sessions: N` line counts the
+sessions printed.
 
 An empty search prints `No matches.` A search that could not read every selected source says `search
 incomplete`, including when it found nothing in the sources it could read.
@@ -122,11 +146,10 @@ stderr.
 ## Print only refs
 
 `-l` / `--refs-only` prints only the `ref` (`agent:id`) of each returned session, one per line, in
-result order (newest first unless `--sort score`) and capped by `--max-results`. Nothing else goes
-to stdout: no footer, and nothing at all when there are no matches. Refs are escaped like other text
-output. Diagnostics still go to stderr and the exit code is unchanged. `--max-snippets` and
-`--context` have no effect, and combining `-l` with `--format json` is a usage error, since JSON
-results already include `ref`.
+result order and capped by `--max-results`. Nothing else goes to stdout: no footer, and nothing at
+all when there are no matches. Refs are escaped like other text output. Diagnostics still go to
+stderr and the exit code is unchanged. `--max-snippets` and `--context` have no effect, and
+combining `-l` with `--format json` is a usage error, since JSON results already include `ref`.
 
 ```sh
 slimetrail search -l 'flaky test' --scope all | head -n 1 | xargs -I{} slimetrail read {} --mode log
@@ -154,3 +177,4 @@ instead. Neither changes the exit code.
 | `--sort` | `recent` for text, `score` for JSON |
 | `--kind` | `all` |
 | `--scope` | `siblings` |
+| `--archived` | `include` |

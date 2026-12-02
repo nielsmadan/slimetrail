@@ -71,9 +71,7 @@ fn options() -> SearchOptions {
             agents: BTreeSet::from([Agent::Claude]),
             cwd: "/".into(),
             scope: Scope::All,
-            app: None,
-            days: None,
-            kinds: BTreeSet::new(),
+            ..Filter::default()
         },
         query: "content".into(),
         regex: false,

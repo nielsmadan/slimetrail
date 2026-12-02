@@ -1,4 +1,4 @@
-use slimetrail::{api::SearchSnippet, dto::SearchHitDtoWithSnippets};
+use slimetrail::{Sort, api::SearchSnippet, dto::SearchHitDtoWithSnippets};
 use std::{
     fmt::{self, Write as _},
     io::{self, Write},
@@ -6,16 +6,24 @@ use std::{
 
 pub(super) type Hit = SearchHitDtoWithSnippets<SearchSnippet>;
 
-pub(super) fn hit(out: &mut dyn Write, hit: &Hit, first: bool) -> io::Result<()> {
+pub(super) fn hit(out: &mut dyn Write, hit: &Hit, first: bool, sort: Sort) -> io::Result<()> {
     if !first {
         writeln!(out)?;
     }
     writeln!(out, "Ref: {}", DisplayText(&hit.session.r#ref))?;
+    let ordered_by = match sort {
+        Sort::Oldest => Some(("Started", hit.session.first_ts.as_deref())),
+        Sort::FirstMatch => Some(("First match", hit.first_match_ts.as_deref())),
+        Sort::Score | Sort::Recent | Sort::LeastRecent => None,
+    };
     for (label, value) in [
         ("Title", hit.session.title.as_deref()),
         ("Cwd", hit.session.cwd.as_deref()),
         ("Updated", hit.session.last_ts.as_deref()),
-    ] {
+    ]
+    .into_iter()
+    .chain(ordered_by)
+    {
         if let Some(value) = value.filter(|value| !value.is_empty()) {
             writeln!(out, "{label}: {}", DisplayText(value))?;
         }

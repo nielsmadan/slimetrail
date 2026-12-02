@@ -63,7 +63,8 @@ slimetrail index --agent claude,codex --format json
 
 `slimetrail index` always builds everything selected, whatever the estimate. On a terminal it shows
 progress and says when it is waiting for another process. Start with it on a large first run. It
-refreshes the selected agents without applying `--scope`, `--app`, `--days` or `--kind`.
+refreshes the selected agents without applying `--scope`, `--app`, `--days`, `--kind`, `--branch` or
+`--archived`.
 
 A transcript that only grew is parsed from where the last parse stopped. Query refreshes check a
 sample of the already-indexed part for changes; `slimetrail index` checks all of it, and also

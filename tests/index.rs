@@ -2001,9 +2001,7 @@ fn listed(ctx: &Context, refresh: &RefreshOptions<'_>, agents: &[Agent]) -> Enve
             agents: agents.iter().copied().collect(),
             cwd: ctx.cwd.clone(),
             scope: Scope::All,
-            app: None,
-            days: None,
-            kinds: BTreeSet::new(),
+            ..Filter::default()
         },
         refresh,
     )
@@ -2089,12 +2087,9 @@ fn over_limit_first_build_reports_the_estimate_and_writes_nothing() {
 fn query_options(query: &str) -> SearchOptions {
     SearchOptions {
         filter: Filter {
-            agents: BTreeSet::new(),
             cwd: "/".into(),
             scope: Scope::All,
-            app: None,
-            days: None,
-            kinds: BTreeSet::new(),
+            ..Filter::default()
         },
         query: query.into(),
         regex: false,
@@ -2150,9 +2145,7 @@ fn whole_gate_requires_the_index_when_any_agent_is_over_the_limit() {
             agents: BTreeSet::from([Agent::Claude, Agent::Pi]),
             cwd: ctx.cwd.clone(),
             scope: Scope::All,
-            app: None,
-            days: None,
-            kinds: BTreeSet::new(),
+            ..Filter::default()
         },
         &all_or_nothing(50),
     ) else {
