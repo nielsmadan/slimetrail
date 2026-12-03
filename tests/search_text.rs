@@ -49,7 +49,7 @@ impl Fixture {
         fs::write(path.join(filename), records).unwrap();
     }
 
-    fn command(&self) -> Command {
+    fn slimetrail(&self) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_slimetrail"));
         command
             .env_clear()
@@ -57,8 +57,13 @@ impl Fixture {
             .env("CODEX_HOME", self.0.path().join("codex"))
             .env("TZ", "UTC")
             .arg("--index-dir")
-            .arg(self.0.path().join("index"))
-            .args(["search", "needle", "--agent=codex", "--scope", "all"]);
+            .arg(self.0.path().join("index"));
+        command
+    }
+
+    fn command(&self) -> Command {
+        let mut command = self.slimetrail();
+        command.args(["search", "needle", "--agent=codex", "--scope", "all"]);
         command
     }
 
@@ -338,6 +343,12 @@ fn search_text_refs_and_json_pick_their_default_order_and_honor_sort() {
 fn search_text_refs_on_a_closed_pipe_exit_cleanly_even_when_incomplete() {
     let fixture = Fixture::new();
     fixture.session("sample", None, None, &[("assistant", "needle")]);
+    let indexed = fixture
+        .slimetrail()
+        .args(["index", "--agent=codex"])
+        .output()
+        .unwrap();
+    assert!(indexed.status.success(), "{indexed:?}");
     let incomplete = fixture.run(&["-l", "--agent=claude"], 1);
     let output = fixture.closed_pipe(&["-l", "--agent=claude"]);
     assert_eq!(output.status.code(), Some(0), "{output:?}");
