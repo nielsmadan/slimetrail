@@ -13,8 +13,8 @@
 
 Search every coding agent's session history from one command.
 
-Claude Code, Codex, Cursor, Devin, Droid and Pi each keep their transcripts in their own place and
-their own format. `slimetrail` reads all six stores without changing them, keeps a private
+Claude Code, Codex, Cursor, Devin, Droid, OpenCode and Pi each keep their transcripts in their
+own place and format. `slimetrail` reads all seven stores without changing them, keeps a private
 incremental SQLite index of what it read, and gives you one way to search, read, list and time those
 sessions. Text output is for people; `--format json` is a versioned contract for scripts and other
 tools.

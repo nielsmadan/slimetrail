@@ -58,9 +58,11 @@ uncontrolled variance. [2026-11-16 final synthetic
 run](tests/search-performance/runs/2026-11-16-final-synthetic.md), [2026-11-16 final real
 subset](tests/search-performance/runs/2026-11-16-final-real-subset.md)
 
-A Devin refresh takes a private snapshot of the sessions database and enumerates it even when all
-sessions can be reused. Cursor snapshots a chat database when a dependent chat needs refreshing and
-shares the snapshot within the refresh. Unchanged dependencies allow Cursor to skip snapshotting.
+A Devin or OpenCode refresh takes a private snapshot of the sessions database and enumerates it
+even when all sessions can be reused. The benchmark's warm OpenCode inventory step runs
+`slimetrail index`, so it includes content verification as well as per-session change-key
+aggregation. Cursor snapshots a chat database when a dependent chat needs refreshing and shares
+the snapshot within the refresh. Unchanged dependencies allow Cursor to skip snapshotting.
 
 A changed plain Claude, Codex, Droid or Pi transcript that only grew parses just its new tail. A
 query refresh first hashes at most 3 MiB of the already-indexed prefix (its first 1 MiB chunk and
@@ -90,19 +92,21 @@ measurements](tests/search-performance/runs/2026-11-24-per-agent-real.md)
 
 Before a synchronous query refreshes, it estimates each selected agent's pending work, and a size
 gate decides which agents build inline. A full parse counts each source dependency's file size. For
-shared files such as Devin and Cursor databases, the estimate divides the bytes across the sessions
-that use them. An appended transcript counts its new tail and the prefix chunks it hashes (at most 3
-MiB for a query, the whole prefix for `slimetrail index`). Estimated time divides parsed bytes by
-the agent's rate for the coverage and adds 2 ms per session. Hashing adds the checked bytes divided
-by 1,000,000 bytes/ms. The gate uses the projection for the index's coverage. Log size in
+shared files such as Devin, OpenCode and Cursor databases, the estimate divides the bytes across
+the sessions that use them. An appended transcript counts its new tail and the prefix chunks it
+hashes (at most 3 MiB for a query, the whole prefix for `slimetrail index`). Estimated time divides
+parsed bytes by the agent's rate for the coverage and adds 2 ms per session. Hashing adds the
+checked bytes divided by 1,000,000 bytes/ms. The gate uses the projection for the index's coverage.
+Log size in
 `index_required` and the prompt count only bytes still to be parsed, so an appended transcript
 contributes its tail. Projected index size multiplies those bytes by the agent's index-to-source
 ratio. The estimates describe a refresh at the index's current coverage. [JSON
 output](user/json.md#partial-results)
 
-The default rates and ratios come from the [per-agent real
-run](tests/search-performance/runs/2026-11-24-per-agent-real.md) (one corpus, Apple M1 Max) and live
-in `src/index/estimate.rs`. They range from 4,500 bytes/ms (Codex, full) to 238,000 bytes/ms
+The default rates and ratios in `src/index/estimate.rs` come from the [2026-11-24 per-agent
+run](tests/search-performance/runs/2026-11-24-per-agent-real.md) and, for OpenCode, the [2026-12-02
+OpenCode 2.x run](tests/search-performance/runs/2026-12-02-opencode-per-agent-real.md), both on one
+Apple M1 Max. Rates range from 4,500 bytes/ms (Codex, full) to 238,000 bytes/ms
 (Cursor). After each agent's refresh, the index adds the bytes its successful source ingests parsed
 (excluding hashed prefixes, but the whole transcript when a rejected append resume fell back to a
 full parse) and the summed wall time of those ingests (parse and write, less the estimated prefix

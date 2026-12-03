@@ -5,7 +5,8 @@ use serde_json::{Value, json};
 use slimetrail::{
     index::{self, IndexSession},
     sources::{
-        CachedSource, Discovery, DiscoveryCache, ParsedSession, RawSession, Source, source_for,
+        CachedSource, Discovery, DiscoveryCache, ParsedSession, RawSession, Source, SourceState,
+        source_for,
     },
     *,
 };
@@ -803,4 +804,85 @@ fn devin_minimal_schema_without_head_timestamps_or_unique_indexes_works() {
         texts(&index, "main/agent1").last().unwrap(),
         "child follow-up"
     );
+}
+
+#[test]
+fn devin_fingerprint_and_content_hash_encoding_is_pinned() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    fs::create_dir_all(ctx.roots.devin_sessions_db.parent().unwrap()).unwrap();
+    let connection = Connection::open(&ctx.roots.devin_sessions_db).unwrap();
+    connection
+        .execute_batch(
+            "PRAGMA journal_mode=WAL;
+            CREATE TABLE sessions(id, working_directory, title, created_at, last_activity_at, main_chain_id, hidden);
+            CREATE TABLE message_nodes(row_id INTEGER PRIMARY KEY, session_id, node_id, parent_node_id, chat_message, created_at, metadata);
+            CREATE TABLE subagent_heads(session_id, agent_id, chain_node_id, updated_at, PRIMARY KEY(session_id, agent_id)) WITHOUT ROWID;",
+        )
+        .unwrap();
+    let chat = json!({"role":"user","content":"needle","metadata":{"is_user_input":true,"telemetry":{"source":"user"}}});
+    connection
+        .execute(
+            "INSERT INTO sessions VALUES('main','/fixture/project','Devin title',1786356000,1786356300,1,0)",
+            [],
+        )
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO message_nodes(session_id,node_id,parent_node_id,chat_message,created_at,metadata) VALUES('main',1,NULL,?,1786356060,'{}')",
+            params![chat.to_string()],
+        )
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO subagent_heads VALUES('main','agent1',1,1786356250)",
+            [],
+        )
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO sessions VALUES('types','/fixture/project',x'626c6f62',2.5,1786356400,1,0)",
+            [],
+        )
+        .unwrap();
+    let source = source_for(&ctx, Agent::Devin).unwrap();
+    let found = discover(source.as_ref(), &ctx);
+    let by_id = |id: &str| {
+        found
+            .sessions
+            .iter()
+            .find(|raw| raw.key.id == id)
+            .unwrap_or_else(|| panic!("missing {id}"))
+    };
+    assert_eq!(
+        by_id("main").fingerprint.signature,
+        "36f93b54f02a3bc9a0092f3ed29c61eedb283a3d1b06b0e232b69c4fb435a163"
+    );
+    assert_eq!(
+        by_id("main/agent1").fingerprint.signature,
+        "d9e97dbf11511f80e8c6920ee59736c061b929d0993651ed0909b63ef3cba322"
+    );
+    assert_eq!(
+        by_id("types").fingerprint.signature,
+        "f39b7c4de1f0cf1277fc6865603e6f7919d5167bf161524bf9350d46682814cd"
+    );
+    for (id, sha256) in [
+        (
+            "main",
+            "d11ea1d5173a99fea8ed0a7e47726d3217003b3a8ebe9936df16173e0a4f86f0",
+        ),
+        (
+            "main/agent1",
+            "47ed348d03456f7db0e205fddb51d8591fc8d27e813e95463fc92d02fbcc03e3",
+        ),
+    ] {
+        let (parsed, _) = parse(source.as_ref(), by_id(id));
+        assert_eq!(
+            parsed.state,
+            Some(SourceState::Content {
+                sha256: sha256.into()
+            }),
+            "{id}"
+        );
+    }
 }

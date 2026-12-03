@@ -22,6 +22,14 @@ fn synthetic_roots_never_depend_on_process_environment() {
         roots.devin_sessions_db,
         temp.path().join("data/devin/cli/sessions.db")
     );
+    assert_eq!(
+        roots.opencode_db,
+        temp.path().join("data/opencode/opencode.db")
+    );
+    assert_eq!(
+        roots.opencode_legacy_storage,
+        temp.path().join("data/opencode/storage")
+    );
     assert_eq!(roots.claude_projects, temp.path().join(".claude/projects"));
 }
 
@@ -37,6 +45,7 @@ fn explicit_roots_win_and_archives_keep_agent_home() {
         "DEVIN_SESSIONS_DIR",
         "XDG_CONFIG_HOME",
         "FACTORY_HOME_OVERRIDE",
+        "OPENCODE_DB",
         "PI_SESSIONS_DIR",
         "PI_CODING_AGENT_SESSION_DIR",
         "PI_CODING_AGENT_DIR",
@@ -67,6 +76,11 @@ fn explicit_roots_win_and_archives_keep_agent_home() {
         (
             roots.droid_sessions,
             "/fixture/FACTORY_HOME_OVERRIDE/.factory/sessions",
+        ),
+        (roots.opencode_db, "/fixture/OPENCODE_DB"),
+        (
+            roots.opencode_legacy_storage,
+            "/fixture/XDG_DATA_HOME/opencode/storage",
         ),
         (roots.pi_sessions, "/fixture/PI_SESSIONS_DIR"),
         (
@@ -127,6 +141,7 @@ fn enums_and_exact_references_round_trip() {
         Agent::Cursor,
         Agent::Devin,
         Agent::Droid,
+        Agent::Opencode,
         Agent::Pi,
     ] {
         let key: SessionKey = format!("{agent}:synthetic:child").parse().unwrap();
@@ -199,7 +214,51 @@ fn agent_home_overrides_supply_default_subdirectories() {
         defaults.devin_sessions_db,
         home.join(".local/share/devin/cli/sessions.db")
     );
+    assert_eq!(
+        defaults.opencode_db,
+        home.join(".local/share/opencode/opencode.db")
+    );
+    assert_eq!(
+        defaults.opencode_legacy_storage,
+        home.join(".local/share/opencode/storage")
+    );
     assert_eq!(defaults.pi_sessions, home.join(".pi/agent/sessions"));
+}
+
+#[test]
+fn opencode_db_override_may_be_absolute_or_relative_to_the_data_root() {
+    let home = std::path::Path::new("/fixture/home");
+    for (override_value, xdg, expected) in [
+        (
+            "/fixture/absolute.db",
+            "/fixture/data",
+            "/fixture/absolute.db",
+        ),
+        (
+            "relative.db",
+            "/fixture/data",
+            "/fixture/data/opencode/relative.db",
+        ),
+        (
+            "nested/relative.db",
+            "/fixture/data",
+            "/fixture/data/opencode/nested/relative.db",
+        ),
+        (
+            "relative.db",
+            "",
+            "/fixture/home/.local/share/opencode/relative.db",
+        ),
+    ] {
+        let mut env = BTreeMap::from([("OPENCODE_DB".into(), override_value.into())]);
+        if !xdg.is_empty() {
+            env.insert("XDG_DATA_HOME".into(), xdg.into());
+        }
+        assert_eq!(
+            resolve_roots(home, &env).unwrap().opencode_db,
+            std::path::Path::new(expected)
+        );
+    }
 }
 
 #[test]

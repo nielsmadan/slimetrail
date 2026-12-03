@@ -54,9 +54,12 @@ complete empty result in a wrapper. Pin the consumer's expected protocol version
 the private index schema. Pass `-i` to keep the reference script's always case-insensitive search;
 slimetrail defaults to smart case.
 
-JSON v1 uses six agent names. Update wrappers that pass `--opencode` or `--agent opencode`, use
-`--agent current` with `AGENT_HARNESS=opencode` or pass an `opencode:…` session reference. Each
-invocation exits 2. Argument parsing errors write to stderr before JSON output is available.
+JSON v1 includes `opencode` as an agent value. Consumers should tolerate additions to the agent
+list without a protocol version change. OpenCode is selected by default; callers on machines
+without it should pass `--agent` with their installed agents to avoid `source_unavailable` and
+exit 1. Use `--agent opencode`, `--agent current` with `AGENT_HARNESS=opencode`, or an
+`opencode:…` ref. The pre-0.2.0 `--opencode` flag is still invalid. Argument parsing errors write
+to stderr before JSON output is available.
 
 Use the envelope’s `incomplete` field and the process exit status to decide whether the result
 covers the selected sources. For synchronous index queries, `index_required` identifies agents over

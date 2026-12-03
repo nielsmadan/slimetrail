@@ -14,6 +14,7 @@ pub enum Agent {
     Cursor,
     Devin,
     Droid,
+    Opencode,
     Pi,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, PartialOrd, Ord, Hash)]
@@ -125,9 +126,69 @@ pub struct Roots {
     pub cursor_chats: PathBuf,
     pub devin_sessions_db: PathBuf,
     pub droid_sessions: PathBuf,
+    pub opencode_db: PathBuf,
+    pub opencode_legacy_storage: PathBuf,
     pub pi_sessions: PathBuf,
     pub archive: Option<PathBuf>,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SourceRoot {
+    /// Directory roots are protected as a whole.
+    Directory(PathBuf),
+    /// Codex and Devin file roots keep their pre-existing parent-directory protection.
+    ParentDirectory(PathBuf),
+    /// `OpenCode` protects only the database and SQLite sidecars because `OPENCODE_DB` may point anywhere.
+    FileWithSidecars(PathBuf),
+}
+
+impl SourceRoot {
+    #[cfg(test)]
+    const fn path(&self) -> &PathBuf {
+        match self {
+            Self::Directory(path) | Self::ParentDirectory(path) | Self::FileWithSidecars(path) => {
+                path
+            }
+        }
+    }
+}
+
+impl Roots {
+    pub(crate) fn source_roots(&self) -> Vec<SourceRoot> {
+        let Self {
+            claude_projects,
+            codex_sessions,
+            codex_archived_sessions,
+            codex_session_index,
+            cursor_projects,
+            cursor_chats,
+            devin_sessions_db,
+            droid_sessions,
+            opencode_db,
+            opencode_legacy_storage,
+            pi_sessions,
+            archive,
+        } = self.clone();
+        let mut roots = vec![
+            SourceRoot::Directory(claude_projects),
+            SourceRoot::Directory(codex_sessions),
+            SourceRoot::Directory(codex_archived_sessions),
+            SourceRoot::ParentDirectory(codex_session_index),
+            SourceRoot::Directory(cursor_projects),
+            SourceRoot::Directory(cursor_chats),
+            SourceRoot::ParentDirectory(devin_sessions_db),
+            SourceRoot::Directory(droid_sessions),
+            SourceRoot::FileWithSidecars(opencode_db),
+            SourceRoot::Directory(opencode_legacy_storage),
+            SourceRoot::Directory(pi_sessions),
+        ];
+        if let Some(archive) = archive {
+            roots.push(SourceRoot::Directory(archive));
+        }
+        roots
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct Context {
@@ -384,4 +445,29 @@ pub struct SearchResultWithSnippets<Snippet> {
     pub sort: Sort,
     pub count: usize,
     pub results: Vec<SearchHitWithSnippets<Snippet>>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_roots_cover_every_serialized_root_path() {
+        let home = std::path::Path::new("/fixture/home");
+        let roots = crate::resolve_roots(home, &BTreeMap::new()).unwrap();
+        let serialized = serde_json::to_value(&roots).unwrap();
+        let mut expected = serialized
+            .as_object()
+            .unwrap()
+            .values()
+            .filter_map(|value| value.as_str().map(str::to_owned))
+            .collect::<BTreeSet<_>>();
+        let actual = roots
+            .source_roots()
+            .iter()
+            .map(|root| root.path().to_string_lossy().into_owned())
+            .collect::<BTreeSet<_>>();
+        expected.retain(|path| !path.is_empty());
+        assert_eq!(actual, expected);
+    }
 }

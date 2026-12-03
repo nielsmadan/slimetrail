@@ -1,3 +1,6 @@
+#[allow(dead_code)]
+mod support;
+use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -19,6 +22,16 @@ impl Fixture {
     fn root(&self) -> &Path {
         self.temp.path()
     }
+    fn write_opencode(&self) {
+        let path = self.root().join("data/opencode/opencode.db");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let store = Connection::open(path).unwrap();
+        store
+            .execute_batch(include_str!("fixtures/opencode-schema.sql"))
+            .unwrap();
+        support::opencode_session(&store, "main", "opencode needle");
+    }
+
     fn write(&self, text: &str) {
         let records = [
             json!({"type":"session_meta","payload":{"id":"sample","cwd":self.root().join("work/app"),"git":{"branch":"main"}}}),
@@ -328,8 +341,31 @@ fn agent_current_rejects_a_missing_or_unknown_harness() {
         unknown["diagnostics"][0]["message"]
             .as_str()
             .unwrap()
-            .contains("AGENT_HARNESS must name one of claude, codex, cursor, devin, droid, pi")
+            .contains(
+                "AGENT_HARNESS must name one of claude, codex, cursor, devin, droid, opencode, pi"
+            )
     );
+
+    let config = fixture.root().join("config.toml");
+    let existing = "# Search preference\ncoverage = \"compact\"\n";
+    fs::write(&config, existing).unwrap();
+    let output = fixture
+        .command()
+        .env("AGENT_HARNESS", "vim")
+        .env("SLIMETRAIL_CONFIG", &config)
+        .args([
+            "index",
+            "--agent=current",
+            "--coverage",
+            "full",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(fs::read_to_string(&config).unwrap(), existing);
+    assert!(!fixture.root().join("index").exists());
 }
 
 #[test]
@@ -387,7 +423,9 @@ fn agent_selectors_are_additive_and_all_takes_precedence() {
     );
     assert_eq!(
         all["data"]["agents"],
-        json!(["claude", "codex", "cursor", "devin", "droid", "pi"])
+        json!([
+            "claude", "codex", "cursor", "devin", "droid", "opencode", "pi",
+        ])
     );
     assert_eq!(all["data"]["count"], 2);
     let invalid = fixture.json(&["sessions", "--agent=all", "--agent=current"], 2);
@@ -533,47 +571,41 @@ fn replaced_agent_flags_name_their_replacement() {
 }
 
 #[test]
-fn removed_opencode_selectors_fail_before_writing_config_or_index() {
+fn opencode_selectors_current_and_exact_refs_are_accepted() {
     let fixture = Fixture::new();
-    for (args, message) in [
-        (["sessions", "--opencode"], "unexpected argument"),
-        (["sessions", "--agent=opencode"], "invalid value 'opencode'"),
-        (["read", "opencode:sample"], "unknown agent"),
-        (["entries", "opencode:sample"], "unknown agent"),
-    ] {
-        let output = fixture.run(&args);
-        assert_eq!(output.status.code(), Some(2));
-        let stderr = String::from_utf8(output.stderr).unwrap();
-        assert!(stderr.contains(message), "{stderr}");
-    }
-    let config = fixture.root().join("config.toml");
-    let existing = "# Search preference\ncoverage = \"compact\"\n";
-    fs::write(&config, existing).unwrap();
-    let output = fixture
+    fixture.write_opencode();
+    let sessions = fixture.json(&["sessions", "--agent", "opencode", "--scope", "all"], 0);
+    assert_eq!(sessions["data"]["sessions"][0]["ref"], "opencode:main");
+    let read = fixture.json(&["read", "opencode:main"], 0);
+    assert_eq!(read["data"]["ref"], "opencode:main");
+    assert!(
+        read["data"]["body"]
+            .as_str()
+            .unwrap()
+            .contains("opencode needle")
+    );
+    let entries = fixture.json(&["entries", "opencode:main"], 0);
+    assert_eq!(entries["data"]["entries"][0]["text"], "opencode needle");
+    let current = fixture
         .command()
         .env("AGENT_HARNESS", "opencode")
-        .env("SLIMETRAIL_CONFIG", &config)
-        .args([
-            "index",
-            "--agent=current",
-            "--coverage",
-            "full",
-            "--format",
-            "json",
-        ])
+        .args(["--format", "json", "index", "--agent=current"])
         .output()
         .unwrap();
-    assert_eq!(output.status.code(), Some(2));
-    let envelope: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(envelope["version"], 1);
-    assert_eq!(envelope["data"], Value::Null);
-    assert_eq!(envelope["diagnostics"][0]["code"], "fatal");
     assert_eq!(
-        envelope["diagnostics"][0]["message"],
-        "invalid argument: AGENT_HARNESS must name one of claude, codex, cursor, devin, droid, pi"
+        current.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&current.stderr)
     );
-    assert_eq!(fs::read_to_string(config).unwrap(), existing);
-    assert!(!fixture.root().join("index").exists());
+    let envelope: Value = serde_json::from_slice(&current.stdout).unwrap();
+    assert_eq!(envelope["incomplete"], false);
+    assert_eq!(envelope["data"]["discovered"], 1);
+    assert_eq!(
+        envelope["data"]["reused"].as_u64().unwrap()
+            + envelope["data"]["reparsed"].as_u64().unwrap(),
+        1
+    );
 }
 
 #[test]

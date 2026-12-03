@@ -9,7 +9,7 @@
 - [Live search and background maintenance](#live-search-and-background-maintenance)
 - [Search execution](#search-execution)
 - [Private SQLite snapshots](#private-sqlite-snapshots)
-- [Devin change keys](#devin-change-keys)
+- [Database change keys](#database-change-keys)
 - [Security boundary](#security-boundary)
 
 The CLI captures environment, current directory, clock and IANA time zone once. Core functions
@@ -98,10 +98,10 @@ attributed.
 
 The index fingerprints file dependencies using device, inode, size, nanosecond mtime and ctime,
 including companion-file presence. Droid settings, Cursor metadata and database sidecars
-participate. Devin's fingerprint is a per-session change key, not file metadata. Codex title records
-are parsed once per observed title-file fingerprint into a shared immutable final-title map; later
-records, including empty titles, win. A Codex session's fingerprint covers its own transcript plus a
-hash of only its own final title from that map (a separate `title_mark` field), not the title file's
+participate. Devin and OpenCode use per-session change keys, not file metadata. Codex title
+records are parsed once per observed title-file fingerprint into a shared immutable final-title
+map; later records, including empty titles, win. A Codex session's fingerprint covers its own
+transcript and a hash of only its own final title (a separate `title_mark` field), not the title file's
 stat, so a new thread appended to `session_index.jsonl` leaves every other Codex session reusable,
 and a rename invalidates only the renamed session. A title file that cannot be read is read once
 more; if that also fails, each session keeps the title hash from its cached fingerprint (sessions
@@ -222,7 +222,7 @@ Source modules receive cache metadata and never open the index.
 
 ## Index storage and search
 
-The current file is `index-v5.sqlite3`, created with `auto_vacuum=INCREMENTAL` before any table and
+The current file is `index-v6.sqlite3`, created with `auto_vacuum=INCREMENTAL` before any table and
 kept in WAL mode, so the `-wal` and `-shm` sidecars sit beside it. Every connection uses
 `synchronous=NORMAL` (corruption-safe in WAL, and the index is disposable), `foreign_keys=ON`,
 `secure_delete=FAST`, a 64 MiB `journal_size_limit` and a 30 s busy timeout. `secure_delete=FAST`
@@ -230,15 +230,13 @@ zeroes deleted content on the b-tree pages it occupied when that costs no extra 
 refresh that writes ends with `PRAGMA incremental_vacuum`, which removes free pages from the file,
 so deleted transcript text does not linger in the database file's free pages. Schema, parser and
 search normalization changes can require a new index version. The index version is independent of
-JSON protocol version 1. With OpenCode support removed, v4 started with a fresh cache for the six
-supported agent stores; v5 changes the folded search text and rebuilds again. A coverage rebuild
-decodes persisted session metadata to recreate title documents. Any OpenCode metadata carried over
-from v3 would fail that decode.
+JSON protocol version 1. Version 6 rebuilds the cache because the OpenCode roots change every
+namespace. A coverage rebuild decodes persisted session metadata to recreate title documents.
 
 Within a version, `PRAGMA application_id` marks the table layout. An index with the current version
 and an older layout is deleted at open and rebuilt once the process acquires the exclusive lifecycle
 lock. Commands fail with exit 2 if that layout is still present when they try to read it. The
-non-versioned `lifecycle.lock` covers all versions. Slimetrail keeps an older index until v5 holds a
+non-versioned `lifecycle.lock` covers all versions. Slimetrail keeps an older index until v6 holds a
 visible published session and a later open acquires the exclusive lock. Pruning removes only exact
 recognized older index filenames, with sidecars removed before their database. Newer versions are
 preserved.
@@ -376,11 +374,11 @@ attempting potentially unsafe recovery, including recovery involving original ma
 This is metadata-validated quiescence, not an atomic OS snapshot or protection against adversarial
 metadata forgery. A continuously changing source can remain unavailable.
 
-## Devin change keys
+## Database change keys
 
-Devin snapshots its database and enumerates its inventory even on an otherwise unchanged refresh,
-then reuses unchanged entries. Cached sessions alone cannot prove complete inventory. A future
-shortcut requires a persisted completeness proof.
+Devin and OpenCode snapshot their databases and enumerate their sessions even on an otherwise
+unchanged refresh, then reuse unchanged entries. Cached sessions alone cannot prove that the
+inventory is complete.
 
 Devin discovery reads a per-session change key from the snapshot in one pass. The key includes the
 session's `message_nodes` row count, maximum `node_id` and maximum `rowid`, plus its `sessions` row
@@ -393,6 +391,13 @@ the `sessions` row and, for a child, its head row. Query refreshes trust the cha
 index` additionally recomputes the content hash of every session it would otherwise reuse and
 reparses any whose hash differs, so an in-place edit that leaves the change key unchanged is picked
 up only by `slimetrail index`.
+
+OpenCode's per-session key covers the fields the reader uses from `session_v2` (including
+`revert`, `title` and `time_updated`), the `session_message` row count, maximum `seq`, maximum
+`rowid` and maximum `time_updated`, and the `session_part` row count, maximum `rowid` and maximum
+`time_updated`. Parts can be deleted and reinserted or updated in place, and some edits do not
+change the session's `time_updated`. Each parse stores a content hash of the session, message and
+part rows it reads. `slimetrail index` recomputes that hash for sessions it would otherwise reuse.
 
 ## Security boundary
 

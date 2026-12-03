@@ -263,7 +263,7 @@ fn claude_cursor_children_excluded_while_other_agent_children_remain() {
         .unwrap()
         .data
         .unwrap();
-    assert_eq!(result.sessions.len(), 6);
+    assert_eq!(result.sessions.len(), 7);
     let codex = result
         .sessions
         .iter()

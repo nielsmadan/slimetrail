@@ -5,8 +5,8 @@ This file is the canonical coding-agent guidance for Slimetrail.
 ## Project
 
 Slimetrail is a Rust CLI, `slimetrail`, that reads local coding-agent session stores (Claude Code,
-Codex, Cursor, Devin, Droid, Pi) without modifying them, normalizes them into a private incremental
-SQLite index, and searches, reads, lists and summarizes them. Its external contract is the
+Codex, Cursor, Devin, Droid, OpenCode, Pi) without modifying them, normalizes them into a private
+incremental SQLite index, and searches, reads, lists and summarizes them. Its external contract is the
 [version-1 JSON protocol](docs/user/json.md) plus exit codes; the Rust library has no stability
 promise ([ADR 0002](docs/decisions/0002-rust-cli-with-versioned-json.md)).
 

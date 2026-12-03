@@ -1,7 +1,8 @@
 use super::{
     Source,
-    jsonl::{ArchiveKind, archive_kind, content_entries, diagnostic, fingerprint, records, string},
+    jsonl::{ArchiveKind, archive_kind, content_entries, records},
     sqlite,
+    value::{diagnostic, fingerprint, string},
 };
 use crate::{
     Agent, Context, Diagnostic, Discovery, DiscoveryCache, Entry, Error, Fingerprint,

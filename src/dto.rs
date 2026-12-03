@@ -100,12 +100,13 @@ impl SessionKey {
 }
 
 impl Agent {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Claude,
         Self::Codex,
         Self::Cursor,
         Self::Devin,
         Self::Droid,
+        Self::Opencode,
         Self::Pi,
     ];
 
@@ -116,6 +117,7 @@ impl Agent {
             Self::Cursor => "cursor",
             Self::Devin => "devin",
             Self::Droid => "droid",
+            Self::Opencode => "opencode",
             Self::Pi => "pi",
         }
     }

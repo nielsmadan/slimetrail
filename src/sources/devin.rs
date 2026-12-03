@@ -1,13 +1,12 @@
 use super::{
-    Source,
-    jsonl::{diagnostic, flatten, string},
-    sqlite,
+    Source, sqlite,
+    value::{diagnostic, flatten, string},
 };
 use crate::{
-    Agent, Context, Discovery, DiscoveryCache, Entry, Fingerprint, Kind, ParsedSession, RawSession,
-    Result, Searchable, Session, SessionKey, SourceState, Timestamp, TitleOrigin, hex::hex,
+    Agent, Context, Discovery, DiscoveryCache, Entry, Kind, ParsedSession, RawSession, Result,
+    Searchable, Session, SessionKey, SourceState, Timestamp, TitleOrigin, hex::hex,
 };
-use rusqlite::{Connection, Row, types::ValueRef};
+use rusqlite::{Connection, Row};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -22,20 +21,7 @@ pub struct Devin {
 
 impl Devin {
     fn snapshot_for(&self, raw: &RawSession) -> Result<Arc<crate::PrivateSnapshot>> {
-        Ok(match &raw.snapshot {
-            Some(snapshot) => Arc::clone(snapshot),
-            None => {
-                sqlite::snapshot_at(
-                    raw.dependencies.first().ok_or_else(|| {
-                        crate::Error::InvalidArgument(
-                            "Devin source has no database dependency".into(),
-                        )
-                    })?,
-                    self.staging.as_deref(),
-                )?
-                .0
-            }
-        })
+        sqlite::snapshot_for(raw, self.staging.as_deref(), "Devin")
     }
 
     pub const fn new(_: &Context) -> Self {
@@ -64,44 +50,24 @@ struct Header {
     main_chain_id: Option<i64>,
 }
 
-fn columns(connection: &Connection, table: &str) -> Result<BTreeSet<String>> {
-    Ok(connection
-        .prepare(&format!("PRAGMA table_info({table})"))?
-        .query_map([], |row| row.get(1))?
-        .collect::<std::result::Result<_, _>>()?)
-}
-
-fn optional(columns: &BTreeSet<String>, name: &str) -> String {
-    if columns.contains(name) {
-        name.into()
-    } else {
-        "NULL".into()
-    }
-}
-
-fn require(columns: &BTreeSet<String>, names: &[&str]) -> Result<()> {
-    if names.iter().all(|name| columns.contains(*name)) {
-        Ok(())
-    } else {
-        Err(crate::Error::InvalidArgument(
-            "Devin sessions database has an unsupported schema".into(),
-        ))
-    }
-}
-
 fn session_query(connection: &Connection) -> Result<String> {
-    let session = columns(connection, "sessions")?;
-    require(&session, &["id", "main_chain_id"])?;
-    require(
-        &columns(connection, "message_nodes")?,
+    let session = sqlite::columns(connection, "sessions")?;
+    sqlite::require(
+        &session,
+        &["id", "main_chain_id"],
+        "Devin sessions database",
+    )?;
+    sqlite::require(
+        &sqlite::columns(connection, "message_nodes")?,
         &["session_id", "node_id", "parent_node_id", "chat_message"],
+        "Devin sessions database",
     )?;
     Ok(format!(
         "SELECT id, {}, {}, {}, {}, main_chain_id FROM sessions",
-        optional(&session, "title"),
-        optional(&session, "working_directory"),
-        optional(&session, "created_at"),
-        optional(&session, "last_activity_at"),
+        sqlite::optional(&session, "title"),
+        sqlite::optional(&session, "working_directory"),
+        sqlite::optional(&session, "created_at"),
+        sqlite::optional(&session, "last_activity_at"),
     ))
 }
 
@@ -115,7 +81,7 @@ impl Queries {
     fn new(connection: &Connection) -> Result<Self> {
         Ok(Self {
             sessions: session_query(connection)?,
-            heads: columns(connection, "subagent_heads")?,
+            heads: sqlite::columns(connection, "subagent_heads")?,
             nodes: node_select(connection)?,
         })
     }
@@ -127,7 +93,7 @@ impl Queries {
     fn head(&self) -> String {
         format!(
             "SELECT chain_node_id, {} FROM subagent_heads WHERE session_id=? AND agent_id=?",
-            optional(&self.heads, "updated_at"),
+            sqlite::optional(&self.heads, "updated_at"),
         )
     }
 
@@ -150,49 +116,16 @@ fn subagent_heads(
     Ok(connection
         .prepare(&format!(
             "SELECT session_id, agent_id, chain_node_id, {} FROM subagent_heads ORDER BY session_id, agent_id",
-            optional(heads, "updated_at"),
+            sqlite::optional(heads, "updated_at"),
         ))?
         .query_map([], |row| {
             Ok((
                 row.get(0)?,
                 row.get(1)?,
-                json!([key_value(row.get_ref(2)?), key_value(row.get_ref(3)?)]),
+                json!([sqlite::key_value(row.get_ref(2)?), sqlite::key_value(row.get_ref(3)?)]),
             ))
         })?
         .collect::<std::result::Result<_, _>>()?)
-}
-
-fn key_value(value: ValueRef<'_>) -> Value {
-    match value {
-        ValueRef::Null => Value::Null,
-        ValueRef::Integer(number) => number.into(),
-        ValueRef::Real(number) => {
-            serde_json::Number::from_f64(number).map_or(Value::Null, Value::Number)
-        }
-        ValueRef::Text(text) => String::from_utf8_lossy(text).into(),
-        ValueRef::Blob(blob) => json!({ "blob": hex(Sha256::digest(blob)) }),
-    }
-}
-
-fn aggregates(connection: &Connection) -> Result<BTreeMap<String, Value>> {
-    let mut statement = connection.prepare(
-        "SELECT session_id, count(*), max(node_id), max(rowid) FROM message_nodes GROUP BY session_id",
-    )?;
-    let mut rows = statement.query([])?;
-    let mut found = BTreeMap::new();
-    while let Some(row) = rows.next()? {
-        if let ValueRef::Text(session) = row.get_ref(0)? {
-            found.insert(
-                String::from_utf8_lossy(session).into_owned(),
-                json!([
-                    key_value(row.get_ref(1)?),
-                    key_value(row.get_ref(2)?),
-                    key_value(row.get_ref(3)?),
-                ]),
-            );
-        }
-    }
-    Ok(found)
 }
 
 #[derive(Default)]
@@ -201,40 +134,13 @@ struct Content {
     nodes: Sha256,
 }
 
-fn hash_row(hasher: &mut Sha256, tag: u8, row: &Row<'_>, count: usize) -> Result<()> {
-    hasher.update([tag]);
-    for column in 0..count {
-        match row.get_ref(column)? {
-            ValueRef::Null => hasher.update([0]),
-            ValueRef::Integer(number) => {
-                hasher.update([1]);
-                hasher.update(number.to_le_bytes());
-            }
-            ValueRef::Real(number) => {
-                hasher.update([2]);
-                hasher.update(number.to_bits().to_le_bytes());
-            }
-            ValueRef::Text(bytes) => hash_bytes(hasher, 3, bytes),
-            ValueRef::Blob(bytes) => hash_bytes(hasher, 4, bytes),
-        }
-    }
-    Ok(())
-}
-
 fn hash_node(hasher: &mut Sha256, row: &Row<'_>) -> Result<()> {
-    hash_row(hasher, b'n', row, row.as_ref().column_count() - 1)
-}
-
-fn hash_bytes(hasher: &mut Sha256, tag: u8, bytes: &[u8]) {
-    hasher.update([tag]);
-    hasher.update((bytes.len() as u64).to_le_bytes());
-    hasher.update(bytes);
+    sqlite::hash_row(hasher, b'n', row, row.as_ref().column_count() - 1)
 }
 
 impl Content {
     fn row(&mut self, tag: u8, row: &Row<'_>) -> Result<()> {
-        let count = row.as_ref().column_count();
-        hash_row(&mut self.front, tag, row, count)
+        sqlite::hash_full_row(&mut self.front, tag, row)
     }
 
     fn finish(self) -> SourceState {
@@ -256,11 +162,11 @@ fn split(id: &str) -> (&str, Option<&str>) {
 }
 
 fn node_select(connection: &Connection) -> Result<String> {
-    let node_columns = columns(connection, "message_nodes")?;
+    let node_columns = sqlite::columns(connection, "message_nodes")?;
     Ok(format!(
         "SELECT node_id, parent_node_id, chat_message, {}, {}, session_id FROM message_nodes",
-        optional(&node_columns, "metadata"),
-        optional(&node_columns, "created_at"),
+        sqlite::optional(&node_columns, "metadata"),
+        sqlite::optional(&node_columns, "created_at"),
     ))
 }
 
@@ -314,10 +220,6 @@ fn content(
     Ok(content.finish_with(&nodes))
 }
 
-fn source_name(path: &Path, id: &str) -> String {
-    format!("{}#session={id}", path.to_string_lossy())
-}
-
 fn discovery(
     ctx: &Context,
     previous: &DiscoveryCache,
@@ -332,19 +234,17 @@ fn discovery(
     let rows = transaction
         .prepare(&queries.sessions)?
         .query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                (1..=5)
-                    .map(|column| row.get_ref(column).map(key_value))
-                    .collect::<std::result::Result<Vec<_>, _>>()?,
-            ))
+            Ok((row.get::<_, String>(0)?, sqlite::row_values(row)?))
         })?
         .collect::<std::result::Result<Vec<(String, Vec<Value>)>, _>>()?;
     let mut by_id = BTreeMap::new();
     for (id, row) in &rows {
         by_id.entry(id.as_str()).or_insert(row);
     }
-    let nodes = aggregates(&transaction)?;
+    let nodes = sqlite::aggregates(
+        &transaction,
+        "SELECT session_id, count(*), max(node_id), max(rowid) FROM message_nodes GROUP BY session_id",
+    )?;
     let aggregate = |id: &str| nodes.get(id).cloned().unwrap_or(Value::Null);
     let parents = rows
         .iter()
@@ -367,27 +267,24 @@ fn discovery(
                     "Devin session has no identity".into(),
                 ));
             }
-            let fingerprint = Fingerprint {
-                signature: hex(Sha256::digest(serde_json::to_string(&key)?)),
-                title_mark: None,
-            };
+            let fingerprint = sqlite::change_fingerprint(&key)?;
             Ok((id, fingerprint))
         })
         .collect::<Result<Vec<_>>>()?;
-    let cached = |id: &str, fingerprint: &Fingerprint| {
-        previous
-            .by_source
-            .get(&source_name(path, id))
-            .filter(|cached| {
-                cached.key.agent == Agent::Devin
-                    && cached.key.id == id
-                    && cached.dependencies == dependencies
-                    && cached.fingerprint == *fingerprint
-            })
-    };
     let needed: BTreeSet<&str> = found
         .iter()
-        .filter(|(id, fingerprint)| previous.verify && cached(id, fingerprint).is_some())
+        .filter(|(id, fingerprint)| {
+            previous.verify
+                && sqlite::cached_source(
+                    previous,
+                    path,
+                    Agent::Devin,
+                    id,
+                    &dependencies,
+                    fingerprint,
+                )
+                .is_some()
+        })
         .map(|(id, _)| split(id).0)
         .collect();
     let digests = if needed.is_empty() {
@@ -395,29 +292,15 @@ fn discovery(
     } else {
         node_digests(&transaction, &queries, &needed)?
     };
-    let sessions = found
-        .iter()
-        .map(|(id, fingerprint)| {
-            let reusable = cached(id, fingerprint).is_some_and(|cached| {
-                !previous.verify
-                    || cached.state.as_ref().is_some_and(|state| {
-                        content(&transaction, &queries, id, &digests)
-                            .is_ok_and(|current| current == *state)
-                    })
-            });
-            RawSession {
-                key: SessionKey {
-                    agent: Agent::Devin,
-                    id: id.clone(),
-                },
-                source: source_name(path, id),
-                dependencies: dependencies.clone(),
-                fingerprint: fingerprint.clone(),
-                snapshot: (!reusable).then(|| Arc::clone(&snapshot)),
-                resume: None,
-            }
-        })
-        .collect();
+    let sessions = sqlite::raw_sessions(
+        &found,
+        previous,
+        Agent::Devin,
+        path,
+        &dependencies,
+        &snapshot,
+        |id| content(&transaction, &queries, id, &digests),
+    );
     Ok(sessions)
 }
 

@@ -18,6 +18,7 @@ pub fn resolve_roots(home: &Path, env: &BTreeMap<String, String>) -> Result<Root
     let cursor_config = cursor_value("CURSOR_CONFIG_DIR")
         .or_else(|| cursor_value("XDG_CONFIG_HOME").map(|p| p.join("cursor")))
         .unwrap_or_else(|| home.join(".cursor"));
+    let opencode_data = xdg_data.join("opencode");
     Ok(Roots {
         claude_projects: value("SESSION_TRACKER_PROJECTS_DIR").unwrap_or_else(|| {
             value("CLAUDE_CONFIG_DIR")
@@ -37,6 +38,9 @@ pub fn resolve_roots(home: &Path, env: &BTreeMap<String, String>) -> Result<Root
         droid_sessions: value("FACTORY_HOME_OVERRIDE")
             .unwrap_or_else(|| home.to_path_buf())
             .join(".factory/sessions"),
+        opencode_db: opencode_data
+            .join(value("OPENCODE_DB").unwrap_or_else(|| "opencode.db".into())),
+        opencode_legacy_storage: opencode_data.join("storage"),
         pi_sessions: value("PI_SESSIONS_DIR")
             .or_else(|| value("PI_CODING_AGENT_SESSION_DIR"))
             .unwrap_or_else(|| {

@@ -16,6 +16,8 @@ use std::{
     time::Duration,
 };
 use support::{an_hour_later, context_at, devin_session, devin_store};
+#[cfg(feature = "test-hooks")]
+use support::{opencode_session, opencode_store};
 
 fn context(base: &Path) -> Context {
     context_at(base).cwd(base).build()
@@ -332,9 +334,9 @@ fn private_file(path: &Path, contents: &str) {
 }
 
 const OLDER: [&str; 3] = [
-    "index-v4.sqlite3",
-    "index-v4.sqlite3-wal",
-    "index-v4.sqlite3-shm",
+    "index-v5.sqlite3",
+    "index-v5.sqlite3-wal",
+    "index-v5.sqlite3-shm",
 ];
 
 fn older_present(ctx: &Context) -> Vec<bool> {
@@ -345,7 +347,7 @@ fn older_present(ctx: &Context) -> Vec<bool> {
 }
 
 #[test]
-fn v4_index_is_kept_until_v5_publishes_a_session() {
+fn v5_index_is_kept_until_v6_publishes_a_session() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = context(dir.path());
     let transcript = claude(&ctx, "one", "first text");
@@ -363,14 +365,14 @@ fn v4_index_is_kept_until_v5_publishes_a_session() {
     let skipped = refresh(&ctx, &selected(Agent::Claude), &gated).unwrap();
     assert_eq!(codes(&skipped), ["index_required"]);
     let db = Connection::open_with_flags(
-        ctx.index_dir.join("index-v5.sqlite3"),
+        ctx.index_dir.join(DATABASE),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )
     .unwrap();
     let version: u32 = db
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 5);
+    assert_eq!(version, VERSION);
     drop(db);
     drop(IndexSession::open(&ctx).unwrap());
     assert_eq!(older_present(&ctx), [true, true, true]);
@@ -826,11 +828,51 @@ fn namespace_canonicalization_does_not_bypass_reader_symlink_guards() {
 }
 
 #[test]
+fn symlinked_file_roots_protect_the_target_parent_directory() {
+    for field in ["codex_session_index", "devin_sessions_db"] {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        let linkdir = dir.path().join("linkdir");
+        fs::create_dir_all(&linkdir).unwrap();
+        write(&real.join("store.db"), "database");
+        let target = real.join("store.db");
+        let link = linkdir.join("linked.db");
+        symlink(&target, &link).unwrap();
+        let mut ctx = context(dir.path());
+        ctx.index_dir = real.join("index");
+        if field == "codex_session_index" {
+            ctx.roots.codex_session_index = link;
+        } else {
+            ctx.roots.devin_sessions_db = link;
+        }
+        assert!(IndexSession::open(&ctx).is_err(), "{field}");
+    }
+}
+
+#[test]
+fn opencode_db_file_root_does_not_protect_its_parent_directory() {
+    for override_value in ["absolute", "relative"] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = context(dir.path());
+        let data = dir.path().join("data");
+        ctx.index_dir = data.join("slimetrail");
+        ctx.roots.opencode_db = if override_value == "absolute" {
+            dir.path().join("opencode.db")
+        } else {
+            data.join("opencode").join("../x.db")
+        };
+        drop(IndexSession::open(&ctx).unwrap());
+        assert!(ctx.index_dir.is_dir());
+    }
+}
+
+#[test]
 fn native_roots_below_index_are_rejected_before_cleanup() {
     for field in [
         "claude_projects",
         "codex_session_index",
         "devin_sessions_db",
+        "opencode_db",
     ] {
         let dir = tempfile::tempdir().unwrap();
         let mut ctx = context(dir.path());
@@ -2407,25 +2449,40 @@ fn first_build_after_a_refused_query_takes_the_chosen_coverage() {
 
 #[cfg(feature = "test-hooks")]
 #[test]
-fn shared_database_bytes_are_split_across_its_sessions() {
-    let dir = tempfile::tempdir().unwrap();
-    let ctx = context(dir.path());
-    let writer = devin_store(&ctx);
-    for id in ["one", "two", "three"] {
-        devin_session(&writer, id, "needle");
+fn shared_database_bytes_are_split_across_sessions() {
+    for agent in [Agent::Devin, Agent::Opencode] {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path());
+        let database = match agent {
+            Agent::Devin => {
+                let writer = devin_store(&ctx);
+                for id in ["one", "two", "three"] {
+                    devin_session(&writer, id, "needle");
+                }
+                ctx.roots.devin_sessions_db.clone()
+            }
+            Agent::Opencode => {
+                let writer = opencode_store(&ctx);
+                for id in ["one", "two", "three"] {
+                    opencode_session(&writer, id, "needle");
+                }
+                ctx.roots.opencode_db.clone()
+            }
+            _ => unreachable!(),
+        };
+        let expected: u64 = slimetrail::sources::sqlite::dependencies(&database)
+            .iter()
+            .map(|path| fs::metadata(path).map_or(0, |m| m.len()).div_ceil(3) * 3)
+            .sum();
+        let estimate = IndexSession::open(&ctx)
+            .unwrap()
+            .estimate(&selected(agent))
+            .unwrap();
+        assert_eq!(estimate.agents.len(), 1, "{agent}");
+        assert_eq!(estimate.agents[0].sessions, 3, "{agent}");
+        assert_eq!(estimate.agents[0].bytes, expected, "{agent}");
+        assert!(expected > 0, "{agent}");
     }
-    let expected: u64 = slimetrail::sources::sqlite::dependencies(&ctx.roots.devin_sessions_db)
-        .iter()
-        .map(|path| fs::metadata(path).map_or(0, |m| m.len()).div_ceil(3) * 3)
-        .sum();
-    let estimate = IndexSession::open(&ctx)
-        .unwrap()
-        .estimate(&selected(Agent::Devin))
-        .unwrap();
-    assert_eq!(estimate.agents.len(), 1);
-    assert_eq!(estimate.agents[0].sessions, 3);
-    assert_eq!(estimate.agents[0].bytes, expected);
-    assert!(expected > 0);
 }
 
 #[test]

@@ -1,4 +1,4 @@
-use crate::{Context, Error, Result, hex::hex};
+use crate::{Context, Error, Result, hex::hex, model::SourceRoot};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
@@ -128,16 +128,18 @@ pub(super) fn validate(ctx: &Context) -> Result<PathBuf> {
         ));
     }
     let index = canonical(&lexical, &ctx.cwd)?;
-    let roots = serde_json::to_value(&ctx.roots)?;
-    for (field, value) in roots.as_object().expect("Roots is an object") {
-        if let Some(path) = value.as_str() {
-            let root = source_identity(Path::new(path), &ctx.cwd)?;
-            let root = if matches!(field.as_str(), "codex_session_index" | "devin_sessions_db") {
-                root.parent().unwrap_or(&root)
-            } else {
-                &root
-            };
-            if index.starts_with(root) || root.starts_with(&index) {
+    for root in ctx.roots.source_roots() {
+        let paths: Vec<PathBuf> = match root {
+            SourceRoot::Directory(path) => vec![path],
+            SourceRoot::ParentDirectory(path) => {
+                let identity = source_identity(&path, &ctx.cwd)?;
+                vec![identity.parent().unwrap_or(&identity).to_path_buf()]
+            }
+            SourceRoot::FileWithSidecars(path) => crate::sources::sqlite::dependencies(&path),
+        };
+        for path in paths {
+            let root = source_identity(&path, &ctx.cwd)?;
+            if index.starts_with(&root) || root.starts_with(&index) {
                 return Err(Error::InvalidArgument(
                     "index directory overlaps a native source root".into(),
                 ));

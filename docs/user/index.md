@@ -14,8 +14,8 @@ normalized sessions, which it can always rebuild from the stores.
 ## Where the index lives
 
 The index directory is `$XDG_DATA_HOME/slimetrail`, falling back to `~/.local/share/slimetrail`;
-`--index-dir PATH` overrides it. The current index file is `index-v5.sqlite3`, kept in WAL mode with
-`index-v5.sqlite3-wal` and `index-v5.sqlite3-shm` beside it.
+`--index-dir PATH` overrides it. The current index file is `index-v6.sqlite3`, kept in WAL mode with
+`index-v6.sqlite3-wal` and `index-v6.sqlite3-shm` beside it.
 
 The index contains transcript text, so treat it as sensitive. Its directory must be mode 0700 and
 its files mode 0600. Slimetrail refuses an existing destination with looser permissions, a symlinked
@@ -68,8 +68,9 @@ refreshes the selected agents without applying `--scope`, `--app`, `--days`, `--
 
 A transcript that only grew is parsed from where the last parse stopped. Query refreshes check a
 sample of the already-indexed part for changes; `slimetrail index` checks all of it, and also
-catches in-place edits to a Devin session that left its change key untouched. See [append
-mode](../architecture.md#append-mode).
+checks content hashes to catch in-place edits to Devin and OpenCode sessions that leave their
+change keys untouched. See [append mode](../architecture.md#append-mode) and [database change
+keys](../architecture.md#database-change-keys).
 
 ## Choose search coverage
 
@@ -115,10 +116,10 @@ scratch, subject to the same limits.
 
 ## Upgrades and disk space
 
-A new slimetrail version can need a new index version. After an upgrade from v4 or v3, search scans
-the stores while the v5 index builds. The older index stays on disk until v5 holds at least one
-published session; a later run then removes it, so for a while both can take space. Newer index
-versions are never removed.
+Version 6 rebuilds the index because adding the OpenCode store changes the store roots. Search can
+scan the stores while the v6 index builds. An older index stays on disk until v6 holds at least one
+published session and a later run can take the exclusive lifecycle lock to remove it, so for a
+while both can take space. Newer index versions are never removed.
 
 The index holds the original entry text plus search postings. On one large history it was 0.09–1.45
 × the size of each agent's sessions in compact coverage and 0.09–3.15 × in full; check free space

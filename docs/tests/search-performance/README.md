@@ -15,23 +15,23 @@ timeout 900 just build
 timeout 900 python3 scripts/benchmark.py
 ```
 
-The default generator creates 50 sessions per agent and 200 message entries per session across six
-supported formats (Claude, Codex, Cursor, Devin, Droid, Pi) in an owned temporary directory below
-`.local/`. Every tenth message contains `needle`, the next contains `café`, and the rest contain
-ASCII filler. Each session also carries reasoning blocks, tool calls and tool results in the agent's
-own record shape. Tool-result lengths follow a seeded, deterministic mix (60% under 1 KB, 30% 1–16
-KB, 10% 16–256 KB). Cursor has companion JSON metadata. Devin uses a synthetic `cli/sessions.db`
-(WAL) with `sessions`, `message_nodes` and `subagent_heads`. Cursor, Devin, Droid and Pi have native
-titles. The repetitive message text and preset tool-result size mix exercise format handling and
-text volume.
+The default generator creates 50 sessions per agent and 200 message entries per session across
+seven supported formats (Claude, Codex, Cursor, Devin, Droid, OpenCode, Pi) in an owned temporary
+directory below `.local/`. Every tenth message contains `needle`, the next contains `café`, and the
+rest contain ASCII filler. Each session also carries reasoning, tool calls and tool results in the
+agent's own record shape. Tool-result lengths follow a seeded, deterministic mix (60% under 1 KB,
+30% 1–16 KB, 10% 16–256 KB). Cursor has companion JSON metadata. Devin uses a synthetic
+`cli/sessions.db` (WAL) with `sessions`, `message_nodes` and `subagent_heads`; OpenCode uses a
+synthetic 2.x `opencode.db` (WAL) with `session_v2`, `session_message`, `session_part` and `kv`.
+Cursor, Devin, Droid, OpenCode and Pi have native titles. The repetitive message text and preset
+tool-result size mix exercise format handling and text volume.
 
-By default the driver records one cold index, one index warmup, five warm indexes and five
-Claude-only warm inventories. It then runs a warmup and five measurements each for `needle`, `ed`,
-`café` and regex `needle|café`. Queries use `--scope all --max-snippets 0 --format json --time-zone
-UTC`. The driver appends one message to a synthetic Claude transcript and records a final
-incremental refresh. The Claude-only inventory requires Claude in the selected agents, and the
-mutation also requires synthetic sources. Keep `--sessions`, `--entries` and `--repeat` consistent
-when comparing runs.
+By default the driver records one cold index, one index warmup and five warm indexes. For each of
+OpenCode and Claude that is selected, it also records five agent-only warm inventories. It then
+runs a warmup and five measurements each for `needle`, `ed`, `café` and regex `needle|café`. Queries
+use `--scope all --max-snippets 0 --format json --time-zone UTC`. If Claude is selected and sources
+are synthetic, the driver appends one message to a Claude transcript and records a final
+incremental refresh. Keep `--sessions`, `--entries` and `--repeat` consistent when comparing runs.
 
 `just bench` runs this synthetic procedure and validates complete coverage, warm reuse, exactly one
 changed-source reparse and cleanup. Scheduled CI retains its aggregate output as an artifact without
@@ -60,7 +60,7 @@ Real sources require explicit opt-in:
 timeout 900 python3 scripts/benchmark.py --real
 ```
 
-This captures the existing environment's root overrides and selects all six agents by default. To
+This captures the existing environment's root overrides and selects all seven agents by default. To
 measure only Pi and Devin, use `--real --agents pi devin`. The default per-command deadline is 180
 seconds, and the total driver budget is 840 seconds. Larger runs may override `--timeout` and
 `--total-timeout`. Set the outer `timeout` above the total budget to leave time for cleanup. The
@@ -91,12 +91,12 @@ false` and `workspace_exists: false`. Retain only aggregate JSON-lines evidence 
 ## Interpretation
 
 Durations use `time.monotonic` around a complete CLI invocation. Warm query medians include
-discovery and refresh, including a Devin database snapshot and enumeration when Devin is selected.
-Claude-only inventory timing includes the entire CLI refresh. A cold run starts with an absent index
-and leaves OS caches uncontrolled. The driver runs one CLI process at a time and takes one cold
-sample and one synthetic mutation sample. Warm queries have a discarded warmup plus the configured
-repeat count. Background machine load is uncontrolled. No p95 estimate is inferred from five
-samples.
+discovery and refresh, including a database snapshot and enumeration for each of Devin and
+OpenCode when selected. Agent-only inventory timing includes the entire CLI refresh. A cold run
+starts with an absent index and leaves OS caches uncontrolled. The driver runs one CLI process at
+a time and takes one cold sample and one synthetic mutation sample. Warm queries have a discarded
+warmup plus the configured repeat count. Background machine load is uncontrolled. No p95 estimate
+is inferred from five samples.
 
 Record hardware/toolchain, binary hash, actual arguments, workload dimensions, status and
 diagnostics, and cleanup evidence. An exit-1 measurement is useful timing for incomplete coverage,
@@ -109,6 +109,9 @@ yet.
 The 2026-11-30 run measures hybrid search on synthetic data. The 2026-11-28 run is the real-corpus
 search-latency baseline. The 2026-11-24 runs remain the build-cost baselines.
 
+- OpenCode 2.x cold builds under compact and full coverage supplied OpenCode's first-build
+  estimate defaults. [2026-12-02 real OpenCode per-agent
+  measurements](runs/2026-12-02-opencode-per-agent-real.md)
 - Hybrid search with a held writer lock, a cold index and a frequent literal. [2026-11-30 synthetic
   search measurements](runs/2026-11-30-hybrid-synthetic.md)
 - Streaming search on index v5 compared literal, very common and regex searches against the v3
@@ -121,8 +124,8 @@ removal of OpenCode. The six agents in the 2026-11-16 v2 all-agent runs included
 predated Devin support.
 
 - V3 measured each of seven real stores under compact and full coverage. These measurements supplied
-  the first-build estimate defaults. [2026-11-24 real per-agent cold
-  builds](runs/2026-11-24-per-agent-real.md)
+  the first-build estimate defaults for all agents except OpenCode. [2026-11-24 real per-agent
+  cold builds](runs/2026-11-24-per-agent-real.md)
 - V3 generated 350 sessions across seven agents, with reasoning, tool calls and tool results under
   both coverages. [2026-11-24 synthetic per-agent
   measurements](runs/2026-11-24-per-agent-synthetic.md)

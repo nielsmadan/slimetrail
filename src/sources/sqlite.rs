@@ -1,6 +1,13 @@
-use super::jsonl::fingerprint;
-use crate::{Error, Fingerprint, PrivateSnapshot, Result};
-use rusqlite::{Connection, OpenFlags};
+use super::value::fingerprint;
+use crate::hex::hex;
+use crate::{
+    Agent, CachedSource, DiscoveryCache, Error, Fingerprint, PrivateSnapshot, RawSession, Result,
+    SessionKey, SourceState,
+};
+use rusqlite::{Connection, OpenFlags, Row, types::ValueRef};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
 use std::{
     fs::{self, File},
     os::unix::fs::{MetadataExt, PermissionsExt},
@@ -201,6 +208,191 @@ pub fn open(snapshot: &PrivateSnapshot) -> Result<Connection> {
         }
     }
     Ok(connection)
+}
+
+pub(crate) fn columns(connection: &Connection, table: &str) -> Result<BTreeSet<String>> {
+    Ok(connection
+        .prepare("SELECT name FROM pragma_table_info(?)")?
+        .query_map([table], |row| row.get(0))?
+        .collect::<std::result::Result<_, _>>()?)
+}
+
+pub(crate) fn table_exists(connection: &Connection, table: &str) -> Result<bool> {
+    Ok(connection.query_row(
+        "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name=?",
+        [table],
+        |row| row.get::<_, i64>(0),
+    )? != 0)
+}
+
+pub(crate) fn optional(columns: &BTreeSet<String>, name: &str) -> String {
+    if columns.contains(name) {
+        name.into()
+    } else {
+        "NULL".into()
+    }
+}
+
+pub(crate) fn require(columns: &BTreeSet<String>, names: &[&str], label: &str) -> Result<()> {
+    if names.iter().all(|name| columns.contains(*name)) {
+        Ok(())
+    } else {
+        Err(Error::InvalidArgument(format!(
+            "{label} has an unsupported schema"
+        )))
+    }
+}
+
+pub(crate) fn key_value(value: ValueRef<'_>) -> Value {
+    match value {
+        ValueRef::Null => Value::Null,
+        ValueRef::Integer(number) => number.into(),
+        ValueRef::Real(number) => {
+            serde_json::Number::from_f64(number).map_or(Value::Null, Value::Number)
+        }
+        ValueRef::Text(text) => String::from_utf8_lossy(text).into(),
+        ValueRef::Blob(blob) => json!({ "blob": hex(Sha256::digest(blob)) }),
+    }
+}
+
+fn hash_bytes(hasher: &mut Sha256, tag: u8, bytes: &[u8]) {
+    hasher.update([tag]);
+    hasher.update((bytes.len() as u64).to_le_bytes());
+    hasher.update(bytes);
+}
+
+pub(crate) fn hash_row(hasher: &mut Sha256, tag: u8, row: &Row<'_>, count: usize) -> Result<()> {
+    hasher.update([tag]);
+    for column in 0..count {
+        match row.get_ref(column)? {
+            ValueRef::Null => hasher.update([0]),
+            ValueRef::Integer(number) => {
+                hasher.update([1]);
+                hasher.update(number.to_le_bytes());
+            }
+            ValueRef::Real(number) => {
+                hasher.update([2]);
+                hasher.update(number.to_bits().to_le_bytes());
+            }
+            ValueRef::Text(bytes) => hash_bytes(hasher, 3, bytes),
+            ValueRef::Blob(bytes) => hash_bytes(hasher, 4, bytes),
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn hash_full_row(hasher: &mut Sha256, tag: u8, row: &Row<'_>) -> Result<()> {
+    hash_row(hasher, tag, row, row.as_ref().column_count())
+}
+
+pub(crate) fn source_name(path: &Path, id: &str) -> String {
+    format!("{}#session={id}", path.to_string_lossy())
+}
+
+pub(crate) fn change_fingerprint(key: &Value) -> Result<Fingerprint> {
+    Ok(Fingerprint {
+        signature: hex(Sha256::digest(serde_json::to_string(key)?)),
+        title_mark: None,
+    })
+}
+
+pub(crate) fn snapshot_for(
+    raw: &RawSession,
+    staging: Option<&Path>,
+    label: &str,
+) -> Result<Arc<PrivateSnapshot>> {
+    Ok(match &raw.snapshot {
+        Some(snapshot) => Arc::clone(snapshot),
+        None => {
+            snapshot_at(
+                raw.dependencies.first().ok_or_else(|| {
+                    Error::InvalidArgument(format!("{label} source has no database dependency"))
+                })?,
+                staging,
+            )?
+            .0
+        }
+    })
+}
+
+pub(crate) fn cached_source<'a>(
+    previous: &'a DiscoveryCache,
+    path: &Path,
+    agent: Agent,
+    id: &str,
+    dependencies: &[PathBuf],
+    fingerprint: &Fingerprint,
+) -> Option<&'a CachedSource> {
+    previous
+        .by_source
+        .get(&source_name(path, id))
+        .filter(|cached| {
+            cached.key.agent == agent
+                && cached.key.id == id
+                && cached.dependencies == dependencies
+                && cached.fingerprint == *fingerprint
+        })
+}
+
+pub(crate) fn row_values(row: &Row<'_>) -> std::result::Result<Vec<Value>, rusqlite::Error> {
+    (1..row.as_ref().column_count())
+        .map(|column| row.get_ref(column).map(key_value))
+        .collect::<std::result::Result<Vec<_>, _>>()
+}
+
+pub(crate) fn aggregates(connection: &Connection, sql: &str) -> Result<BTreeMap<String, Value>> {
+    let mut statement = connection.prepare(sql)?;
+    let mut rows = statement.query([])?;
+    let mut found = BTreeMap::new();
+    while let Some(row) = rows.next()? {
+        if let ValueRef::Text(session) = row.get_ref(0)? {
+            let count = row.as_ref().column_count();
+            let values = (1..count)
+                .map(|column| row.get_ref(column).map(key_value))
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            found.insert(
+                String::from_utf8_lossy(session).into_owned(),
+                Value::Array(values),
+            );
+        }
+    }
+    Ok(found)
+}
+
+pub(crate) fn raw_sessions(
+    found: &[(String, Fingerprint)],
+    previous: &DiscoveryCache,
+    agent: Agent,
+    path: &Path,
+    dependencies: &[PathBuf],
+    snapshot: &Arc<PrivateSnapshot>,
+    mut content_state: impl FnMut(&str) -> Result<SourceState>,
+) -> Vec<RawSession> {
+    let cached = |id: &str, fingerprint: &Fingerprint| {
+        cached_source(previous, path, agent, id, dependencies, fingerprint)
+    };
+    found
+        .iter()
+        .map(|(id, fingerprint)| {
+            let reusable = cached(id, fingerprint).is_some_and(|cached| {
+                !previous.verify
+                    || cached.state.as_ref().is_some_and(|state| {
+                        content_state(id).is_ok_and(|current| current == *state)
+                    })
+            });
+            RawSession {
+                key: SessionKey {
+                    agent,
+                    id: id.clone(),
+                },
+                source: source_name(path, id),
+                dependencies: dependencies.into(),
+                fingerprint: fingerprint.clone(),
+                snapshot: (!reusable).then(|| Arc::clone(snapshot)),
+                resume: None,
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]

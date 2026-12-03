@@ -96,24 +96,24 @@ Use the most recently added harness with the same storage style as the template,
 ```bash
 grep -rn "Agent::Pi\b" src tests          # every match/list over agents
 grep -rniw "pi" README.md AGENTS.md docs/*.md docs/user docs/reference src/cli.rs   # selector help, store tables, prose lists
-grep -rni "six\b\|all six" README.md AGENTS.md docs src tests
+grep -rniE "\b(six|seven|eight)\b" README.md AGENTS.md docs src tests
 ```
 
 Touchpoints, all of which a new agent needs:
-- `src/model.rs`: `Agent` variant; `Roots` field(s) for every store path.
+- `src/model.rs`: `Agent` variant; `Roots` field(s) for every store path; add every new field to `Roots::source_roots()` (the exhaustive destructure makes the build fail until you do), choosing the right `SourceRoot` policy.
 - `src/dto.rs`: `Agent::ALL`, `Agent::as_str` (which `Display` uses) and `FromStr`. `api::selected()`, the CLI's `--agent` values, its `all` list and its `AGENT_HARNESS` error derive from `Agent::ALL`.
 - `src/roots.rs`: root precedence exactly matching the harness's own env overrides.
 - `src/sources/AGENT.rs` plus `registry` and `registry_in` in `src/sources/mod.rs`.
   - JSONL store close to an existing one: add `Agent` arms in `src/sources/jsonl.rs` (`discover` root, `header_record`, `update_metadata`, `normalize`, and `archive_kind` if ringleader can archive it), as Droid and Pi do, and delegate `Source::transcript` and `Source::drifted` to `jsonl::transcript` and `jsonl::drifted` so the live file is checked for stability and grown transcripts resume. Shared line scanning is in `src/sources/jsonl/scan.rs`; Codex's title index is in `src/sources/jsonl/titles.rs`.
   - JSONL/JSON with a different shape: a dedicated module (Cursor precedent), implementing `transcript` and `drifted` when it reads a live file.
-  - SQLite: use private snapshots through `src/sources/sqlite.rs` with `with_staging`, following the Devin reader.
+  - SQLite: use private snapshots through `src/sources/sqlite.rs` with `with_staging`, following the Devin and OpenCode readers.
 - Search-kind classification: set `Entry.searchable` to `Searchable::ToolResult` on entries that hold only tool output (compact coverage searches just their last 2 KB) and `Searchable::Duplicate` on text that repeats another entry; reasoning is `Kind::Meta` with subtype `reasoning`, which compact does not search. JSONL readers get this from the helpers in `jsonl.rs` (`tool_result_block`, `codex_tool_output`, `tool_result_role`) when the record shape matches; extend them or set the field in the reader (Devin precedent). An entry combining a call and its output stays `Text`.
 - Reader contract: set `ParsedSession.recheck` when a diagnostic or value depends on anything outside the session's fingerprinted dependencies (a final line still being written, an unreadable companion file). Without it, an unchanged partial source is reused with its old diagnostics and never reread.
 - `src/index/estimate.rs`: a `calibration` arm with default bytes per millisecond and index-to-source ratio for compact and full. The match is exhaustive, so the build fails without it. Measure them with the benchmark's `--per-agent` mode on the user's store, or borrow the closest existing agent's values and record that in the notes.
 - `scripts/benchmark.py`: `AGENTS`, `roots()` (mirroring `src/roots.rs`) and a synthetic writer in `synthetic()` with reasoning, tool calls and tool results in the agent's record shape, plus a case in `scripts/test_benchmark_generator.py`.
-- `src/index/lock.rs`: a root that is a file (a database or index file) joins the file-root list in the index-overlap check. Search for the template's root field name, such as `devin_sessions_db`, and its `Agent::` variant to find the checks and fixtures.
+- `src/index/lock.rs`: no direct edit is normally needed; the overlap check consumes `Roots::source_roots()`. Add tests for the selected `SourceRoot` policy.
 - `src/timeline.rs`: `excluded_child` decides whether the new agent's child sessions are dropped from timeline spans.
-- `src/index/schema.rs`: decide whether parser changes require an index version bump (see `docs/architecture.md` "Index storage and search"). Agents are stored by name, so a new `Agent` variant can go in alphabetical order; a new `Roots` field changes the namespace hash, which isolates old cached rows without a bump.
+- `src/index/schema.rs`: bump the index version when a parser change alters stored data or a new `Roots` field changes every namespace. The bump lets pruning remove the old index. See [index storage and search](../../../docs/architecture.md#index-storage-and-search). Agents are stored by name, so a new `Agent` variant can go in alphabetical order.
 - Tests: every `for agent in [...]` list and root-default assertion the grep found; a synthetic `tests/fixtures/jsonl/AGENT.jsonl` (or database fixture) built from the observed skeleton; a golden; a test per probe feature (child session, fork, compaction, automation, title precedence, malformed record, missing store → incomplete).
 - Goldens: hand-write the expected entries for a new reader and review them against the format mapping. `tests/fixtures/query/generate.py` generates `reference.golden.json` for agents with a check-agent-logs reference reader. Record the coverage in the agent's `docs/reference/` file.
 - Docs: README intro and agent lists; `AGENTS.md` agent list; `docs/user/getting-started.md` agent list and store root table; a new `docs/reference/AGENT.md` (store, what is read and not read, format marker, timeline rule, evidence with the probed version and date; never name it `claude.md`), plus its rows in `docs/reference/overview.md`, including what counts as a tool result; `docs/user/json.md` agent values; `docs/user/sessions.md` if it changes the timeline exclusion; `docs/performance.md` if the calibration came from a new measurement; any architecture rule the mapping introduced.

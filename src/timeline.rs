@@ -79,7 +79,7 @@ pub(crate) fn run(
 fn excluded_child(session: &Session) -> bool {
     matches!(
         session.key.agent,
-        Agent::Claude | Agent::Cursor | Agent::Devin
+        Agent::Claude | Agent::Cursor | Agent::Devin | Agent::Opencode
     ) && (session.parent.is_some()
         || Path::new(&session.source)
             .components()

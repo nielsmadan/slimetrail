@@ -39,18 +39,18 @@ prefix's `bin`. `just uninstall` removes it, with the same `CARGO_INSTALL_ROOT` 
 
 ## Choose agents
 
-Slimetrail reads Claude Code, Codex, Cursor, Devin, Droid and Pi. `--agent` selects which stores a
-command uses, as a comma-separated list or by repeating the flag:
+Slimetrail reads Claude Code, Codex, Cursor, Devin, Droid, OpenCode and Pi. `--agent` selects which
+stores a command uses, as a comma-separated list or by repeating the flag:
 
 ```sh
 slimetrail search 'flaky' --agent claude,codex
 slimetrail search 'flaky' --agent current   # the agent named by AGENT_HARNESS
 ```
 
-Without `--agent`, all six are used, the same as `--agent all`. `current` reads `AGENT_HARNESS` and
-accepts one of the six names in any case; an unknown value fails before anything is written to the
-index or the config. Agent selection is independent of `--scope`: `--agent all` does not widen the
-directories searched.
+`--agent all` selects all seven stores. That is the default unless an explicit session reference
+narrows the selection. `current` reads `AGENT_HARNESS` and accepts any of the seven names in any
+case; an unknown value fails before anything is written to the index or config. Agent selection is
+independent of `--scope`: `--agent all` does not widen the directories searched.
 
 A selected store that is missing or unreadable makes the response incomplete (exit 1), and stderr
 names its agent and source. A store you did not select never affects the result. If you have only
@@ -75,6 +75,8 @@ values are used as paths, not expanded like shell strings.
 | Cursor chats | `CURSOR_CONFIG_DIR/chats` → `XDG_CONFIG_HOME/cursor/chats` → `~/.cursor/chats` |
 | Devin database | `DEVIN_SESSIONS_DIR/cli/sessions.db` → `XDG_DATA_HOME/devin/cli/sessions.db` → `~/.local/share/devin/cli/sessions.db` |
 | Droid | `(FACTORY_HOME_OVERRIDE or HOME)/.factory/sessions` |
+| OpenCode 2.x database | `OPENCODE_DB` (relative to the OpenCode data directory if not absolute) → `XDG_DATA_HOME/opencode/opencode.db` → `~/.local/share/opencode/opencode.db` |
+| OpenCode legacy detection | `(XDG_DATA_HOME or ~/.local/share)/opencode/storage` |
 | Pi | `PI_SESSIONS_DIR` → `PI_CODING_AGENT_SESSION_DIR` → `PI_CODING_AGENT_DIR/sessions` → `~/.pi/agent/sessions` |
 | Ringleader archive (optional) | `(XDG_DATA_HOME or ~/.local/share)/ringleader/archive` |
 

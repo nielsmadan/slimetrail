@@ -92,7 +92,7 @@ is excluded even if its records overlap the window. An explicit window in the pa
 relative to today. Entries without a usable timestamp are skipped, with one counted note per source,
 and make the timeline incomplete. `--kind` does not remove timeline events.
 
-Subagent sessions of Claude Code and Cursor (with a parent session or under a `subagents` path) and
-Devin subagent sessions are left out of the timeline, even when named with `--session`; search still
-includes them. Other agents' child sessions are included. The timeline takes the same session
-filters as search.
+Subagent sessions of Claude Code and Cursor (with a parent session or under a `subagents` path),
+Devin subagent sessions and OpenCode child sessions are left out of the timeline, even when named
+with `--session`; search still includes them. Other agents' child sessions are included. The
+timeline takes the same session filters as search.

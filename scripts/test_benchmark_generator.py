@@ -94,6 +94,103 @@ class DevinStoreTests(unittest.TestCase):
                 self.assertIn(marker, text)
 
 
+class OpencodeStoreTests(unittest.TestCase):
+    def test_schema_tables_and_content_parts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "opencode.db"
+            benchmark.write_opencode(database, 2, 10)
+            with contextlib.closing(sqlite3.connect(database)) as connection:
+                tables = {
+                    row[0]
+                    for row in connection.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'"
+                    )
+                }
+                self.assertTrue(
+                    {"session_v2", "session_message", "session_part", "kv"} <= tables
+                )
+                self.assertEqual(
+                    connection.execute("SELECT count(*) FROM session_v2").fetchone()[0],
+                    2,
+                )
+                text = " ".join(
+                    row[0]
+                    for row in connection.execute("SELECT data FROM session_part")
+                )
+                self.assertEqual(
+                    connection.execute(
+                        "SELECT value FROM kv WHERE key='migration.v1-v2'"
+                    ).fetchone()[0],
+                    '{"phase":"completed"}',
+                )
+            for marker in ("reasoning", '"type": "tool"', '"type": "text"'):
+                self.assertIn(marker, text)
+
+    def test_roots_include_opencode_and_relative_override_uses_data_root(self):
+        env = {"HOME": "/home/fixture"}
+        roots = benchmark.roots(env)
+        self.assertEqual(
+            roots["opencode"][0],
+            Path("/home/fixture/.local/share/opencode/opencode.db"),
+        )
+        env["XDG_DATA_HOME"] = "/data"
+        env["OPENCODE_DB"] = "nested/custom.db"
+        self.assertEqual(
+            benchmark.roots(env)["opencode"][0],
+            Path("/data/opencode/nested/custom.db"),
+        )
+        env["OPENCODE_DB"] = "/absolute/custom.db"
+        self.assertEqual(
+            benchmark.roots(env)["opencode"][0], Path("/absolute/custom.db")
+        )
+
+    def test_completed_tool_pairs_use_call_input_and_skip_running_rows(self):
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "opencode.db"
+            benchmark.write_opencode(database, 1, 10)
+            with contextlib.closing(sqlite3.connect(database)) as connection:
+                rows = connection.execute(
+                    "SELECT data FROM session_part WHERE type='tool' ORDER BY rowid"
+                ).fetchall()
+                self.assertEqual(len(rows), 1)
+                text = rows[0][0]
+                self.assertIn('"status": "completed"', text)
+                self.assertIn("ls -la entry-3", text)
+                self.assertNotIn('"status": "running"', text)
+                self.assertEqual(
+                    connection.execute(
+                        "SELECT call_id FROM session_part WHERE type='tool'"
+                    ).fetchone()[0],
+                    "call-3",
+                )
+
+    def test_trailing_call_is_written_as_a_running_tool_part(self):
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "opencode.db"
+            benchmark.write_opencode(database, 1, 4)
+            with contextlib.closing(sqlite3.connect(database)) as connection:
+                rows = connection.execute(
+                    "SELECT data, call_id FROM session_part WHERE type='tool'"
+                ).fetchall()
+                self.assertEqual(len(rows), 1)
+                self.assertIn('"status": "running"', rows[0][0])
+                self.assertIn("ls -la entry-3", rows[0][0])
+                self.assertEqual(rows[0][1], "call-3")
+
+    def test_inventory_measurements_are_conditional_and_ordered(self):
+        self.assertEqual(
+            benchmark.inventory_measurements(["opencode", "claude"]),
+            [
+                ("warm_opencode_inventory", ["--agent=opencode"]),
+                ("warm_claude_inventory", ["--agent=claude"]),
+            ],
+        )
+        self.assertEqual(
+            benchmark.inventory_measurements(["pi"]),
+            [],
+        )
+
+
 class AggregateIndexTests(unittest.TestCase):
     def test_entry_bytes_count_split_tool_result_tails(self):
         with tempfile.TemporaryDirectory() as directory:

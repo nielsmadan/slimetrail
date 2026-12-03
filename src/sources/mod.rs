@@ -4,9 +4,11 @@ pub mod cursor;
 pub mod devin;
 pub mod droid;
 pub mod jsonl;
+pub mod opencode;
 pub mod pi;
 pub mod sqlite;
 mod state;
+pub(crate) mod value;
 
 pub use state::*;
 
@@ -68,12 +70,17 @@ fn registry_at(ctx: &Context, staging: Option<&Path>) -> Vec<Box<dyn Source>> {
         |path| cursor::Cursor::with_staging(ctx, path),
     );
     let devin = staging.map_or_else(|| devin::Devin::new(ctx), devin::Devin::with_staging);
+    let opencode = staging.map_or_else(
+        || opencode::Opencode::new(ctx),
+        opencode::Opencode::with_staging,
+    );
     vec![
         Box::new(claude::Claude::new(ctx)),
         Box::new(codex::Codex::new(ctx)),
         Box::new(cursor),
         Box::new(devin),
         Box::new(droid::Droid::new(ctx)),
+        Box::new(opencode),
         Box::new(pi::Pi::new(ctx)),
     ]
 }

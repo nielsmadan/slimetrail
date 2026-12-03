@@ -12,6 +12,7 @@ started](../user/getting-started.md#where-slimetrail-finds-sessions).
 | Cursor | JSONL agent transcripts plus per-chat `meta.json` and `store.db` | [cursor.md](cursor.md) |
 | Devin | One SQLite `sessions.db` | [devin.md](devin.md) |
 | Droid | Session JSONL plus companion settings | [droid.md](droid.md) |
+| OpenCode | One SQLite `opencode.db` with the 2.x schema | [opencode.md](opencode.md) |
 | Pi | Session JSONL with a header record | [pi.md](pi.md) |
 | check-agent-logs | The Python reader slimetrail replaced, and the deliberate differences from it | [check-agent-logs.md](check-agent-logs.md) |
 
@@ -22,8 +23,8 @@ started](../user/getting-started.md#where-slimetrail-finds-sessions).
   `tests/fixtures/query/generate.py`), plus independent tests of indexing, roots, failures and
   queries. This covers the fixture formats, not every historical agent release. No real transcript
   is a fixture.
-- **Probes.** Devin has no reference reader; its expected entries in `tests/readers_devin.rs` were
-  hand-written from probe sessions of Devin CLI 3000.14.
+- **Probes.** Expected entries for Devin and OpenCode were hand-written from probe sessions of
+  Devin CLI 3000.14 and OpenCode 2.4.2/2.4.3 (`tests/readers_devin.rs`, `tests/readers_opencode.rs`).
 - **Platforms.** Local validation is on macOS; the initial implementation also passed Linux and
   macOS [CI](https://github.com/nielsmadan/slimetrail/actions/runs/44023048762). There is no Windows
   support claim.
@@ -65,3 +66,4 @@ call and its result is searched in full.
 | Cursor | An entry made only of tool-result blocks |
 | Devin | A `tool_result` node |
 | Droid, Pi | A `toolResult` or `tool` message |
+| OpenCode | A `tool_result` entry split from a tool part |

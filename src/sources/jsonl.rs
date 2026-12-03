@@ -1,10 +1,12 @@
 mod scan;
 mod titles;
 
+use super::value::tool_text;
+pub use super::value::{diagnostic, fingerprint, flatten, string};
 use crate::{
-    Agent, CachedSource, Context, Diagnostic, Discovery, DiscoveryCache, Entry, Error, Fingerprint,
-    Kind, ParsedSession, RawSession, Result, Searchable, Session, SessionKey, SourceState,
-    Timestamp, TitleOrigin,
+    Agent, CachedSource, Context, Diagnostic, Discovery, DiscoveryCache, Entry, Error, Kind,
+    ParsedSession, RawSession, Result, Searchable, Session, SessionKey, SourceState, Timestamp,
+    TitleOrigin,
 };
 use scan::{appendable, leading, open_regular, recent, scan_file};
 use serde_json::Value;
@@ -22,14 +24,6 @@ pub use titles::drifted;
 #[cfg(test)]
 pub(crate) use titles::{FAILING_TITLE_READS, hashed};
 
-pub struct FileReader {
-    agent: Agent,
-    archives: Vec<PathBuf>,
-    shared: Option<PathBuf>,
-    names: Option<Names>,
-    now_ms: Timestamp,
-}
-
 fn io(path: &Path, source: std::io::Error) -> Error {
     Error::Io {
         path: path.into(),
@@ -37,34 +31,12 @@ fn io(path: &Path, source: std::io::Error) -> Error {
     }
 }
 
-pub fn fingerprint(paths: &[PathBuf]) -> Result<Fingerprint> {
-    let mut values = Vec::with_capacity(paths.len());
-    for path in paths {
-        let value = match fs::symlink_metadata(path) {
-            Ok(m) if m.file_type().is_symlink() => {
-                return Err(Error::InvalidArgument(
-                    "source dependency is a symlink".into(),
-                ));
-            }
-            Ok(m) => format!(
-                "{}:{}:{}:{}:{}:{}:{}",
-                m.dev(),
-                m.ino(),
-                m.len(),
-                m.mtime(),
-                m.mtime_nsec(),
-                m.ctime(),
-                m.ctime_nsec()
-            ),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => "missing".into(),
-            Err(e) => return Err(io(path, e)),
-        };
-        values.push((path, value));
-    }
-    Ok(Fingerprint {
-        signature: serde_json::to_string(&values)?,
-        title_mark: None,
-    })
+pub struct FileReader {
+    agent: Agent,
+    archives: Vec<PathBuf>,
+    shared: Option<PathBuf>,
+    names: Option<Names>,
+    now_ms: Timestamp,
 }
 
 struct Dependencies<'a> {
@@ -84,15 +56,6 @@ impl<'a> Dependencies<'a> {
 
 pub fn transcript(raw: &RawSession) -> Option<&Path> {
     Dependencies::of(raw).map(|dependencies| dependencies.transcript.as_path())
-}
-
-pub fn diagnostic(agent: Agent, path: &Path, code: &str, message: &str) -> Diagnostic {
-    Diagnostic {
-        agent: Some(agent),
-        source: Some(path.to_string_lossy().into_owned()),
-        code: code.into(),
-        message: message.into(),
-    }
 }
 
 fn resume_rejected() -> Error {
@@ -136,14 +99,6 @@ fn walk(root: &Path, files: &mut Vec<PathBuf>, zst: bool) -> Result<()> {
         }
     }
     Ok(())
-}
-
-pub fn string(value: &Value, name: &str) -> Option<String> {
-    value
-        .get(name)
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
 }
 
 fn timestamp(value: &Value) -> Option<i64> {
@@ -700,64 +655,6 @@ fn update_metadata(session: &mut Session, record: &Value) {
     }
 }
 
-fn python_json(value: &Value) -> String {
-    match value {
-        Value::Array(items) => format!(
-            "[{}]",
-            items.iter().map(python_json).collect::<Vec<_>>().join(", ")
-        ),
-        Value::Object(items) => format!(
-            "{{{}}}",
-            items
-                .iter()
-                .map(|(k, v)| format!(
-                    "{}: {}",
-                    serde_json::to_string(k).expect("string serialization"),
-                    python_json(v)
-                ))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-        _ => value.to_string(),
-    }
-}
-
-pub fn flatten(value: &Value) -> String {
-    match value {
-        Value::String(s) => s.clone(),
-        Value::Array(items) => items
-            .iter()
-            .map(flatten)
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n"),
-        Value::Object(items) => [
-            "text",
-            "thinking",
-            "reason",
-            "name",
-            "tool",
-            "arguments",
-            "input",
-            "output",
-            "content",
-            "error",
-        ]
-        .into_iter()
-        .filter_map(|key| items.get(key))
-        .filter(|v| !v.is_null())
-        .map(|v| match v {
-            Value::String(s) => s.clone(),
-            Value::Bool(true) => "True".into(),
-            Value::Bool(false) => "False".into(),
-            _ => python_json(v),
-        })
-        .collect::<Vec<_>>()
-        .join("\n"),
-        _ => String::new(),
-    }
-}
-
 fn tool_block(value: &Value) -> bool {
     matches!(
         value["type"].as_str(),
@@ -885,14 +782,6 @@ fn metadata_entries(agent: Agent, record: &Value) -> Vec<Entry> {
             vec![item]
         })
         .unwrap_or_default()
-}
-
-fn tool_text(value: &Value) -> Option<String> {
-    match value {
-        Value::Null => None,
-        Value::String(text) => Some(text.clone()),
-        _ => Some(python_json(value)),
-    }
 }
 
 #[expect(

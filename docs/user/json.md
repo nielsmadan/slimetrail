@@ -58,6 +58,8 @@ treat missing data from a partial result as proof that something does not exist.
 | `index_required` | `sessions` or `timeline` left an agent out because its pending work did not fit the 20 s limit for scripts. The message gives pending sessions, log bytes, estimated time and index size, and says to run `slimetrail index`. | One per agent, with `source: null`. An agent indexed before answers from that build; one never indexed contributes nothing. |
 | `refresh_in_progress` | `sessions` or `timeline` could not start its refresh within 5 s because another process was refreshing the same index. | Answers from the last completed index; sessions the other process is indexing may be missing or stale. `agent` and `source` are null. |
 | `coverage_rebuild_pending` | A coverage change was interrupted. `sessions` and `timeline` report it with exit 1 until `slimetrail index` completes the rebuild; retrying does not clear it. | Search scans the stores instead and reports it as informational. |
+| `unsupported_legacy_store` | The selected OpenCode store uses the 1.x format. | Start OpenCode 2 to migrate the store. |
+| `migration_pending` | The OpenCode move to the 2.x schema is unfinished. | OpenCode 2.x rows remain available; start OpenCode 2 to complete migration. |
 | `source_unavailable`, `malformed_metadata`, … | A selected store, or a file in it, could not be read or parsed. | Names the agent and source when known. An unreadable or malformed Codex title index is reported once per agent. |
 
 When nothing selected has data to answer from, `data` is the command's empty shape: `{"count": 0,
@@ -97,13 +99,16 @@ directly rather than in a nested `session` member.
 
 | Field | Type / meaning |
 | --- | --- |
-| `agent` | `claude`, `codex`, `cursor`, `devin`, `droid` or `pi` |
+| `agent` | `claude`, `codex`, `cursor`, `devin`, `droid`, `opencode` or `pi` |
 | `id`, `ref` | Strings; `ref` is the exact `agent:id` |
 | `source` | Source path or provenance; database sources may include a session locator |
 | `title`, `cwd`, `branch` | String or null |
 | `first_ts`, `last_ts` | RFC 3339 UTC conversation timestamps, or null |
 | `parent_ref` | Exact parent `agent:id`, or null when the parent is not known |
 | `archived` | Boolean |
+
+Consumers should accept new `agent` values in version 1. See [choose
+agents](getting-started.md#choose-agents) to limit queries to installed stores.
 
 Source freshness, which drives `--days`, is not a session field and differs from `last_ts`.
 

@@ -23,6 +23,32 @@ pub(crate) fn roots_at(base: &Path) -> Roots {
     resolve_roots(base, &env(base, true, true)).unwrap()
 }
 
+pub(crate) fn opencode_store(ctx: &Context) -> Connection {
+    let path = &ctx.roots.opencode_db;
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let store = Connection::open(path).unwrap();
+    store
+        .execute_batch(include_str!("../fixtures/opencode-schema.sql"))
+        .unwrap();
+    store
+}
+
+pub(crate) fn opencode_session(store: &Connection, id: &str, text: &str) {
+    store
+        .execute(
+            "INSERT INTO session_v2(id,directory,path,title,time_created,time_updated) VALUES(?, '/fixture/project', '', 'OpenCode title', 1786356000000, 1786356300000)",
+            [id],
+        )
+        .unwrap();
+    let data = json!({"text": text, "time": {"created": 1_786_356_001_000_i64}});
+    store
+        .execute(
+            "INSERT INTO session_message(id,session_id,type,seq,time_created,time_updated,data) VALUES(?, ?, 'user', 1, 1786356001000, 1786356001000, ?)",
+            params![format!("{id}-m1"), id, data.to_string()],
+        )
+        .unwrap();
+}
+
 pub(crate) fn devin_store(ctx: &Context) -> Connection {
     let path = &ctx.roots.devin_sessions_db;
     fs::create_dir_all(path.parent().unwrap()).unwrap();

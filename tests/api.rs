@@ -208,12 +208,12 @@ fn default_selection_refreshes_all_and_callbacks_can_stop() {
     supported_stores(&ctx);
     let indexed = refresh(&ctx, &BTreeSet::new(), &RefreshOptions::QUERY).unwrap();
     assert!(!indexed.incomplete, "{:?}", indexed.diagnostics);
-    assert_eq!(indexed.data.unwrap().discovered, 6);
+    assert_eq!(indexed.data.unwrap().discovered, 7);
     let mut f = filter(Agent::Claude);
     f.agents.clear();
     let listed = sessions(&ctx, &f, &RefreshOptions::QUERY).unwrap();
     assert!(!listed.incomplete, "{:?}", listed.diagnostics);
-    assert_eq!(listed.data.unwrap().len(), 6);
+    assert_eq!(listed.data.unwrap().len(), 7);
     let mut count = 0;
     let result = entries(
         &ctx,

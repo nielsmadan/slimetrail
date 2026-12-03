@@ -17,10 +17,12 @@ from collections import Counter
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-AGENTS = ("claude", "codex", "cursor", "devin", "droid", "pi")
+AGENTS = ("claude", "codex", "cursor", "devin", "droid", "opencode", "pi")
 RESERVE = 2 * 1024**3
 DIAGNOSTICS = {
     "source_unavailable",
+    "unsupported_legacy_store",
+    "migration_pending",
     "unsupported_transcript",
     "metadata_unavailable",
     "malformed_metadata",
@@ -83,6 +85,10 @@ def roots(env):
         ],
         "devin": [value("DEVIN_SESSIONS_DIR", data / "devin") / "cli/sessions.db"],
         "droid": [value("FACTORY_HOME_OVERRIDE", home) / ".factory/sessions"],
+        "opencode": [
+            data / "opencode" / (env.get("OPENCODE_DB") or "opencode.db"),
+            data / "opencode/storage",
+        ],
         "pi": [
             value(
                 "PI_SESSIONS_DIR",
@@ -329,13 +335,122 @@ def write_devin(database, sessions, entries):
         connection.commit()
 
 
+def opencode_message(event, call_inputs):
+    kind = event["kind"]
+    if kind == "user":
+        return "user", {"text": event["text"]}, [], None
+    if kind == "reasoning":
+        return (
+            "assistant",
+            {},
+            [{"type": "reasoning", "text": event["text"]}],
+            None,
+        )
+    if kind == "call":
+        call_inputs[event["id"]] = event["input"]
+        return None
+    return (
+        "assistant",
+        {},
+        [
+            {
+                "type": "tool",
+                "name": "exec",
+                "state": {
+                    "status": "completed",
+                    "input": call_inputs.pop(event["id"], {}),
+                    "content": [{"type": "text", "text": event["text"]}],
+                },
+            }
+        ],
+        event["id"],
+    )
+
+
+def write_opencode(database, sessions, entries):
+    database.parent.mkdir(parents=True, exist_ok=True)
+    schema = (ROOT / "tests/fixtures/opencode-schema.sql").read_text()
+    with contextlib.closing(sqlite3.connect(database)) as connection:
+        connection.executescript(schema)
+        connection.execute(
+            "INSERT INTO kv VALUES('migration.v1-v2','{\"phase\":\"completed\"}',1,1)"
+        )
+        for number in range(sessions):
+            identity = f"bench-{number:05}"
+            connection.execute(
+                "INSERT INTO session_v2(id,directory,path,title,time_created,time_updated) VALUES(?,?,?,?,?,?)",
+                (
+                    identity,
+                    "/fixture/project",
+                    "",
+                    "Benchmark",
+                    1786356000000,
+                    1786356300000,
+                ),
+            )
+            call_inputs = {}
+            rows = []
+            for event in events("opencode", number, entries):
+                row = opencode_message(event, call_inputs)
+                if row is not None:
+                    rows.append(row)
+            for call_id, input_ in call_inputs.items():
+                rows.append(
+                    (
+                        "assistant",
+                        {},
+                        [
+                            {
+                                "type": "tool",
+                                "name": "exec",
+                                "state": {"status": "running", "input": input_},
+                            }
+                        ],
+                        call_id,
+                    )
+                )
+            for seq, (message_type, data, parts, call_id) in enumerate(rows, start=1):
+                message_id = f"{identity}-m{seq}"
+                created = 1786356000000 + seq
+                data["time"] = {"created": created}
+                connection.execute(
+                    "INSERT INTO session_message(id,session_id,type,seq,time_created,time_updated,data) VALUES(?,?,?,?,?,?,?)",
+                    (
+                        message_id,
+                        identity,
+                        message_type,
+                        seq,
+                        created,
+                        created,
+                        json.dumps(data),
+                    ),
+                )
+                connection.executemany(
+                    "INSERT INTO session_part(message_id,session_id,ordinal,type,call_id,time_created,time_updated,data) VALUES(?,?,?,?,?,?,?,?)",
+                    [
+                        (
+                            message_id,
+                            identity,
+                            ordinal,
+                            part["type"],
+                            call_id if part["type"] == "tool" else None,
+                            created,
+                            created,
+                            json.dumps(part),
+                        )
+                        for ordinal, part in enumerate(parts)
+                    ],
+                )
+        connection.commit()
+
+
 def synthetic(base, sessions, entries):
     home = base / "home"
     env = {"PATH": os.environ.get("PATH", ""), "HOME": str(home), "TZ": "UTC"}
     stores = roots(env)
     changed = None
     for agent in AGENTS:
-        if agent == "devin":
+        if agent in ("devin", "opencode"):
             continue
         for number in range(sessions):
             identity = f"bench-{number:05}"
@@ -389,6 +504,7 @@ def synthetic(base, sessions, entries):
             if agent == "claude" and number == 0:
                 changed = path
     write_devin(stores["devin"][0], sessions, entries)
+    write_opencode(stores["opencode"][0], sessions, entries)
     return env, changed
 
 
@@ -595,6 +711,17 @@ def invoke(binary, index, env, args, timeout, deadline):
     return result
 
 
+def inventory_measurements(agents):
+    return [
+        (label, [agent_arg(agent)])
+        for label, agent in (
+            ("warm_opencode_inventory", "opencode"),
+            ("warm_claude_inventory", "claude"),
+        )
+        if agent in agents
+    ]
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Aggregate CLI benchmark; synthetic by default; real stores require --real."
@@ -714,10 +841,8 @@ def main():
         emit({"indexed_dimensions": aggregate_index(index)})
         measure("warmup_index", ["index"])
         measure("warm_index", ["index"], args.repeat)
-        if "claude" in args.agents:
-            measure(
-                "warm_claude_inventory", ["index", agent_arg("claude")], args.repeat
-            )
+        for label, command in inventory_measurements(args.agents):
+            measure(label, ["index", *command], args.repeat)
         for label, query in (
             ("ascii_literal", ["needle"]),
             ("short_literal", ["ed"]),

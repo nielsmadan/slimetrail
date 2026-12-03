@@ -1,4 +1,4 @@
-use crate::support::{context_at, devin_session, devin_store};
+use crate::support::{context_at, devin_session, devin_store, opencode_session, opencode_store};
 use serde_json::{Value, json};
 use slimetrail::*;
 use std::{
@@ -102,4 +102,6 @@ pub(crate) fn supported_stores(ctx: &Context) {
     );
     let store = devin_store(ctx);
     devin_session(&store, "main", "needle devin café 🦀");
+    let store = opencode_store(ctx);
+    opencode_session(&store, "main", "needle opencode café 🦀");
 }
