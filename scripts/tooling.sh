@@ -11,7 +11,6 @@ CARGO_LLVM_COV_VERSION="0.9.1"
 RUFF_VERSION="0.16.9"
 ACTIONLINT_VERSION="1.7.12"
 GITLEAKS_VERSION="8.24.3"
-GIT_CLIFF_VERSION="2.14.2"
 
 platform() {
     local os arch
@@ -34,8 +33,6 @@ platform() {
             actionlint_sha="aba9ced2dee8d27fecca3dc7feb1a7f9a52caefa1eb46f3271ea66b6e0e6953f"
             gitleaks_asset="gitleaks_8.24.3_darwin_arm64.tar.gz"
             gitleaks_sha="b90f13bb8c90ab72083d9b0c842e39dafb82c0e5c3f872f407366b7a58909013"
-            git_cliff_asset="git-cliff-2.14.2-aarch64-apple-darwin.tar.gz"
-            git_cliff_sha="a0be97e237d440d34c5e508ec21d070b2c85cbb8be48a46a56f9a4e8bd247f05"
             ;;
         Darwin/x86_64)
             rust_target="x86_64-apple-darwin"
@@ -53,8 +50,6 @@ platform() {
             actionlint_sha="5b44c3bc2255115c9b69e30efc0fecdf498fdb63c5d58e17084fd5f16324c644"
             gitleaks_asset="gitleaks_8.24.3_darwin_x64.tar.gz"
             gitleaks_sha="41c44ae8ad1d6eef57d4526ad0fd67d8129eee9a856f55c2b3b9395fd3d9ec0f"
-            git_cliff_asset="git-cliff-2.14.2-x86_64-apple-darwin.tar.gz"
-            git_cliff_sha="4e647d2deb152aca1e987f225cf42b080b991dd98f3bce4027ef95446d982ac3"
             ;;
         Linux/aarch64|Linux/arm64)
             rust_target="aarch64-unknown-linux-gnu"
@@ -72,8 +67,6 @@ platform() {
             actionlint_sha="325e971b6ba9bfa504672e29be93c24981eeb1c07576d730e9f7c8805afff0c6"
             gitleaks_asset="gitleaks_8.24.3_linux_arm64.tar.gz"
             gitleaks_sha="5f2edbe1f49f7b920f9e06e90759947d3c5dfc16f752fb93aaafc17e9d14cf07"
-            git_cliff_asset="git-cliff-2.14.2-aarch64-unknown-linux-gnu.tar.gz"
-            git_cliff_sha="69e208f6e4baef3a0f9b759d5f44223aa9336b86c691072a3d0c98d35a816e69"
             ;;
         Linux/x86_64|Linux/amd64)
             rust_target="x86_64-unknown-linux-gnu"
@@ -91,8 +84,6 @@ platform() {
             actionlint_sha="8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
             gitleaks_asset="gitleaks_8.24.3_linux_x64.tar.gz"
             gitleaks_sha="9991e0b2903da4c8f6122b5c3186448b927a5da4deef1fe45271c3793f4ee29c"
-            git_cliff_asset="git-cliff-2.14.2-x86_64-unknown-linux-gnu.tar.gz"
-            git_cliff_sha="24f397c733add5390fdceee3a2088588ab0d5f944ce00d34cb7029b888cf2db4"
             ;;
         *)
             printf 'error: unsupported platform %s/%s\n' "$os" "$arch" >&2
@@ -144,11 +135,6 @@ install_binary() {
     mv "$BIN/$name.tmp" "$BIN/$name"
 }
 
-install_git_cliff() {
-    install_binary git-cliff "$git_cliff_asset" "$git_cliff_sha" \
-        "https://github.com/orhun/git-cliff/releases/download/v$GIT_CLIFF_VERSION"
-}
-
 probe() {
     local name="$1" remedy="$2"
     shift 2
@@ -174,7 +160,7 @@ doctor() {
     probe llvm-cov "$llvm_remedy" "$sysroot/lib/rustlib/$host/bin/llvm-cov" --version || failed=1
     probe llvm-profdata "$llvm_remedy" "$sysroot/lib/rustlib/$host/bin/llvm-profdata" --version || failed=1
     probe timeout 'install coreutils' timeout 1 true || failed=1
-    for tool in lefthook cargo-deny cargo-machete ruff actionlint gitleaks git-cliff; do
+    for tool in lefthook cargo-deny cargo-machete ruff actionlint gitleaks; do
         probe "$tool" 'run just setup-tools' "$BIN/$tool" --version || failed=1
     done
     probe cargo-llvm-cov 'run just setup-tools' "$BIN/cargo-llvm-cov" llvm-cov --version || failed=1
@@ -201,13 +187,7 @@ case "${1:-}" in
         "https://github.com/rhysd/actionlint/releases/download/v$ACTIONLINT_VERSION"
     install_binary gitleaks "$gitleaks_asset" "$gitleaks_sha" \
         "https://github.com/gitleaks/gitleaks/releases/download/v$GITLEAKS_VERSION"
-    install_git_cliff
-
-        ;;
-    setup-git-cliff)
-        mkdir -p "$BIN" "$DOWNLOADS"
-        install_git_cliff
         ;;
     doctor) doctor ;;
-    *) printf 'usage: %s {setup-tools|setup-git-cliff|doctor}\n' "$0" >&2; exit 2 ;;
+    *) printf 'usage: %s {setup-tools|doctor}\n' "$0" >&2; exit 2 ;;
 esac

@@ -18,7 +18,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: nielsmadan/curtaincall@60bcd1a64e8a4df426414f891c61eced04d14d80 # v2.1.0
+      - uses: nielsmadan/curtaincall@0095974aee23a164162192d9346f176457395788 # v2.4.0
       - name: Validate annotated tag and ancestry
         run: curtains ci validate-tag "$RELEASE_TAG" "$GITHUB_SHA"
       - uses: ./.github/actions/setup
@@ -87,7 +87,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: nielsmadan/curtaincall@60bcd1a64e8a4df426414f891c61eced04d14d80 # v2.1.0
+      - uses: nielsmadan/curtaincall@0095974aee23a164162192d9346f176457395788 # v2.4.0
       - name: Revalidate tag
         run: |
           RELEASE_COMMIT=$(curtains ci validate-tag "$RELEASE_TAG" "$GITHUB_SHA")
@@ -121,21 +121,11 @@ jobs:
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: dist/slimetrail-*
-      - name: Install git-cliff
-        run: bash scripts/tooling.sh setup-git-cliff
       - name: Write release notes
         run: |
           set -euo pipefail
           notes="$RUNNER_TEMP/release-notes.md"
-          .cache/tools/bin/git-cliff --current --strip all | sed '/^## \[/d' > "$notes"
-          if ! grep -q '[^[:space:]]' "$notes"; then
-            echo "No user-facing changes." > "$notes"
-          fi
-          previous_tag="$(curtains ci previous-tag "$RELEASE_TAG")"
-          if [ -n "$previous_tag" ]; then
-            printf '\n**Full Changelog**: https://github.com/%s/compare/%s...%s\n' \
-              "$GITHUB_REPOSITORY" "$previous_tag" "$RELEASE_TAG" >> "$notes"
-          fi
+          curtains ci notes --directory "$GITHUB_WORKSPACE" "$RELEASE_TAG" > "$notes"
           cat "$notes"
       - name: Publish release
         env:

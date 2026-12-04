@@ -29,7 +29,6 @@ explicit `just install`.
 | `just check-secret-history` | Redacted Gitleaks scan of reachable history |
 | `just coverage` | LLVM coverage summary, HTML and LCOV under `.cache/coverage` |
 | `just bench` | Release build, synthetic search measurements, and incremental and cleanup validation |
-| `just changelog` | Regenerate `CHANGELOG.md` with git-cliff, including unreleased changes |
 | `just build` | Host release binary under `target/release` |
 | `just install` / `just uninstall` | Cargo installation; respects `CARGO_INSTALL_ROOT` |
 
@@ -61,8 +60,8 @@ behavior changes, and keep relative links valid when moving documentation.
 ## Commits
 
 Use one of `feat:`, `fix:` or `chore:` without scopes. `feat` and `fix` subjects appear in the
-generated changelog and release notes. Mark breaking changes with `feat!:` / `fix!:` or a `BREAKING
-CHANGE:` footer.
+release's changelog entry and release notes. Mark breaking changes with `feat!:` / `fix!:` or a
+`BREAKING CHANGE:` footer.
 
 Report bugs through [GitHub issues](https://github.com/nielsmadan/slimetrail/issues). Report
 security issues privately as described in [SECURITY.md](SECURITY.md).
