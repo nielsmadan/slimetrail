@@ -79,6 +79,8 @@ pub(super) fn check_file(path: &Path) -> Result<bool> {
         {
             Ok(true)
         }
+        // A stat that races another process's unlink sees nlink 0 on Linux; the file is gone.
+        Ok(meta) if meta.nlink() == 0 => Ok(false),
         Ok(_) => Err(Error::InvalidArgument(
             "index files must be private regular files with mode 0600".into(),
         )),
