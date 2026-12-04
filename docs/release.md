@@ -46,6 +46,11 @@ bundled SQLite as well as the Rust linker; CI sets both `CC_aarch64_unknown_linu
 `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER` to `aarch64-linux-gnu-gcc`. Linux artifacts are
 built on Ubuntu 24.04 with GNU libc. A failed build preserves an existing `dist`.
 
+`just check-dist [binaries]` assembles the same files from downloaded
+`binaries/binary-<target>/slimetrail` build artifacts (`scripts/build-release.sh --binaries`) and
+checks that the universal binary's version equals `Cargo.toml`'s. CI runs it on pushes to `main`
+and manual dispatch, and the publish job uses the same assemble mode.
+
 ## Prepare and publish
 
 Releases use [Curtains](https://github.com/nielsmadan/curtaincall) 2.4 or later; install it with
@@ -64,10 +69,10 @@ asks.
 
 The [tag workflow](../.github/workflows/release.yml) validates tag ancestry, runs the quality,
 coverage and minimum-Rust gates while building all targets (publishing waits for both), verifies the
-compiled version against the tag, emits checksums and build provenance, and publishes through
-Curtains. The publish job revalidates the tag and uses narrowly scoped write permissions. A
-successful local command does not establish that the workflow finished; check its result and assets
-separately.
+compiled version against the tag (assembling `dist` with `scripts/build-release.sh --binaries`),
+emits checksums and build provenance, and publishes through Curtains. The publish job revalidates
+the tag and uses narrowly scoped write permissions. A successful local command does not establish
+that the workflow finished; check its result and assets separately.
 
 Publication uses a draft until every asset is uploaded. If publication fails, rerun only that job to
 reuse the same artifacts; never replace a public tag. Homebrew distribution, crates.io publication,

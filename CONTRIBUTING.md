@@ -26,6 +26,7 @@ explicit `just install`.
 | `just check` | Rust and Python formatting and lint, Rust all-target and all-feature tests, Python tooling tests, worktree secret scan |
 | `just check-all` | `just check` plus dependency policy, unused dependencies, workflow lint and rustdoc with warnings denied |
 | `just dependency-policy` | cargo-deny advisories, licenses, sources and version policy |
+| `just check-dist` | Assemble `dist/` from downloaded `binaries/binary-<target>/slimetrail` build artifacts and check the binary version against `Cargo.toml` |
 | `just check-secret-history` | Redacted Gitleaks scan of reachable history |
 | `just coverage` | LLVM coverage summary, HTML and LCOV under `.cache/coverage` |
 | `just bench` | Release build, synthetic search measurements, and incremental and cleanup validation |

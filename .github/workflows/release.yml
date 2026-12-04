@@ -96,18 +96,7 @@ jobs:
         with:
           path: binaries
       - name: Assemble dist
-        run: |
-          set -euo pipefail
-          mkdir dist
-          lipo -create \
-            binaries/binary-aarch64-apple-darwin/slimetrail \
-            binaries/binary-x86_64-apple-darwin/slimetrail \
-            -output dist/slimetrail-macos-universal
-          cp binaries/binary-aarch64-unknown-linux-gnu/slimetrail dist/slimetrail-linux-aarch64
-          cp binaries/binary-x86_64-unknown-linux-gnu/slimetrail dist/slimetrail-linux-x86_64
-          chmod +x dist/*
-          (cd dist && shasum -a 256 slimetrail-* > SHA256SUMS)
-          cat dist/SHA256SUMS
+        run: bash scripts/build-release.sh --binaries binaries
       - name: Verify version matches tag
         run: |
           set -euo pipefail

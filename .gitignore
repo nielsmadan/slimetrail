@@ -2,6 +2,7 @@
 /.local/
 /.cache/
 /dist/
+/binaries/
 /.dist-stage.*/
 /.dist-old.*/
 __pycache__/

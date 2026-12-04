@@ -23,7 +23,18 @@ ALL_TARGETS=(
 )
 
 targets=("${ALL_TARGETS[@]}")
-if [ "$#" -gt 0 ]; then
+binaries=""
+if [ "${1:-}" = "--binaries" ]; then
+    if [ "$#" -ne 2 ]; then
+        echo "usage: build-release.sh --binaries DIR" >&2
+        exit 1
+    fi
+    if [ ! -d "$2" ]; then
+        echo "binaries directory not found: $2" >&2
+        exit 1
+    fi
+    binaries="$(cd "$2" && pwd)"
+elif [ "$#" -gt 0 ]; then
     targets=("$@")
 fi
 
@@ -48,23 +59,31 @@ else
 fi
 
 built_path() {
-    echo "$repo_root/target/$1/release/slimetrail"
+    if [ -n "$binaries" ]; then
+        echo "$binaries/binary-$1/slimetrail"
+    else
+        echo "$repo_root/target/$1/release/slimetrail"
+    fi
 }
 
-installed="$(rustup target list --installed)"
-for target in "${targets[@]}"; do
-    if ! grep -qx "$target" <<<"$installed"; then
-        echo "target $target is not installed — run: rustup target add $target" >&2
-        exit 1
-    fi
-done
+if [ -z "$binaries" ]; then
+    installed="$(rustup target list --installed)"
+    for target in "${targets[@]}"; do
+        if ! grep -qx "$target" <<<"$installed"; then
+            echo "target $target is not installed — run: rustup target add $target" >&2
+            exit 1
+        fi
+    done
+fi
 
 stage="$(mktemp -d "$repo_root/.dist-stage.XXXXXX")"
 
-for target in "${targets[@]}"; do
-    echo "Building $target..."
-    timeout 900 cargo build --locked --release --target "$target"
-done
+if [ -z "$binaries" ]; then
+    for target in "${targets[@]}"; do
+        echo "Building $target..."
+        timeout 900 cargo build --locked --release --target "$target"
+    done
+fi
 
 has() {
     [[ " ${targets[*]} " == *" $1 "* ]]

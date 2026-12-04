@@ -81,6 +81,20 @@ build:
 build-release *targets:
     @timeout 900 bash scripts/build-release.sh "$@"
 
+# Assemble dist/ from <binaries>/binary-<target>/slimetrail and check its version against Cargo.toml.
+check-dist binaries="binaries":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    bash scripts/build-release.sh --binaries "{{binaries}}"
+    expected="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"
+    actual="$(./dist/slimetrail-macos-universal --version)"
+    actual="${actual#slimetrail }"
+    if [ "$actual" != "$expected" ]; then
+        echo "assembled binary version $actual does not match Cargo.toml version $expected" >&2
+        exit 1
+    fi
+    echo "dist verified at version $expected"
+
 [positional-arguments]
 release *args:
     @curtains "$@"
