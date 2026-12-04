@@ -11,6 +11,7 @@ pre-commit:
       run: just check-staged-secrets
 
 pre-push:
+  piped: true
   commands:
     check:
-      run: just check-all
+      run: curtains run -- just check-all

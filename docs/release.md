@@ -54,12 +54,13 @@ history and signing and push credentials. Policy lives in
 [`scripts/release.json`](../scripts/release.json). `just release --dry-run` previews the proposal;
 `just release patch`, `minor` or an exact version selects the version.
 
-Curtains runs `just check-all`, asks for confirmation, then runs the release stage:
-`scripts/prepare_release.py` updates the Cargo manifest and lock versions, and Curtains adds the
-release's entry to the top of `CHANGELOG.md`. Only those three files may change. It commits
-`chore: release VERSION`, creates a signed annotated `vVERSION` tag, and pushes the branch and tag
-atomically. This is a publication command, distinct from building or installing locally. Agents
-never push or run a publishing release unless the user explicitly asks.
+Curtains runs `just check-all` (skipped when the pre-push hook passed it on the same tree), asks for
+confirmation, then runs the release stage: `scripts/prepare_release.py` updates the Cargo manifest
+and lock versions, and Curtains adds the release's entry to the top of `CHANGELOG.md`. Only those
+three files may change. It commits `chore: release VERSION`, creates a signed annotated `vVERSION`
+tag, and pushes the branch and tag atomically. This is a publication command, distinct from building
+or installing locally. Agents never push or run a publishing release unless the user explicitly
+asks.
 
 The [tag workflow](../.github/workflows/release.yml) validates tag ancestry, runs the quality,
 coverage and minimum-Rust gates while building all targets (publishing waits for both), verifies the

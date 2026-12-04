@@ -33,8 +33,9 @@ explicit `just install`.
 | `just install` / `just uninstall` | Cargo installation; respects `CARGO_INSTALL_ROOT` |
 
 The pre-commit hook checks changed Rust and Python files and scans staged changes for secrets;
-pre-push runs `just check-all`. Secret scans never follow symlinks, and the worktree scan covers
-tracked and unignored files only, excluding private `.local` indexes.
+pre-push runs `just check-all` through `curtains run`, so pushing needs `curtains` on `PATH` and
+`just release` skips the check when the push already passed it. Secret scans never follow symlinks,
+and the worktree scan covers tracked and unignored files only, excluding private `.local` indexes.
 
 ## Code and tests
 

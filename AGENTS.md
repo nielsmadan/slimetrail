@@ -23,9 +23,9 @@ timeout 900 just build
 
 `just check` runs formatting, Clippy with `pedantic` and `nursery` denied, all Rust tests with
 `--all-features`, the Python tooling tests under `scripts/`, and a secret scan. `just check-all`
-adds cargo-deny, cargo-machete, actionlint and rustdoc; the pre-push hook runs it. Plain `cargo
-test` skips tests that need the `test-hooks` feature. `just setup` installs pinned tools into
-`.cache/tools` and the Lefthook hooks; it does not install `slimetrail` globally.
+adds cargo-deny, cargo-machete, actionlint and rustdoc; the pre-push hook runs it through `curtains
+run`. Plain `cargo test` skips tests that need the `test-hooks` feature. `just setup` installs
+pinned tools into `.cache/tools` and the Lefthook hooks; it does not install `slimetrail` globally.
 
 ## Architecture
 
