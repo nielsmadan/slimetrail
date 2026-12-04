@@ -63,6 +63,7 @@ fn goldens(ctx: &Context, golden: &Value) {
                     mode,
                     offset: 0,
                     max_chars: 100_000,
+                    window: None,
                 },
                 &RefreshOptions::QUERY,
             )
@@ -150,6 +151,7 @@ fn partial_sources_preserve_results_and_status_across_all_apis() {
             mode: ReadMode::Lite,
             offset: 0,
             max_chars: 100,
+            window: None,
         },
         &RefreshOptions::QUERY,
     )
@@ -267,6 +269,7 @@ fn dto_conversions_preserve_wire_shapes_and_fractional_minutes() {
             mode: ReadMode::Log,
             offset: 1,
             max_chars: 3,
+            window: None,
         },
         &RefreshOptions::QUERY,
     )
@@ -377,6 +380,7 @@ fn thinking_blocks_keep_order_ids_kind_weights_and_read_visibility() {
                     mode,
                     offset: 0,
                     max_chars: 1000,
+                    window: None,
                 },
                 &RefreshOptions::QUERY,
             )
@@ -482,6 +486,99 @@ fn search_each_reads_one_snapshot_while_another_refresh_lands() {
     })
     .unwrap();
     assert_eq!(delivered, ["new", "old"]);
+}
+
+#[test]
+fn search_each_keeps_located_hits_on_its_pinned_snapshot_until_break() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    for (id, when) in [
+        ("new", "2026-03-01T00:00:00Z"),
+        ("shifted", "2026-02-01T00:00:00Z"),
+        ("old", "2026-01-01T00:00:00Z"),
+    ] {
+        claude(&ctx, id, None, None, &[event("user", "needle", Some(when))]);
+    }
+    let mut opt = options("needle");
+    opt.sort = Sort::Recent;
+    opt.with_locations = true;
+    let mut delivered = Vec::new();
+    let pinned = search_each(&ctx, &opt, &RefreshOptions::FULL, &mut |hit| {
+        assert_eq!(hit.snippet_locations, Some(vec![Some(0)]));
+        delivered.push(hit.clone());
+        if delivered.len() == 1 {
+            claude(
+                &ctx,
+                "shifted",
+                None,
+                None,
+                &[
+                    event("assistant", "inserted first entry", None),
+                    event("user", "needle", Some("2026-02-01T00:00:00Z")),
+                ],
+            );
+            let updated = refresh(&ctx, &opt.filter.agents, &RefreshOptions::FULL)?;
+            assert_eq!(updated.data.unwrap().reparsed, 1);
+            Ok(ControlFlow::Continue(()))
+        } else {
+            Ok(ControlFlow::Break(()))
+        }
+    })
+    .unwrap()
+    .data
+    .unwrap();
+    assert_eq!(pinned.count, 2);
+    assert_eq!(pinned.results, delivered);
+    assert_eq!(delivered[1].session.key.id, "shifted");
+    let current = found(&ctx, &opt);
+    assert_eq!(current.results[1].session.key.id, "shifted");
+    assert_eq!(current.results[1].snippet_locations, Some(vec![Some(1)]));
+}
+
+#[test]
+fn cold_search_preview_only_prefixes_entry_snippets_when_requested() {
+    #[derive(Default)]
+    struct Preview(std::cell::RefCell<Vec<Option<String>>>);
+    impl Observer for Preview {
+        fn observe(&self, _: RefreshEvent) {}
+        fn cold_search_match(&self, _: &SessionKey, snippet: Option<&str>) {
+            self.0.borrow_mut().push(snippet.map(str::to_owned));
+        }
+    }
+
+    for (with_locations, title, max_snippets, expected) in [
+        (false, None, 1, Some("[assistant/message] needle")),
+        (true, None, 1, Some("[entry 1] [assistant/message] needle")),
+        (true, Some("needle"), 1, Some("[title] needle")),
+        (true, None, 0, None),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path());
+        claude(
+            &ctx,
+            "cold",
+            title,
+            None,
+            &[
+                event("user", "not matching", None),
+                event("assistant", "needle", None),
+            ],
+        );
+        let mut opt = options("needle");
+        opt.with_locations = with_locations;
+        opt.max_snippets = max_snippets;
+        let preview = Preview::default();
+        search(
+            &ctx,
+            &opt,
+            &RefreshOptions {
+                observer: Some(&preview),
+                ..RefreshOptions::QUERY
+            },
+        )
+        .unwrap();
+        assert_eq!(preview.0.into_inner(), [expected.map(str::to_owned)]);
+    }
 }
 
 #[test]

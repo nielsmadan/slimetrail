@@ -7,6 +7,7 @@ use crate::{
 use std::{
     fs::File,
     io::{BufReader, BufWriter, Seek},
+    ops::RangeInclusive,
 };
 
 struct Staged {
@@ -26,6 +27,7 @@ impl IndexSession {
     pub(crate) fn exact_entries(
         &mut self,
         key: &SessionKey,
+        bounds: Option<&RangeInclusive<u64>>,
         emit: &mut dyn FnMut(Entry) -> Result<()>,
     ) -> Result<Envelope<Session>> {
         self.pin()?;
@@ -61,7 +63,7 @@ impl IndexSession {
                     .flatten()
                     .cloned(),
             );
-            self.visit_entries(key, emit)?;
+            self.visit_entries_in(key, bounds, emit)?;
             return envelope(indexed, diagnostics);
         }
         let Some(mut raw) = raw else {
@@ -74,7 +76,7 @@ impl IndexSession {
                 check: PrefixCheck::Whole,
             });
         }
-        self.visit_live_exact(reader.as_ref(), previous, raw, diagnostics, emit)
+        self.visit_live_exact(reader.as_ref(), previous, raw, diagnostics, bounds, emit)
     }
 
     fn visit_live_exact(
@@ -83,15 +85,16 @@ impl IndexSession {
         previous: &DiscoveryCache,
         mut raw: RawSession,
         mut diagnostics: Vec<Diagnostic>,
+        bounds: Option<&RangeInclusive<u64>>,
         emit: &mut dyn FnMut(Entry) -> Result<()>,
     ) -> Result<Envelope<Session>> {
-        let mut staged = self.stage_exact(reader, &raw)?;
+        let mut staged = self.stage_exact(reader, &raw, bounds)?;
         if staged.is_none() {
             let found = discover(reader, &self.context, &raw.key, previous, None);
             diagnostics = found.diagnostics;
             if let Some(fresh) = found.raw {
                 raw = fresh;
-                staged = self.stage_exact(reader, &raw)?;
+                staged = self.stage_exact(reader, &raw, bounds)?;
             }
         }
         let Some(staged) = staged else {
@@ -104,12 +107,17 @@ impl IndexSession {
             return envelope(None, diagnostics);
         };
         if staged.prefix != 0 {
-            self.visit_entries(&raw.key, &mut |entry| {
-                if entry.index < staged.prefix {
-                    emit(entry)?;
-                }
-                Ok(())
-            })?;
+            if let Some(bounds) = bounds {
+                let prefix_bounds = *bounds.start()..=(*bounds.end()).min(staged.prefix - 1);
+                self.visit_entries_in(&raw.key, Some(&prefix_bounds), emit)?;
+            } else {
+                self.visit_entries(&raw.key, &mut |entry| {
+                    if entry.index < staged.prefix {
+                        emit(entry)?;
+                    }
+                    Ok(())
+                })?;
+            }
         }
         let tail = serde_json::Deserializer::from_reader(BufReader::new(staged.tail));
         for entry in tail.into_iter::<Entry>() {
@@ -119,7 +127,12 @@ impl IndexSession {
         envelope(Some(staged.session), diagnostics)
     }
 
-    fn stage_exact(&self, reader: &dyn Source, raw: &RawSession) -> Result<Option<Staged>> {
+    fn stage_exact(
+        &self,
+        reader: &dyn Source,
+        raw: &RawSession,
+        bounds: Option<&RangeInclusive<u64>>,
+    ) -> Result<Option<Staged>> {
         let transcript = reader.transcript(raw);
         let before = transcript.and_then(refresh::stat);
         if transcript.is_some() && before.is_none() {
@@ -134,6 +147,9 @@ impl IndexSession {
         let mut stage_failed = false;
         let parsed = reader.parse(raw, &mut |entry| {
             refresh::advance_entry(&mut expected, entry.index)?;
+            if bounds.is_some_and(|bounds| !bounds.contains(&entry.index)) {
+                return Ok(());
+            }
             let write = serde_json::to_writer(&mut tail, &entry);
             stage_failed |= write.is_err();
             write.map_err(Error::from)
@@ -243,4 +259,47 @@ fn envelope(session: Option<Session>, diagnostics: Vec<Diagnostic>) -> Result<En
         diagnostics,
         data: session,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Agent, sources::source_for, testing::context};
+    use std::fs;
+
+    #[test]
+    fn live_staging_keeps_only_window_payloads_and_collects_later_diagnostics() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path());
+        fs::create_dir_all(&ctx.roots.claude_projects).unwrap();
+        fs::write(
+            ctx.roots.claude_projects.join("fixture.jsonl"),
+            concat!(
+                "{\"type\":\"user\",\"sessionId\":\"fixture\",\"message\":\"before\"}\n",
+                "{\"type\":\"assistant\",\"message\":\"selected\"}\n",
+                "{\"type\":\"user\",\"message\":\"after\"}\n",
+                "malformed\n",
+            ),
+        )
+        .unwrap();
+        let reader = source_for(&ctx, Agent::Claude).unwrap();
+        let found = reader.discover(&ctx, &DiscoveryCache::default()).unwrap();
+        let raw = &found.sessions[0];
+        let index = IndexSession::open(&ctx).unwrap();
+        let staged = index
+            .stage_exact(reader.as_ref(), raw, Some(&(1..=1)))
+            .unwrap()
+            .unwrap();
+        assert_eq!(staged.diagnostics[0].code, "malformed_records");
+        let tail = serde_json::Deserializer::from_reader(BufReader::new(staged.tail));
+        let entries = tail
+            .into_iter::<Entry>()
+            .collect::<serde_json::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            (entries[0].index, entries[0].text.as_str()),
+            (1, "selected")
+        );
+    }
 }

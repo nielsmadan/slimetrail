@@ -363,9 +363,45 @@ pub enum CaseMode {
     Sensitive,
     Insensitive,
 }
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EntryFilter {
+    pub roles: BTreeSet<String>,
+    pub human_only: bool,
+    pub since: Option<Timestamp>,
+    pub until: Option<Timestamp>,
+}
+
+impl EntryFilter {
+    pub(crate) fn is_active(&self) -> bool {
+        !self.roles.is_empty() || self.human_only || self.since.is_some() || self.until.is_some()
+    }
+
+    pub(crate) fn accepts(
+        &self,
+        role: &str,
+        kind: &str,
+        automated: bool,
+        timestamp: Option<Timestamp>,
+    ) -> bool {
+        (self.roles.is_empty() || self.roles.contains(role))
+            && (!self.human_only
+                || (role == "user" && kind == Kind::Message.as_str() && !automated))
+            && self
+                .since
+                .is_none_or(|since| timestamp.is_some_and(|ts| ts >= since))
+            && self
+                .until
+                .is_none_or(|until| timestamp.is_some_and(|ts| ts < until))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchOptions {
     pub filter: Filter,
+    #[serde(default)]
+    pub entry_filter: EntryFilter,
+    #[serde(default)]
+    pub with_locations: bool,
     pub query: String,
     pub regex: bool,
     pub case_mode: CaseMode,
@@ -385,6 +421,8 @@ pub struct SearchHitWithSnippets<Snippet> {
     pub matches: u64,
     pub by_kind: BTreeMap<String, u64>,
     pub snippets: Vec<Snippet>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snippet_locations: Option<Vec<Option<u64>>>,
     pub first_match_at: Option<Timestamp>,
 }
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize, PartialOrd, Ord, Hash)]
@@ -394,11 +432,18 @@ pub enum ReadMode {
     Full,
     Log,
 }
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EntryWindow {
+    pub index: u64,
+    pub context: u64,
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadOptions {
     pub mode: ReadMode,
     pub offset: usize,
     pub max_chars: usize,
+    #[serde(default)]
+    pub window: Option<EntryWindow>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadPage {

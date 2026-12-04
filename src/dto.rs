@@ -33,6 +33,8 @@ pub struct SearchHitDtoWithSnippets<Snippet> {
     pub matches: u64,
     pub by_kind: BTreeMap<String, u64>,
     pub snippets: Vec<Snippet>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snippet_locations: Option<Vec<Option<u64>>>,
     pub first_match_ts: Option<String>,
 }
 pub type SearchDataDto = SearchDataDtoWithSnippets<String>;
@@ -337,6 +339,7 @@ impl<Snippet: Clone> TryFrom<&SearchHitWithSnippets<Snippet>>
             matches: hit.matches,
             by_kind: hit.by_kind.clone(),
             snippets: hit.snippets.clone(),
+            snippet_locations: hit.snippet_locations.clone(),
             first_match_ts: hit.first_match_at.map(format_timestamp).transpose()?,
         })
     }

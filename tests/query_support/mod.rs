@@ -23,6 +23,8 @@ pub(crate) fn filter(agent: Agent) -> Filter {
 }
 pub(crate) fn options(query: &str) -> SearchOptions {
     SearchOptions {
+        entry_filter: EntryFilter::default(),
+        with_locations: false,
         filter: filter(Agent::Claude),
         query: query.into(),
         regex: false,

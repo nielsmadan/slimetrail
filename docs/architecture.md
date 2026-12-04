@@ -298,6 +298,14 @@ scheme. Unicode word-boundary assertions push the regex crate off its lazy DFA f
 so each document is first checked with the unwrapped regex and only matching documents run the
 wrapped one.
 
+Entry filters use the same normalized role, kind, automation flag and millisecond timestamp for
+live entries and indexed documents. They restrict verification before match tallies, snippets and
+top-N admission. An active entry filter excludes native-title documents; the kind filter alone does
+not. Neither candidate selection nor stored data changes. Opt-in snippet locations copy the dense
+normalized ordinal from the matching entry; a native title has no ordinal. Rewrites can shift these
+positions, and search's existing prefix spot check does not promise to catch a middle rewrite during
+an append.
+
 ## Live search and background maintenance
 
 Search pins its reader before accessing cached source fingerprints and append checkpoints. Discovery
@@ -310,8 +318,12 @@ finish. Appended sessions retain counts and bounded snippets until their indexed
 
 The CLI and Query-mode API resolve an exact ref against the selected native store. Read and entries
 reuse a current indexed session; changed records are staged privately and validated before the first
-entry is delivered. The same renderer handles pagination and read modes for indexed and live
-entries.
+entry is delivered. A read window passes inclusive ordinal bounds through this same visitor:
+SQLite selects the bounded rows, and a live parse validates every emitted ordinal and reaches its
+final status but stages only entries in range. An append clips its verified indexed prefix and
+stages the in-range tail in the same order. Coverage diagnostics still describe the source, not
+just the window. The renderer applies the mode after the bounds and counts characters only in what
+it renders. Anchor presence and visibility are checked separately from source completeness.
 
 After releasing the search snapshot, the CLI schedules maintenance for the agents with pending
 changes. A paused output consumer can hold that snapshot until it finishes reading. Foreground
@@ -332,9 +344,10 @@ capped at 512 search documents and 1 MiB of entry text. If these sessions fill t
 window, the search can finish there. Otherwise the prefilter collects candidate document ids for the
 in-scope session keys (FTS rowids ∪ NUL documents, kind filter applied) without reading text;
 regexes and other unprefiltered queries scan every in-scope session instead. Each session is then
-hydrated on its own with visibility and kinds re-applied, native titles preserved and text read only
-for accepted documents: candidate ids are fetched by rowid seek, a scan walks the session index in
-entry order with no sort. `--sort recent`, `least-recent` and `oldest` walk sessions by `updated_at`
+hydrated on its own with visibility and kinds reapplied. Candidate ids are fetched by rowid seek;
+a scan walks the session index in entry order with no sort. The metadata predicate rejects entries
+before Rust decodes their text, although SQLite can still evaluate the existing payload projection.
+`--sort recent`, `least-recent` and `oldest` walk sessions by `updated_at`
 newest or oldest first or by `started_at` oldest first (sessions without that time last, ties
 ordered by score, agent, id), emit each session once its tie group is complete and stop after
 `--max-results`; `--sort score` and `first-match` keep a bounded top-N and emit it at the end. A
@@ -343,8 +356,8 @@ the live tail alike. Sessions sharing a walk timestamp must all be scored before
 that group can be emitted. `search_each` streams hits to a callback that returns `ControlFlow`;
 after `Break` the returned result holds exactly the hits delivered, including the one that broke,
 and `search` is `search_each` with a callback that always continues. Read pages stream entries but
-must visit the complete rendered session to calculate `total_chars`. Timeline selects event metadata
-only, retaining in-window events and missing-timestamp counts without loading entry text. See
+must count all the text in the rendered session or selected window to calculate `total_chars`.
+Timeline selects event metadata only, retaining in-window events and missing-timestamp counts without loading entry text. See
 [performance](performance.md) for measured costs.
 
 ## Private SQLite snapshots

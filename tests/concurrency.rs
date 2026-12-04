@@ -67,6 +67,8 @@ fn ready(worker: &mut Worker) {
 
 fn options() -> SearchOptions {
     SearchOptions {
+        entry_filter: EntryFilter::default(),
+        with_locations: false,
         filter: Filter {
             agents: BTreeSet::from([Agent::Claude]),
             cwd: "/".into(),

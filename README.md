@@ -53,6 +53,7 @@ slimetrail search -i 'Result<T>' --agent codex
 slimetrail search -w rust --scope all
 slimetrail search 'timeout|retry' --regex --agent claude,pi --days 7
 slimetrail search 'migration' --app slimetrail --kind message,meta --sort score
+slimetrail search 'migration' --human-only --since 2026-11-01 --with-locations
 ```
 
 A query is a literal substring with smart case: it matches case-sensitively only when it contains an
@@ -73,6 +74,9 @@ working directory and highlighted snippets. `-l` prints only the refs, one per l
 | `--cwd PATH` / `--app TEXT` | Change the target directory, or match a substring of the session's directory. |
 | `--days N` | Only sessions whose source changed in the last N days. |
 | `--kind message,tool,meta` | Only search these entry kinds. |
+| `--role ROLE[,ROLE…]` / `--human-only` | Match exact entry roles or restrict to messages a person typed. |
+| `--since WHEN` / `--until WHEN` | Bound entry timestamps, independently of source freshness. |
+| `--with-locations` | Include snippet entry numbers for jumping into a transcript. |
 | `--sort recent\|least-recent\|oldest\|first-match\|score` | Last activity newest first (text default) or oldest first, first activity, earliest matching entry, or best match (JSON default). |
 | `--max-results N` | Return at most N sessions; default 50. |
 | `--format json` | Print one JSON document; see [JSON output](docs/user/json.md). |
@@ -86,15 +90,18 @@ Use a returned `ref` (`agent:id`) to read the session or stream its entries:
 ```sh
 ref=$(slimetrail search -l 'flaky test' --scope all | head -n 1)
 slimetrail read "$ref" --mode log
+slimetrail read codex:SESSION_ID --around-entry 42
 slimetrail read codex:SESSION_ID --max-chars 4000 --offset 4000 --format json
 slimetrail entries codex:SESSION_ID --format json
 slimetrail sessions --scope all
 slimetrail timeline --days 7 --time-zone Europe/Berlin
 ```
 
-`read` shows messages by default; `--mode full` adds metadata and reasoning, and `--mode log` adds
-tool calls and output. `timeline` groups activity into spans and daily active minutes. See [reading
-and listing sessions](docs/user/sessions.md).
+Without a window, `read` shows messages by default. `--mode full` adds metadata and reasoning, and
+`--mode log` adds tool calls and output. To jump to a search match labelled `[entry 42]`, pass its
+ref and `--around-entry 42`. The window includes up to two neighbors on either side and uses log
+mode by default. `timeline` groups activity into spans and daily active minutes. See [reading and
+listing sessions](docs/user/sessions.md).
 
 ## The index
 

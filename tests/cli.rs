@@ -144,11 +144,183 @@ fn search_complete_empty_partial_and_fatal_envelopes() {
 }
 
 #[test]
+fn search_roles_are_exact_and_comma_separated_or_repeated() {
+    let fixture = Fixture::new();
+    fixture.write("Second input");
+    for (flags, matches) in [
+        (&["--role", "assistant,user", "--role", "unknown"][..], 2),
+        (&["--role", "assistant", "--role", "user"][..], 2),
+        (&["--role", "User"][..], 0),
+        (&["--role", "assistant", "--human-only"][..], 0),
+        (&["--human-only"][..], 1),
+    ] {
+        assert_eq!(fixture.occurrences(&[&["Second"], flags].concat()), matches);
+    }
+    let non_search = fixture.run(&["sessions", "--role", "user"]);
+    assert_eq!(non_search.status.code(), Some(2));
+}
+
+#[test]
+fn search_date_bounds_are_independent_and_cover_a_local_dst_day() {
+    let fixture = Fixture::new();
+    let path = fixture.root().join("codex/sessions/sample.jsonl");
+    let records = [
+        (Some("2026-11-01T03:59:59.999Z"), "needle before"),
+        (Some("2026-11-01T04:00:00Z"), "needle start"),
+        (Some("2026-11-02T04:59:59.999Z"), "needle late"),
+        (Some("2026-11-02T05:00:00Z"), "needle after"),
+        (Some("2090-01-01T00:00:00Z"), "needle future"),
+        (None, "needle untimed"),
+    ];
+    let mut transcript = json!({"type":"session_meta","payload":{"id":"sample"}}).to_string();
+    for (timestamp, content) in records {
+        transcript.push('\n');
+        transcript.push_str(&json!({"type":"response_item","timestamp":timestamp,"payload":{"type":"message","role":"user","content":content}}).to_string());
+    }
+    fs::write(&path, transcript + "\n").unwrap();
+    let query = |flags: &[&str]| {
+        fixture.json(
+            &[
+                &[
+                    "search",
+                    "needle",
+                    "--agent=codex",
+                    "--scope=all",
+                    "--time-zone=America/New_York",
+                ],
+                flags,
+            ]
+            .concat(),
+            0,
+        )
+    };
+    let day = ["--since", "2026-11-01", "--until", "2026-11-01"];
+    let local = query(&day);
+    let hit = &local["data"]["results"][0];
+    assert_eq!(hit["ref"], "codex:sample");
+    assert_eq!(hit["matches"], 2);
+    assert_eq!(hit["score"], 6);
+    assert_eq!(hit["first_match_ts"], "2026-11-01T04:00:00Z");
+    assert_eq!(
+        hit["snippets"],
+        json!(["[user/message] needle start", "[user/message] needle late"])
+    );
+    let mixed = query(&[
+        "--since",
+        "2026-11-01T00:00:00",
+        "--until",
+        "2026-11-02T01:00:00-04:00",
+    ]);
+    assert_eq!(mixed["data"], local["data"]);
+    assert_eq!(
+        query(&["--until", "2026-11-01"])["data"]["results"][0]["matches"],
+        3
+    );
+    assert_eq!(
+        query(&["--since", "2026-11-01"])["data"]["results"][0]["matches"],
+        4
+    );
+    assert_eq!(
+        query(&["--since", "2090-01-01T00:00:00Z"])["data"]["results"][0]["matches"],
+        1
+    );
+
+    assert_eq!(
+        query(&["--since", "20261101", "--until", "20261101"])["data"],
+        local["data"]
+    );
+    let day_and_freshness = [&day[..], &["--days", "7"]].concat();
+    assert_eq!(query(&day_and_freshness)["data"], local["data"]);
+    fs::File::open(path)
+        .unwrap()
+        .set_modified(std::time::SystemTime::UNIX_EPOCH)
+        .unwrap();
+    assert_eq!(query(&day_and_freshness)["data"]["results"], json!([]));
+    assert_eq!(query(&day)["data"]["results"][0]["matches"], 2);
+}
+
+#[test]
+fn search_rejects_bad_entry_bounds_without_writing_the_index() {
+    let fixture = Fixture::new();
+    fixture.write("needle");
+    for (flags, message, zone) in [
+        (
+            &["--since", "bad"][..],
+            "expected ISO date or datetime",
+            "UTC",
+        ),
+        (
+            &["--since", "2026-11-01T01:30:00"][..],
+            "ambiguous or nonexistent local datetime",
+            "America/New_York",
+        ),
+        (
+            &["--until", "9999-12-30T12:00:00-20:00"][..],
+            "invalid timestamp",
+            "UTC",
+        ),
+        (&["--until", "9999-12-31"][..], "invalid timestamp", "UTC"),
+        (
+            &["--since", "2026-11-01T12:00:00+25:59:59.999"][..],
+            "expected ISO date or datetime",
+            "UTC",
+        ),
+        (&["--since", "9999-12-31"][..], "invalid timestamp", "UTC"),
+        (
+            &["--since", "2026-03-08T02:30:00"][..],
+            "ambiguous or nonexistent local datetime",
+            "America/New_York",
+        ),
+        (
+            &[
+                "--since",
+                "2026-11-01T00:00:00.000100Z",
+                "--until",
+                "2026-11-01T00:00:00.000900Z",
+            ][..],
+            "since must precede until",
+            "UTC",
+        ),
+        (
+            &["--since", "2026-11-02", "--until", "2026-10-31"][..],
+            "since must precede until",
+            "UTC",
+        ),
+    ] {
+        let args = [
+            &["search", "needle", "--agent=codex", "--time-zone", zone],
+            flags,
+        ]
+        .concat();
+        let result = fixture.json(&args, 2);
+        assert_eq!(result["data"], Value::Null);
+        assert!(
+            result["diagnostics"][0]["message"]
+                .as_str()
+                .unwrap()
+                .contains(message),
+            "{result}"
+        );
+        assert!(!fixture.root().join("index").exists());
+    }
+    let text = fixture.run(&["search", "needle", "--since", "bad", "--agent=codex"]);
+    assert_eq!(text.status.code(), Some(2));
+    assert_eq!(text.stdout, b"");
+    assert!(!fixture.root().join("index").exists());
+}
+
+#[test]
 fn read_pages_concatenate_unicode_and_entries_finalize_metadata() {
     let fixture = Fixture::new();
     fixture.write("café 🐌 needle");
     let full = fixture.json(&["read", "codex:sample"], 0);
+    assert_eq!(
+        full,
+        fixture.json(&["read", "codex:sample", "--mode=lite"], 0)
+    );
+    assert_eq!(full["data"]["mode"], "lite");
     let body = full["data"]["body"].as_str().unwrap();
+    assert!(!body.contains("[entry "));
     let mut actual = String::new();
     let mut offset = 0;
     loop {
@@ -902,6 +1074,15 @@ fn post_read_timestamp_errors_keep_private_text_out_of_diagnostics() {
     )
     .unwrap();
     drop(db);
+    let missing = fixture.json(&["read", "codex:sample", "--around-entry=2"], 2);
+    assert!(
+        missing["diagnostics"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("re-search")
+    );
+    let visible = fixture.json(&["read", "codex:sample", "--around-entry=1"], 2);
+    assert_eq!(visible["diagnostics"][0]["message"], "invalid timestamp");
     for format in ["json", "text"] {
         let output = fixture.run(&["read", "codex:sample", "--format", format]);
         assert_eq!(output.status.code(), Some(2));
@@ -1056,7 +1237,13 @@ fn malformed_source_stderr_has_identity_and_preserves_text_read_stdout() {
 }
 
 fn tool_session(fixture: &Fixture) {
-    let output = format!("early-literal {} late-literal", "x".repeat(10_000));
+    tool_session_with_output(
+        fixture,
+        &format!("early-literal {} late-literal", "x".repeat(10_000)),
+    );
+}
+
+fn tool_session_with_output(fixture: &Fixture, output: &str) {
     let records = [
         json!({"type":"session_meta","payload":{"id":"tool","cwd":fixture.root().join("work/app")}}),
         json!({"type":"response_item","timestamp":"2026-10-25T00:30:00Z","payload":{"type":"function_call_output","call_id":"c1","output":output}}),
@@ -1072,6 +1259,241 @@ fn tool_session(fixture: &Fixture) {
             + "\n",
     )
     .unwrap();
+}
+
+#[test]
+fn compact_tool_snippet_jumps_to_the_full_log_entry() {
+    let fixture = Fixture::new();
+    tool_session(&fixture);
+    let mut args = search_args("late-literal");
+    args.push("--with-locations");
+    let result = fixture.json(&args, 0);
+    let hit = &result["data"]["results"][0];
+    assert!(
+        !hit["snippets"][0]
+            .as_str()
+            .unwrap()
+            .contains("early-literal")
+    );
+    assert_eq!(hit["snippet_locations"], json!([0]));
+    let key = hit["ref"].as_str().unwrap();
+    let index = hit["snippet_locations"][0].as_u64().unwrap().to_string();
+    let args = ["read", key, "--around-entry", &index, "--entry-context=0"];
+    let page = fixture.json(&args, 0);
+    assert_eq!(page["data"]["mode"], "log");
+    let body = format!(
+        "[entry 0] 2026-10-25T00:30:00Z [function_call_output/tool]\nearly-literal {} late-literal\n\n",
+        "x".repeat(10_000)
+    );
+    assert_eq!(page["data"]["body"], body);
+    let truncated = fixture.run(&[&args[..], &["--max-chars=4"]].concat());
+    assert_eq!(truncated.status.code(), Some(0));
+    assert_eq!(truncated.stdout, b"[ent");
+    assert_eq!(truncated.stderr, b"Transcript truncated; continue with --offset 4 --around-entry 0 --entry-context 0 --mode log\n");
+}
+
+#[test]
+fn window_text_escapes_tool_output_after_pagination_without_changing_json_or_ordinary_read() {
+    let fixture = Fixture::new();
+    let raw = "α\x1b[31mred\r\nβ\t\u{202e}\u{2069}\u{85}\0end";
+    tool_session_with_output(&fixture, raw);
+    let args = [
+        "read",
+        "codex:tool",
+        "--around-entry=0",
+        "--entry-context=0",
+    ];
+    let heading = "2026-10-25T00:30:00Z [function_call_output/tool]\n";
+    let body = format!("[entry 0] {heading}{raw}\n\n");
+    let escaped = format!(
+        "[entry 0] {heading}α\\u{{1b}}[31mred\\r\nβ\\t\\u{{202e}}\\u{{2069}}\\u{{85}}\\u{{0}}end\n\n"
+    );
+    let whole = fixture.json(&args, 0);
+    assert_eq!(whole["data"]["body"], body);
+    assert_eq!(whole["data"]["total_chars"], body.chars().count());
+    let output = fixture.run(&args);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, escaped.as_bytes());
+    let ordinary = fixture.run(&["read", "codex:tool", "--mode=log"]);
+    assert!(ordinary.status.success(), "{ordinary:?}");
+    let ordinary_prefix = format!("{heading}{raw}\n\n");
+    assert!(ordinary.stdout.starts_with(ordinary_prefix.as_bytes()));
+
+    let split = body.chars().position(|ch| ch == '\x1b').unwrap() + 1;
+    let split_value = split.to_string();
+    let first_args = [&args[..], &["--max-chars", &split_value]].concat();
+    let first = fixture.run(&first_args);
+    assert!(first.status.success(), "{first:?}");
+    assert!(first.stdout.ends_with(b"\\u{1b}"));
+    assert_eq!(
+        first.stderr,
+        format!("Transcript truncated; continue with --offset {split} --around-entry 0 --entry-context 0 --mode log\n").into_bytes()
+    );
+    let first_json = fixture.json(&first_args, 0);
+    assert_eq!(first_json["data"]["next_offset"], split);
+    assert_eq!(
+        first_json["data"]["body"],
+        body.chars().take(split).collect::<String>()
+    );
+    let second_args = [&args[..], &["--offset", &split_value]].concat();
+    let second = fixture.run(&second_args);
+    assert!(second.status.success(), "{second:?}");
+    assert_eq!([first.stdout, second.stdout].concat(), escaped.as_bytes());
+    assert_eq!(
+        fixture.json(&second_args, 0)["data"]["body"],
+        body.chars().skip(split).collect::<String>()
+    );
+}
+
+#[test]
+fn window_reports_hidden_and_missing_targets_after_source_status_is_known() {
+    use std::io::Write;
+
+    let fixture = Fixture::new();
+    tool_session(&fixture);
+    let visible = [
+        "read",
+        "codex:tool",
+        "--around-entry=0",
+        "--entry-context=0",
+    ];
+    let hidden = ["read", "codex:tool", "--around-entry=0", "--mode=full"];
+    let missing = [
+        "read",
+        "codex:tool",
+        "--around-entry=18446744073709551615",
+        "--entry-context=18446744073709551615",
+    ];
+    let full = fixture.json(&visible, 0);
+    for (args, hint) in [
+        (hidden.as_slice(), "use --mode log"),
+        (missing.as_slice(), "re-search"),
+    ] {
+        let result = fixture.json(args, 2);
+        assert_eq!(result["data"], Value::Null);
+        assert_eq!(codes(&result), ["fatal"]);
+        assert!(
+            result["diagnostics"][0]["message"]
+                .as_str()
+                .unwrap()
+                .contains(hint)
+        );
+    }
+
+    let path = fixture.root().join("codex/sessions/tool.jsonl");
+    let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+    writeln!(file, "malformed after requested window").unwrap();
+    for (args, data, expected_codes) in [
+        (
+            visible.as_slice(),
+            &full["data"],
+            &["malformed_records"][..],
+        ),
+        (
+            hidden.as_slice(),
+            &Value::Null,
+            &["malformed_records", "entry_hidden"][..],
+        ),
+        (missing.as_slice(), &Value::Null, &["malformed_records"][..]),
+    ] {
+        let result = fixture.json(args, 1);
+        assert_eq!(result["incomplete"], true);
+        assert_eq!(&result["data"], data);
+        assert_eq!(codes(&result), expected_codes);
+        let diagnostics = result["diagnostics"].as_array().unwrap();
+        assert_eq!(diagnostics[0]["source"], path.to_str().unwrap());
+        if let Some(hint) = diagnostics.get(1) {
+            assert!(hint["message"].as_str().unwrap().contains("use --mode log"));
+        }
+    }
+}
+
+#[test]
+fn partial_opencode_window_keeps_renderable_anchor_and_neighbors() {
+    let fixture = Fixture::new();
+    fixture.write_opencode();
+    let path = fixture.root().join("data/opencode/opencode.db");
+    let source = Connection::open(&path).unwrap();
+    let insert =
+        |seq: i64, data: &str| {
+            source.execute(
+            "INSERT INTO session_message(id,session_id,type,seq,time_created,time_updated,data)
+             VALUES(?1, 'main', 'user', ?1, 1786356001000+1000*?1, 1786356001000+1000*?1, ?2)",
+            rusqlite::params![seq, data],
+        ).unwrap();
+        };
+    insert(
+        2,
+        &json!({"text":"private bad-timestamp marker", "time":{"created":i64::MAX}}).to_string(),
+    );
+    insert(3, &json!({"text":"renderable neighbor"}).to_string());
+    let valid_anchor = ["read", "opencode:main", "--around-entry=0"];
+    let invalid_anchor = ["read", "opencode:main", "--around-entry=1"];
+    let complete = fixture.json(&valid_anchor, 2);
+    assert_eq!(codes(&complete), ["fatal"]);
+    assert_eq!(complete["diagnostics"][0]["message"], "invalid timestamp");
+    insert(4, "private malformed marker");
+    let expected = "[entry 0] 2026-08-10T10:00:01Z [user/message]\nopencode needle\n\n[entry 2] 2026-08-10T10:00:04Z [user/message]\nrenderable neighbor\n\n";
+    for (args, has_page) in [(valid_anchor, true), (invalid_anchor, false)] {
+        let partial = fixture.json(&args, 1);
+        assert_eq!(partial["incomplete"], true);
+        assert_eq!(codes(&partial), ["malformed_records", "read_render_failed"]);
+        assert_eq!(
+            partial["diagnostics"][0]["source"],
+            format!("{}#session=main", path.display())
+        );
+        assert_eq!(
+            partial["diagnostics"][0]["message"],
+            "OpenCode session contains malformed message or part records"
+        );
+        assert_eq!(
+            partial["diagnostics"][1]["message"],
+            "Could not render entries in window: invalid timestamp"
+        );
+        let json = partial.to_string();
+        assert!(!json.contains("private bad-timestamp marker"));
+        assert!(!json.contains("private malformed marker"));
+        if has_page {
+            assert_eq!(partial["data"]["body"], expected);
+            assert_eq!(partial["data"]["total_chars"], expected.chars().count());
+        } else {
+            assert_eq!(partial["data"], Value::Null);
+        }
+    }
+    source
+        .execute(
+            "UPDATE session_v2 SET time_updated=?1 WHERE id='main'",
+            [i64::MAX],
+        )
+        .unwrap();
+    let partial = fixture.json(&valid_anchor, 1);
+    assert_eq!(partial["incomplete"], true);
+    assert_eq!(
+        codes(&partial),
+        [
+            "malformed_records",
+            "read_render_failed",
+            "read_metadata_invalid"
+        ]
+    );
+    assert_eq!(partial["data"]["body"], expected);
+    assert_eq!(partial["data"]["first_ts"], "2026-08-10T10:00:00Z");
+    assert_eq!(partial["data"].get("last_ts"), Some(&Value::Null));
+}
+
+#[test]
+fn window_arguments_require_a_nonnegative_anchor_and_context() {
+    let fixture = Fixture::new();
+    for args in [
+        &["--entry-context=1"][..],
+        &["--around-entry=-1"][..],
+        &["--around-entry=0", "--entry-context=-1"][..],
+    ] {
+        let result = fixture.run(&[&["read", "codex:sample"][..], args].concat());
+        assert_eq!(result.status.code(), Some(2), "{result:?}");
+        assert_eq!(result.stdout, b"");
+        assert!(!fixture.root().join("index").exists());
+    }
 }
 
 fn index_settings(fixture: &Fixture) -> (String, Option<String>) {
@@ -1549,77 +1971,40 @@ fn run_with_writer_held(fixture: &Fixture, args: &[&str]) -> Vec<u8> {
     output.stdout
 }
 
-#[test]
-fn search_ref_reads_appended_entries_before_the_writer_releases_the_index() {
-    use std::io::Write;
-
-    let fixture = Fixture::new();
-    fixture.write("Original café");
-    let path = fixture.root().join("codex/sessions/sample.jsonl");
-    let initial = fs::read_to_string(&path).unwrap();
-    fs::write(&path, initial.trim_end_matches('\n')).unwrap();
-    fixture.json(&["index", "--agent=codex"], 0);
-    let before = fixture.json(&["read", "codex:sample", "--mode", "log"], 0);
-    let prefix = before["data"]["total_chars"].as_u64().unwrap();
-    let lock = fs::File::open(fixture.root().join("index/writer.lock")).unwrap();
-    lock.try_lock().unwrap();
-    let mut transcript = fs::OpenOptions::new().append(true).open(path).unwrap();
-    writeln!(transcript).unwrap();
-    for record in [
-        json!({"type":"response_item","timestamp":"2026-10-25T00:50:00Z","payload":{"type":"message","role":"assistant","content":"appended 🐌 needle"}}),
-        json!({"type":"response_item","timestamp":"2026-10-25T00:51:00Z","payload":{"type":"function_call_output","call_id":"c1","output":"raw tool result"}}),
-    ] {
-        writeln!(transcript, "{record}").unwrap();
-    }
-
-    let run = |args: &[&str]| run_with_writer_held(&fixture, args);
-    let refs = run(&[
-        "search",
-        "--refs-only",
-        "--agent=codex",
-        "--scope=all",
-        "appended 🐌 needle",
-    ]);
-    let key = std::str::from_utf8(&refs).unwrap().trim();
-    assert_eq!(key, "codex:sample");
-
-    let suffix = "2026-10-25T00:50:00Z [assistant/message]\nappended 🐌 needle\n\n2026-10-25T00:51:00Z [function_call_output/tool]\nraw tool result\n\n";
-    let split = suffix.chars().position(|ch| ch == '🐌').unwrap() + 1;
-    let page = |offset: u64, limit: usize| {
-        let output = run(&[
-            "read",
-            key,
-            "--format=json",
-            "--mode=log",
-            "--agent=codex",
-            "--app=unrelated",
-            "--scope=current",
-            "--kind=meta",
-            "--offset",
-            &offset.to_string(),
-            "--max-chars",
-            &limit.to_string(),
-        ]);
-        let response: Value = serde_json::from_slice(&output).unwrap();
-        assert_eq!(response["incomplete"], false);
+fn checkpoint_json(run: &dyn Fn(&[&str]) -> Vec<u8>, args: &[&str]) -> Value {
+    let output = run(&[args, &["--format=json"]].concat());
+    let response: Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(response["incomplete"], false);
+    if args.starts_with(&["read"]) {
         assert_eq!(response["diagnostics"], json!([]));
-        response["data"].clone()
-    };
-    let first = page(prefix, split);
-    assert_eq!(
-        first["body"],
-        suffix.chars().take(split).collect::<String>()
-    );
-    assert_eq!(first["total_chars"], prefix + suffix.chars().count() as u64);
-    let next = first["next_offset"].as_u64().unwrap();
-    assert_eq!(next, prefix + split as u64);
-    let second = page(next, 1000);
-    assert_eq!(
-        second["body"],
-        suffix.chars().skip(split).collect::<String>()
-    );
-    assert_eq!(second["next_offset"], Value::Null);
+    }
+    response["data"].clone()
+}
 
+fn checkpoint_jump(run: &dyn Fn(&[&str]) -> Vec<u8>, expected: &[u64]) -> String {
+    let mut args = search_args("needle");
+    args.push("--with-locations");
+    let result = checkpoint_json(run, &args);
+    let hit = &result["results"][0];
+    assert_eq!(hit["matches"], expected.len());
+    assert_eq!(hit["snippet_locations"], json!(expected));
+    let key = hit["ref"].as_str().unwrap();
+    let entries = checkpoint_json(run, &["entries", key]);
+    let indices: Vec<_> = entries["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["text"].as_str().unwrap().contains("needle"))
+        .map(|entry| entry["index"].as_u64().unwrap())
+        .collect();
+    assert_eq!(indices, expected);
+    let anchored = indices.last().unwrap().to_string();
+    let page = checkpoint_json(run, &["read", key, "--around-entry", &anchored]);
+    assert_eq!(page["mode"], "log");
+    page["body"].as_str().unwrap().into()
+}
+
+fn assert_appended_checkpoint_entries(run: &dyn Fn(&[&str]) -> Vec<u8>, key: &str) {
     let output = run(&[
         "entries",
         key,
@@ -1643,12 +2028,118 @@ fn search_ref_reads_appended_entries_before_the_writer_releases_the_index() {
     assert_eq!(
         stream,
         [
-            json!([0, "Original café"]),
-            json!([1, "Second reply"]),
-            json!([2, "appended 🐌 needle"]),
-            json!([3, "raw tool result"])
+            json!([0, "Earlier nonmatching message"]),
+            json!([1, "Original café needle"]),
+            json!([2, "Second reply needle"]),
+            json!([3, "appended 🐌 needle"]),
+            json!([4, "raw tool result"])
         ]
     );
+}
+
+#[test]
+fn search_ref_reads_appended_entries_before_the_writer_releases_the_index() {
+    use std::io::Write;
+
+    let fixture = Fixture::new();
+    fixture.json(&["index", "--agent=codex"], 0);
+    let lock = fs::File::open(fixture.root().join("index/writer.lock")).unwrap();
+    lock.try_lock().unwrap();
+    fixture.write("Original café needle");
+    let path = fixture.root().join("codex/sessions/sample.jsonl");
+    let earlier = json!({"type":"response_item","timestamp":"2026-10-25T00:20:00Z","payload":{"type":"message","role":"user","content":"Earlier nonmatching message"}});
+    let initial = fs::read_to_string(&path)
+        .unwrap()
+        .replacen('\n', &format!("\n{earlier}\n"), 1)
+        .replace("Second reply", "Second reply needle");
+    fs::write(&path, initial.trim_end_matches('\n')).unwrap();
+    let run = |args: &[&str]| run_with_writer_held(&fixture, args);
+    let cold = checkpoint_jump(&run, &[1, 2]);
+    let indexed_zone = "[entry 1] 2026-10-25T00:30:00Z [user/message]\nOriginal café needle\n\n[entry 2] 2026-10-25T00:40:00Z [assistant/message]\nSecond reply needle\n\n";
+    let earlier_text =
+        "[entry 0] 2026-10-25T00:20:00Z [user/message]\nEarlier nonmatching message\n\n";
+    assert_eq!(cold, format!("{earlier_text}{indexed_zone}"));
+    drop(lock);
+    fixture.json(&["index", "--agent=codex"], 0);
+    let lock = fs::File::open(fixture.root().join("index/writer.lock")).unwrap();
+    lock.lock().unwrap();
+    assert_eq!(checkpoint_jump(&run, &[1, 2]), cold);
+    let before = fixture.json(&["read", "codex:sample", "--mode", "log"], 0);
+    let prefix = before["data"]["total_chars"].as_u64().unwrap();
+    let mut transcript = fs::OpenOptions::new().append(true).open(path).unwrap();
+    writeln!(transcript).unwrap();
+    for record in [
+        json!({"type":"response_item","timestamp":"2026-10-25T00:50:00Z","payload":{"type":"message","role":"assistant","content":"appended 🐌 needle"}}),
+        json!({"type":"response_item","timestamp":"2026-10-25T00:51:00Z","payload":{"type":"function_call_output","call_id":"c1","output":"raw tool result"}}),
+    ] {
+        writeln!(transcript, "{record}").unwrap();
+    }
+
+    let appended_message =
+        "[entry 3] 2026-10-25T00:50:00Z [assistant/message]\nappended 🐌 needle\n\n";
+    assert_eq!(
+        checkpoint_jump(&run, &[1, 2, 3]),
+        format!(
+            "{indexed_zone}{appended_message}[entry 4] 2026-10-25T00:51:00Z [function_call_output/tool]\nraw tool result\n\n"
+        )
+    );
+    let seam = checkpoint_json(
+        &run,
+        &[
+            "read",
+            "codex:sample",
+            "--around-entry=2",
+            "--entry-context=1",
+        ],
+    );
+    assert_eq!(seam["body"], format!("{indexed_zone}{appended_message}"));
+    let refs = run(&[
+        "search",
+        "--refs-only",
+        "--with-locations",
+        "--agent=codex",
+        "--scope=all",
+        "appended 🐌 needle",
+    ]);
+    let key = std::str::from_utf8(&refs).unwrap().trim();
+    assert_eq!(key, "codex:sample");
+
+    let suffix = "2026-10-25T00:50:00Z [assistant/message]\nappended 🐌 needle\n\n2026-10-25T00:51:00Z [function_call_output/tool]\nraw tool result\n\n";
+    let split = suffix.chars().position(|ch| ch == '🐌').unwrap() + 1;
+    let page = |offset: u64, limit: usize| {
+        checkpoint_json(
+            &run,
+            &[
+                "read",
+                key,
+                "--mode=log",
+                "--agent=codex",
+                "--app=unrelated",
+                "--scope=current",
+                "--kind=meta",
+                "--offset",
+                &offset.to_string(),
+                "--max-chars",
+                &limit.to_string(),
+            ],
+        )
+    };
+    let first = page(prefix, split);
+    assert_eq!(
+        first["body"],
+        suffix.chars().take(split).collect::<String>()
+    );
+    assert_eq!(first["total_chars"], prefix + suffix.chars().count() as u64);
+    let next = first["next_offset"].as_u64().unwrap();
+    assert_eq!(next, prefix + split as u64);
+    let second = page(next, 1000);
+    assert_eq!(
+        second["body"],
+        suffix.chars().skip(split).collect::<String>()
+    );
+    assert_eq!(second["next_offset"], Value::Null);
+
+    assert_appended_checkpoint_entries(&run, key);
     drop(lock);
 }
 

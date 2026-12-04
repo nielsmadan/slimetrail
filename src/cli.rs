@@ -3,12 +3,13 @@ use clap::{
     builder::{PossibleValuesParser, TypedValueParser},
     error::{ContextKind, ContextValue, ErrorKind},
 };
-use jiff::{Timestamp, civil, tz::TimeZone};
+use jiff::{Timestamp, civil, fmt::temporal::DateTimeParser, tz::TimeZone};
 use serde::Serialize;
 use slimetrail::{
     Admission, Agent, Archived, BuildPolicy, CaseMode, Context, Coverage, Diagnostic, Entry,
-    Envelope, Error, Filter, JobEstimate, Kind, Observer, ReadMode, ReadOptions, RefreshOptions,
-    Result, Scope, SearchOptions, Session, SessionKey, Sort, TimelineOptions,
+    EntryFilter, EntryWindow, Envelope, Error, Filter, JobEstimate, Kind, Observer, ReadMode,
+    ReadOptions, ReadPage, RefreshOptions, Result, Scope, SearchOptions, Session, SessionKey, Sort,
+    TimelineOptions,
     api::search_for_display,
     config,
     dto::{
@@ -120,6 +121,8 @@ struct SearchArgs {
         help = "Only count matches bounded by non-word characters"
     )]
     word_regexp: bool,
+    #[command(flatten)]
+    entry_filter: EntryFilterArgs,
     #[arg(
         short = 'l',
         long,
@@ -134,6 +137,17 @@ struct SearchArgs {
     sort: Option<Sort>,
     #[arg(long, default_value_t = 50)]
     max_results: usize,
+    #[command(flatten)]
+    snippets: SnippetArgs,
+}
+
+#[derive(Args)]
+struct SnippetArgs {
+    #[arg(
+        long,
+        help = "Include the transcript entry index for each entry snippet"
+    )]
+    with_locations: bool,
     #[arg(long, default_value_t = 3)]
     max_snippets: usize,
     #[arg(
@@ -143,6 +157,44 @@ struct SearchArgs {
     no_preview_snippet: bool,
     #[arg(long, default_value_t = 160)]
     context: usize,
+}
+
+#[derive(Args)]
+struct EntryFilterArgs {
+    #[arg(
+        long,
+        value_delimiter = ',',
+        help = "Match exact entry roles, comma-separated or repeated"
+    )]
+    role: Vec<String>,
+    #[arg(long, help = "Only match non-automated user messages")]
+    human_only: bool,
+    #[arg(
+        long,
+        help = "Only match entries at or after this ISO date or datetime"
+    )]
+    since: Option<String>,
+    #[arg(
+        long,
+        help = "Only match entries before this ISO datetime or through this ISO date"
+    )]
+    until: Option<String>,
+}
+
+impl EntryFilterArgs {
+    fn resolve(&self, time_zone: &str) -> Result<EntryFilter> {
+        let bound = |value: Option<&str>, until| {
+            value
+                .map(|value| search_boundary(value, until, &TimeZone::get(time_zone)?))
+                .transpose()
+        };
+        Ok(EntryFilter {
+            roles: self.role.iter().cloned().collect(),
+            human_only: self.human_only,
+            since: bound(self.since.as_deref(), false)?,
+            until: bound(self.until.as_deref(), true)?,
+        })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -215,8 +267,21 @@ enum Command {
     #[command(about = "Read a session transcript")]
     Read {
         session: SessionKey,
-        #[arg(long, default_value = "lite", value_parser = ["lite", "full", "log"])]
-        mode: String,
+        #[arg(long, value_parser = ["lite", "full", "log"], help = "Transcript detail (default: lite, or log with --around-entry)")]
+        mode: Option<String>,
+        #[arg(
+            long,
+            value_name = "INDEX",
+            help = "Read a window around this zero-based entry index"
+        )]
+        around_entry: Option<u64>,
+        #[arg(
+            long,
+            value_name = "N",
+            requires = "around_entry",
+            help = "Number of entries on either side of the anchor (default: 2)"
+        )]
+        entry_context: Option<u64>,
         #[arg(long, default_value_t = 200000, value_parser = positive_usize)]
         max_chars: usize,
         #[arg(long, default_value_t = 0)]
@@ -377,7 +442,7 @@ fn execute(
         } else {
             interactive && (!matches!(cli.command, Command::Search(_)) || terminal.stdout)
         },
-        matches!(&cli.command, Command::Search(args) if !args.no_preview_snippet),
+        matches!(&cli.command, Command::Search(args) if !args.snippets.no_preview_snippet),
         launch_worker,
     );
     let refreshing = refresh_options(indexing, interactive, build_limit, &stderr);
@@ -402,30 +467,52 @@ fn execute(
         Command::Read {
             session,
             mode,
+            around_entry,
+            entry_context,
             max_chars,
             offset,
         } => {
             validate_key(session, &filter.agents)?;
+            let window = around_entry.map(|index| EntryWindow {
+                index,
+                context: entry_context.unwrap_or(2),
+            });
+            let mode = mode
+                .as_deref()
+                .unwrap_or_else(|| if window.is_some() { "log" } else { "lite" });
             let options = ReadOptions {
-                mode: match mode.as_str() {
+                mode: match mode {
                     "full" => ReadMode::Full,
                     "log" => ReadMode::Log,
                     _ => ReadMode::Lite,
                 },
                 max_chars: *max_chars,
                 offset: *offset,
+                window,
             };
-            let result = convert(read(&ctx, session, &options, &refreshing)?, |page| {
-                ReadDataDto::try_from(page)
-            })?;
+            let result = read_data(
+                read(&ctx, session, &options, &refreshing)?,
+                window.is_some(),
+            )?;
             if is_json {
                 emit(out, &result, true)
             } else {
                 diagnostics(&result.diagnostics);
                 if let Some(data) = result.data {
-                    write!(out, "{}", data.body).map_err(output_error)?;
+                    let written = if window.is_some() {
+                        write!(out, "{}", search_text::DisplayLines(&data.body))
+                    } else {
+                        write!(out, "{}", data.body)
+                    };
+                    written.map_err(output_error)?;
                     if let Some(next_offset) = data.next_offset {
-                        eprintln!("Transcript truncated; continue with --offset {next_offset}");
+                        if let Some(EntryWindow { index, context }) = window {
+                            eprintln!(
+                                "Transcript truncated; continue with --offset {next_offset} --around-entry {index} --entry-context {context} --mode {mode}"
+                            );
+                        } else {
+                            eprintln!("Transcript truncated; continue with --offset {next_offset}");
+                        }
                     }
                 }
                 Ok(i32::from(result.incomplete))
@@ -635,6 +722,8 @@ fn run_search(
     }
     let options = SearchOptions {
         filter,
+        entry_filter: args.entry_filter.resolve(&ctx.time_zone)?,
+        with_locations: args.snippets.with_locations,
         query: args.query.clone(),
         regex: args.syntax.regex,
         case_mode: args.case.mode(),
@@ -644,8 +733,12 @@ fn run_search(
             SearchFormat::Text { .. } => Sort::Recent,
         }),
         max_results: args.max_results,
-        max_snippets: if args.refs_only { 0 } else { args.max_snippets },
-        context_chars: args.context,
+        max_snippets: if args.refs_only {
+            0
+        } else {
+            args.snippets.max_snippets
+        },
+        context_chars: args.snippets.context,
     };
     let highlight = match format {
         SearchFormat::Json => {
@@ -819,6 +912,10 @@ fn boundary(value: &str, until: bool, zone: &TimeZone) -> Result<i64> {
             .parse::<civil::DateTime>()
             .map_err(|_| Error::InvalidArgument("expected ISO date or datetime".into()))?
     };
+    local_boundary(dt, zone)
+}
+
+fn local_boundary(dt: civil::DateTime, zone: &TimeZone) -> Result<i64> {
     zone.to_ambiguous_zoned_datetime(dt)
         .unambiguous()
         .map(|z| z.timestamp().as_millisecond())
@@ -827,6 +924,27 @@ fn boundary(value: &str, until: bool, zone: &TimeZone) -> Result<i64> {
                 "ambiguous or nonexistent local datetime; supply an explicit UTC offset".into(),
             )
         })
+}
+
+fn search_boundary(value: &str, until: bool, zone: &TimeZone) -> Result<i64> {
+    let parts = DateTimeParser::new()
+        .parse_pieces(value)
+        .map_err(|_| Error::InvalidArgument("expected ISO date or datetime".into()))?;
+    if parts.offset().is_some() {
+        return Ok(value.parse::<Timestamp>()?.as_millisecond());
+    }
+    let dt = match parts.time() {
+        Some(time) => parts.date().to_datetime(time),
+        None if until => parts.date().tomorrow()?.at(0, 0, 0, 0),
+        None => parts.date().at(0, 0, 0, 0),
+    };
+    let resolved = zone.to_ambiguous_zoned_datetime(dt);
+    if resolved.is_ambiguous() {
+        return Err(Error::InvalidArgument(
+            "ambiguous or nonexistent local datetime; supply an explicit UTC offset".into(),
+        ));
+    }
+    Ok(resolved.unambiguous()?.timestamp().as_millisecond())
 }
 
 fn window(
@@ -860,6 +978,30 @@ fn window(
         return Err(Error::InvalidArgument("since must precede until".into()));
     }
     Ok((since, until))
+}
+
+fn read_data(mut value: Envelope<ReadPage>, windowed: bool) -> Result<Envelope<ReadDataDto>> {
+    if windowed
+        && value.incomplete
+        && let Some(page) = &mut value.data
+    {
+        let session = &mut page.session;
+        let valid = |ts: &i64| Timestamp::from_millisecond(*ts).is_ok();
+        let timestamps = (
+            session.started_at.filter(valid),
+            session.updated_at.filter(valid),
+        );
+        if timestamps != (session.started_at, session.updated_at) {
+            (session.started_at, session.updated_at) = timestamps;
+            value.diagnostics.push(Diagnostic {
+                agent: Some(session.key.agent),
+                source: Some(session.source.clone()),
+                code: "read_metadata_invalid".into(),
+                message: "Could not render session metadata in window: invalid timestamp".into(),
+            });
+        }
+    }
+    convert(value, |page| ReadDataDto::try_from(page))
 }
 
 fn convert<T, U>(
@@ -989,11 +1131,16 @@ mod tests {
     use slimetrail::index;
     use std::{cell::RefCell, fs};
 
-    struct Failing(io::ErrorKind);
+    struct Failing(io::ErrorKind, usize);
 
     impl Write for Failing {
-        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
-            Err(self.0.into())
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let count = self.1.min(bytes.len());
+            if count == 0 {
+                return Err(self.0.into());
+            }
+            self.1 -= count;
+            Ok(count)
         }
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
@@ -1019,6 +1166,7 @@ mod tests {
             matches: 1,
             by_kind: BTreeMap::new(),
             snippets: Vec::new(),
+            snippet_locations: None,
             first_match_ts: None,
         }
     }
@@ -1035,7 +1183,7 @@ mod tests {
 
     #[test]
     fn stream_hit_stops_when_the_reader_closed_the_pipe() {
-        let mut closed = Failing(io::ErrorKind::BrokenPipe);
+        let mut closed = Failing(io::ErrorKind::BrokenPipe, 0);
         assert_eq!(
             stream_hit(&mut closed, &sample_hit(), Layout::Refs).unwrap(),
             ControlFlow::Break(())
@@ -1044,7 +1192,7 @@ mod tests {
 
     #[test]
     fn stream_hit_reports_other_write_failures() {
-        let mut full = Failing(io::ErrorKind::StorageFull);
+        let mut full = Failing(io::ErrorKind::StorageFull, 0);
         let Err(Error::Io { source, .. }) = stream_hit(&mut full, &sample_hit(), Layout::Refs)
         else {
             panic!("a write failure other than a closed pipe must be an error");
@@ -1163,6 +1311,63 @@ mod tests {
     const SEARCH: [&str; 3] = ["--agent=codex", "search", "needle"];
 
     #[test]
+    fn cold_terminal_search_preview_respects_locations_opt_out_and_json() {
+        const CHILD_MODE: &str = "SLIMETRAIL_TEST_PREVIEW_MODE";
+        if let Ok(mode) = std::env::var(CHILD_MODE) {
+            let dir = tempfile::tempdir().unwrap();
+            codex(dir.path(), "private synthetic needle\u{1b}");
+            let mut args = vec!["--agent=codex", "search", "needle", "--with-locations"];
+            match mode.as_str() {
+                "no-snippet" => args.push("--no-preview-snippet"),
+                "json" => args.push("--format=json"),
+                "located" => {}
+                _ => panic!("unknown preview test mode"),
+            }
+            let run = invoke_with_terminal(dir.path(), &args, u64::MAX, "", true, &[]);
+            assert_eq!(run.code, 0);
+            assert!(!run.stdout.contains("Found "));
+            return;
+        }
+        // A subprocess captures the real stderr renderer while the rig simulates a TTY.
+        for mode in ["located", "no-snippet", "json"] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "cli::tests::cold_terminal_search_preview_respects_locations_opt_out_and_json",
+                    "--nocapture",
+                ])
+                .env(CHILD_MODE, mode)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            let stderr = stderr
+                .lines()
+                .filter(|line| !line.starts_with("search_coverage:"))
+                .fold(String::new(), |mut output, line| {
+                    output.push_str(line);
+                    output.push('\n');
+                    output
+                });
+            let label = "Found codex:sample while searching history…";
+            match mode {
+                "located" => assert_eq!(
+                    stderr,
+                    format!(
+                        "{label}\n  [entry 0] [user/message] private synthetic needle\\u{{1b}}\n"
+                    )
+                ),
+                "no-snippet" => assert_eq!(stderr, format!("{label}\n")),
+                _ => assert!(stderr.is_empty(), "{stderr}"),
+            }
+        }
+    }
+
+    #[test]
     fn terminal_search_highlights_ranked_snippets_and_respects_opt_outs() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -1205,6 +1410,61 @@ mod tests {
                 (0, expected_plain.as_str())
             );
         }
+    }
+
+    #[test]
+    fn located_snippet_prefix_preserves_highlighting_and_write_error_handling() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        codex(root, "🐌 needle\u{1b}");
+        let env = BTreeMap::from([(
+            "CODEX_HOME".into(),
+            root.join("codex").to_string_lossy().into_owned(),
+        )]);
+        let ctx = Context::new(
+            resolve_roots(root, &env).unwrap(),
+            root.join("index"),
+            root.into(),
+            0,
+            "UTC".into(),
+        );
+        let cli =
+            Cli::try_parse_from(["slimetrail", "search", "needle", "--with-locations"]).unwrap();
+        let Command::Search(args) = cli.command else {
+            panic!("expected search")
+        };
+        let filter = Filter {
+            agents: BTreeSet::from([Agent::Codex]),
+            scope: Scope::All,
+            ..Filter::default()
+        };
+        let run = |out: &mut dyn Write| {
+            run_search(
+                &ctx,
+                RefreshOptions::QUERY,
+                filter.clone(),
+                &args,
+                SearchFormat::Text { highlight: true },
+                out,
+            )
+        };
+        let mut written = Vec::new();
+        assert_eq!(run(&mut written).unwrap(), 0);
+        let written = String::from_utf8(written).unwrap();
+        let prefix = written.find("[entry 0]").unwrap();
+        assert!(
+            written[prefix..]
+                .starts_with("[entry 0] [user/message] 🐌 \x1b[1;4mneedle\x1b[0m\\u{1b}\n")
+        );
+        assert_eq!(
+            run(&mut Failing(io::ErrorKind::BrokenPipe, prefix)).unwrap(),
+            0
+        );
+        let Err(Error::Io { source, .. }) = run(&mut Failing(io::ErrorKind::StorageFull, prefix))
+        else {
+            panic!("a hard write failure in the location prefix must be an error");
+        };
+        assert_eq!(source.kind(), io::ErrorKind::StorageFull);
     }
 
     #[cfg(feature = "test-hooks")]

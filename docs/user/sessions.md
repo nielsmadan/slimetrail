@@ -1,6 +1,7 @@
 # Reading and listing sessions
 
 - [Read a transcript](#read-a-transcript)
+- [Read an entry window](#read-an-entry-window)
 - [Stream entries](#stream-entries)
 - [List sessions](#list-sessions)
 - [Summarize activity](#summarize-activity)
@@ -18,7 +19,7 @@ slimetrail read codex:SESSION_ID --mode log --offset 4000 --max-chars 4000
 
 | Mode | Shows |
 | --- | --- |
-| `lite` (default) | Messages |
+| `lite` (default without a window) | Messages |
 | `full` | Messages, metadata and reasoning |
 | `log` | Everything, including tool calls and output |
 
@@ -39,6 +40,29 @@ an empty page.
 soon as it exists, even before it is indexed and while another process is updating the index. Scope,
 `--app`, `--days`, `--kind`, `--branch` and `--archived` do not filter an explicit ref, but
 `--agent` must include its agent.
+
+## Read an entry window
+
+```sh
+slimetrail read codex:SESSION_ID --around-entry 42
+slimetrail read codex:SESSION_ID --around-entry 42 --entry-context 0
+```
+
+Use the number shown by [search with locations](searching.md#jump-to-a-match) or the `index` from
+`entries`. The window contains that zero-based entry and up to two entries on either side.
+`--entry-context N` sets the number of neighbors per side; zero shows just the target. Each heading
+includes its `[entry N]` label.
+
+Windows default to `--mode log` so tool matches are visible. An explicit mode still applies: hidden
+neighbors are omitted without widening the window. If that mode hides the target, use `--mode log`.
+If a complete transcript no longer has the requested position, the command exits 2 and suggests
+searching again. A partial source still exits 1 with diagnostics and can return a window when its
+target is available and visible.
+
+Character pagination is relative to the window. Keep `--around-entry`, `--entry-context` and
+`--mode` the same when passing the next offset. Window text escapes terminal controls while
+preserving line breaks; offsets and limits count the Unicode scalars before those escapes. JSON
+keeps the original window text. A transcript rewrite can shift entry positions and page offsets.
 
 ## Stream entries
 

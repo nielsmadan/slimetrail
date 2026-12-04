@@ -162,6 +162,53 @@ fn search_text_respects_result_and_snippet_limits_and_context() {
 }
 
 #[test]
+fn search_locations_keep_title_and_entry_snippets_aligned_without_changing_refs() {
+    let fixture = Fixture::new();
+    fixture.session("other", None, None, &[("assistant", "needle")]);
+    fixture.session(
+        "sample",
+        Some("needle title"),
+        None,
+        &[("assistant", "unmatched"), ("user", "needle needle")],
+    );
+    let output = fixture.run(
+        &["--with-locations", "--max-results=1", "--max-snippets=2"],
+        0,
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        concat!(
+            "Ref: codex:sample\nTitle: needle title\nOccurrences: 3 | Score: 11\n",
+            "  [title] needle title\n  [entry 1] [user/message] needle needle\n",
+            "\nReturned sessions: 1\n",
+        )
+    );
+    let output = fixture.run(&["--with-locations", "--max-results=1", "--refs-only"], 0);
+    assert_eq!(output.stdout, b"codex:sample\n");
+    for (args, expected) in [
+        (&[][..], None),
+        (&["--with-locations"][..], Some(json!([null, 1, 1]))),
+        (
+            &["--with-locations", "--max-snippets=0"][..],
+            Some(json!([])),
+        ),
+    ] {
+        let output = fixture.run(&[&["--format=json"][..], args].concat(), 0);
+        assert_eq!(output.stderr, COMPACT);
+        let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let hit = &json["data"]["results"][0];
+        assert_eq!(hit["ref"], "codex:sample");
+        assert_eq!(hit.get("snippet_locations"), expected.as_ref());
+        if let Some(locations) = expected {
+            assert_eq!(
+                hit["snippets"].as_array().unwrap().len(),
+                locations.as_array().unwrap().len()
+            );
+        }
+    }
+}
+
+#[test]
 fn search_text_distinguishes_complete_and_incomplete_empty_results() {
     let fixture = Fixture::new();
     let complete = fixture.run(&[], 0);
@@ -279,9 +326,11 @@ fn search_text_refs_only_escapes_terminal_controls_like_the_full_renderer() {
 fn search_text_handles_a_closed_stdout_pipe_quietly() {
     let fixture = Fixture::new();
     fixture.session("sample", None, None, &[("assistant", "needle")]);
-    let output = fixture.closed_pipe(&[]);
-    assert!(output.status.success(), "{output:?}");
-    assert_eq!(output.stderr, COMPACT);
+    for args in [&[][..], &["--with-locations"][..]] {
+        let output = fixture.closed_pipe(args);
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stderr, COMPACT);
+    }
 }
 
 #[test]

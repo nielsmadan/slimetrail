@@ -4,13 +4,14 @@ use super::{
     schema,
 };
 use crate::{
-    Agent, CachedSource, Coverage, Diagnostic, DiscoveryCache, Entry, Error, Kind, RawSession,
-    Result, Searchable, Session, SessionKey, SourceState, TitleOrigin,
+    Agent, CachedSource, Coverage, Diagnostic, DiscoveryCache, Entry, EntryFilter, Error, Kind,
+    RawSession, Result, Searchable, Session, SessionKey, SourceState, TitleOrigin,
 };
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, params, types::ValueRef};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ops::RangeInclusive,
     sync::LazyLock,
 };
 
@@ -121,7 +122,7 @@ static SESSION_SIZE_SQL: LazyLock<String> = LazyLock::new(|| {
 
 fn session_documents_sql(source: &str) -> String {
     format!(
-        "SELECT x.entry_index,x.kind,CASE WHEN x.text_start>=e.tail_start THEN e.text_tail ELSE e.text||e.text_tail END,CASE WHEN x.entry_index IS NULL THEN t.metadata END,e.role,CASE WHEN x.text_start>=e.tail_start THEN x.text_start-e.tail_start ELSE x.text_start END,e.timestamp FROM {source} {SESSION_JOIN} {ENTRY_JOIN} {VISIBLE} AND x.agent=?2 AND x.id=?3 AND {} ORDER BY x.entry_index,x.document_id",
+        "SELECT x.entry_index,x.kind,CASE WHEN x.text_start>=e.tail_start THEN e.text_tail ELSE e.text||e.text_tail END,CASE WHEN x.entry_index IS NULL THEN t.metadata END,e.role,CASE WHEN x.text_start>=e.tail_start THEN x.text_start-e.tail_start ELSE x.text_start END,e.timestamp,e.automated FROM {source} {SESSION_JOIN} {ENTRY_JOIN} {VISIBLE} AND x.agent=?2 AND x.id=?3 AND {} ORDER BY x.entry_index,x.document_id",
         kind_filter(4)
     )
 }
@@ -803,12 +804,38 @@ impl IndexSession {
         key: &SessionKey,
         emit: &mut dyn FnMut(Entry) -> Result<()>,
     ) -> Result<()> {
+        self.visit_entries_in(key, None, emit)
+    }
+
+    pub(crate) fn visit_entries_in(
+        &self,
+        key: &SessionKey,
+        bounds: Option<&RangeInclusive<u64>>,
+        emit: &mut dyn FnMut(Entry) -> Result<()>,
+    ) -> Result<()> {
         self.ready(key.agent)?;
+        let (predicate, sqlite_bounds) = if let Some(bounds) = bounds {
+            let Ok(start) = i64::try_from(*bounds.start()) else {
+                return Ok(());
+            };
+            if bounds.is_empty() {
+                return Ok(());
+            }
+            let end = i64::try_from(*bounds.end()).unwrap_or(i64::MAX);
+            (" AND x.entry_index BETWEEN ?4 AND ?5", Some((start, end)))
+        } else {
+            ("", None)
+        };
         let sql = format!(
-            "SELECT x.entry_index,x.source_id,x.timestamp,x.timestamp_raw,x.role,x.kind,x.subtype,x.tool_name,x.automated,x.text||x.text_tail,x.searchable FROM entries x {VISIBLE} AND x.agent=?2 AND x.id=?3 ORDER BY x.entry_index"
+            "SELECT x.entry_index,x.source_id,x.timestamp,x.timestamp_raw,x.role,x.kind,x.subtype,x.tool_name,x.automated,x.text||x.text_tail,x.searchable FROM entries x {VISIBLE} AND x.agent=?2 AND x.id=?3{predicate} ORDER BY x.entry_index"
         );
         let mut statement = self.connection.prepare(&sql)?;
-        let mut rows = statement.query((&self.namespace, key.agent.to_string(), &key.id))?;
+        let agent = key.agent.to_string();
+        let mut rows = if let Some((start, end)) = sqlite_bounds {
+            statement.query((&self.namespace, &agent, &key.id, start, end))?
+        } else {
+            statement.query((&self.namespace, &agent, &key.id))?
+        };
         while let Some(row) = rows.next()? {
             emit(read_entry(row, key)?)?;
         }
@@ -875,9 +902,10 @@ impl IndexSession {
         self.pin()?;
         let kinds = BTreeSet::new();
         let prefilter = self.prefilter(candidate_literal, keys, &kinds)?;
+        let entry_filter = EntryFilter::default();
         keys.iter().try_for_each(|key| {
             prefilter.documents(key).map_or(Ok(()), |documents| {
-                self.session_documents(key, documents, &kinds, emit)
+                self.session_documents(key, documents, &kinds, &entry_filter, emit)
             })
         })
     }
@@ -958,6 +986,7 @@ impl IndexSession {
         key: &SessionKey,
         documents: Documents<'_>,
         kinds: &BTreeSet<Kind>,
+        entry_filter: &EntryFilter,
         emit: &mut dyn FnMut(Document) -> Result<()>,
     ) -> Result<()> {
         self.ready(key.agent)?;
@@ -973,9 +1002,24 @@ impl IndexSession {
                 statement.query(params![self.namespace, agent, key.id, kinds, encode(&ids)?])?
             }
         };
+        let entry_filter_active = entry_filter.is_active();
         while let Some(row) = rows.next()? {
             let entry_index: Option<u64> = row.get(0)?;
+            if entry_index.is_none() && entry_filter_active {
+                continue;
+            }
+            let kind = row_text(row, 1, row.get_ref(1)?)?;
+            let role = match row.get_ref(4)? {
+                ValueRef::Null => None,
+                value => Some(row_text(row, 4, value)?),
+            };
+            let timestamp = row.get(6)?;
             let mut text: String = if entry_index.is_some() {
+                if entry_filter_active
+                    && !entry_filter.accepts(role.unwrap_or(""), kind, row.get(7)?, timestamp)
+                {
+                    continue;
+                }
                 row.get(2)?
             } else {
                 decode::<Session>(&row.get::<_, String>(3)?)?
@@ -990,12 +1034,12 @@ impl IndexSession {
             }
             text.drain(..start);
             emit(Document {
-                role: row.get(4)?,
+                role: role.map(str::to_owned),
                 session: key.clone(),
                 entry_index,
-                kind: row.get(1)?,
+                kind: kind.to_owned(),
                 text,
-                timestamp: row.get(6)?,
+                timestamp,
             })?;
         }
         Ok(())
@@ -1054,6 +1098,17 @@ const INTEGRITY_SAMPLE: i64 = 100;
 
 fn sample_stride(documents: i64) -> i64 {
     ((documents + INTEGRITY_SAMPLE - 1) / INTEGRITY_SAMPLE).max(1)
+}
+
+fn row_text<'a>(row: &Row<'_>, column: usize, value: ValueRef<'a>) -> rusqlite::Result<&'a str> {
+    if let ValueRef::Text(bytes) = value {
+        return str::from_utf8(bytes).map_err(|error| rusqlite::Error::Utf8Error(column, error));
+    }
+    Err(rusqlite::Error::InvalidColumnType(
+        column,
+        row.as_ref().column_name(column)?.into(),
+        value.data_type(),
+    ))
 }
 
 fn read_entry(row: &Row<'_>, key: &SessionKey) -> Result<Entry> {
@@ -1234,21 +1289,60 @@ mod tests {
         let (_dir, index, keys, payload) = session_fixture();
         let mut observed = Vec::new();
         index
-            .session_documents(&keys[1], Documents::All, &BTreeSet::new(), &mut |doc| {
-                let expected = if doc.entry_index == Some(0) {
-                    "needle"
-                } else {
-                    payload.as_str()
-                };
-                assert_eq!(doc.text, expected);
-                observed.push((doc.session.id, doc.entry_index));
-                Ok(())
-            })
+            .session_documents(
+                &keys[1],
+                Documents::All,
+                &BTreeSet::new(),
+                &EntryFilter::default(),
+                &mut |doc| {
+                    let expected = if doc.entry_index == Some(0) {
+                        "needle"
+                    } else {
+                        payload.as_str()
+                    };
+                    assert_eq!(doc.text, expected);
+                    observed.push((doc.session.id, doc.entry_index));
+                    Ok(())
+                },
+            )
             .unwrap();
         let expected: Vec<_> = (0..10)
             .map(|entry| ("session-1".into(), Some(entry)))
             .collect();
         assert_eq!(observed, expected);
+    }
+
+    #[test]
+    fn bounded_entry_visits_skip_unrelated_payloads_and_clip_sqlite_ordinals() {
+        let (_dir, index, keys) = fixture(3);
+        let writer =
+            Connection::open(index.context.index_dir.join(super::super::DATABASE)).unwrap();
+        writer
+            .execute_batch(
+                "BEGIN;
+                 UPDATE entries SET text=x'ff' WHERE id='chosen' AND entry_index=0;
+                 UPDATE entries SET entry_index=9223372036854775807 WHERE id='chosen' AND entry_index=2;
+                 UPDATE search_documents SET entry_index=9223372036854775807 WHERE id='chosen' AND entry_index=2;
+                 COMMIT;",
+            )
+            .unwrap();
+        let max = u64::try_from(i64::MAX).unwrap();
+        let visit = |bounds| {
+            let mut observed = Vec::new();
+            index
+                .visit_entries_in(&keys[0], Some(&bounds), &mut |entry| {
+                    assert_eq!(entry.text, "ordinary text");
+                    observed.push(entry.index);
+                    Ok(())
+                })
+                .unwrap();
+            observed
+        };
+        assert_eq!(visit(1..=1), [1]);
+        assert_eq!(visit(1..=u64::MAX), [1, max]);
+        assert_eq!(visit(max..=max), [max]);
+        assert_eq!(visit(max + 1..=u64::MAX), Vec::<u64>::new());
+        assert!(index.visit_entries(&keys[0], &mut |_| Ok(())).is_err());
     }
 
     #[test]
@@ -1272,13 +1366,59 @@ mod tests {
     }
 
     #[test]
+    fn date_filtered_documents_still_validate_kind_and_role() {
+        let (_dir, index, keys) = fixture(1);
+        let Prefilter::Candidates(ids) = candidates(&index, "needle", &keys) else {
+            panic!("expected indexed candidates");
+        };
+        let writer =
+            Connection::open(index.context.index_dir.join(super::super::DATABASE)).unwrap();
+        let filter = EntryFilter {
+            until: Some(0),
+            ..EntryFilter::default()
+        };
+        for (table, name, column, valid) in [
+            ("search_documents", "kind", 1, "'message'"),
+            ("entries", "role", 4, "'assistant'"),
+        ] {
+            let set = |value| {
+                writer
+                    .execute(
+                        &format!("UPDATE {table} SET {name}={value} WHERE id='chosen'"),
+                        [],
+                    )
+                    .unwrap();
+            };
+            for (value, utf8) in [("CAST(x'ff' AS TEXT)", true), ("x'ff'", false)] {
+                set(value);
+                for docs in [Documents::All, Documents::Only(&ids[&keys[0]])] {
+                    let err = index
+                        .session_documents(&keys[0], docs, &BTreeSet::new(), &filter, &mut |_| {
+                            panic!("a malformed row cannot be emitted")
+                        })
+                        .unwrap_err();
+                    match (utf8, err) {
+                        (true, Error::Sqlite(rusqlite::Error::Utf8Error(i, _)))
+                        | (false, Error::Sqlite(rusqlite::Error::InvalidColumnType(i, _, _))) => {
+                            assert_eq!(i, column);
+                        }
+                        (_, err) => panic!("unexpected error: {err:?}"),
+                    }
+                }
+            }
+            set(valid);
+        }
+    }
+
+    #[test]
     fn filtered_documents_and_timeline_do_not_hydrate_rejected_text() {
-        let (_dir, index, keys) = fixture(2);
+        let (_dir, index, keys) =
+            text_fixture(2, &["chosen".into(), "other".into()], "another needle");
         let writer =
             Connection::open(index.context.index_dir.join(super::super::DATABASE)).unwrap();
         writer
             .execute(
-                "UPDATE entries SET text=x'ff' WHERE id='other' OR entry_index=1",
+                "UPDATE entries SET text=x'ff',role='user' WHERE id='other' OR entry_index=1",
                 [],
             )
             .unwrap();
@@ -1292,10 +1432,24 @@ mod tests {
         let prefilter = index.prefilter(Some("needle"), &keys, &kinds).unwrap();
         let candidate = prefilter.documents(&keys[0]).unwrap();
         assert!(matches!(candidate, Documents::Only(ids) if ids.len() == 1));
-        for documents in [Documents::All, candidate] {
+        let no_kinds = BTreeSet::new();
+        let prefilter = index.prefilter(Some("needle"), &keys, &no_kinds).unwrap();
+        let unfiltered_candidate = prefilter.documents(&keys[0]).unwrap();
+        assert!(matches!(unfiltered_candidate, Documents::Only(ids) if ids.len() == 2));
+        let inactive = EntryFilter::default();
+        let assistant = EntryFilter {
+            roles: BTreeSet::from(["assistant".into()]),
+            ..EntryFilter::default()
+        };
+        for (documents, kinds, filter) in [
+            (Documents::All, &kinds, &inactive),
+            (candidate, &kinds, &inactive),
+            (Documents::All, &no_kinds, &assistant),
+            (unfiltered_candidate, &no_kinds, &assistant),
+        ] {
             let mut found = Vec::new();
             index
-                .session_documents(&keys[0], documents, &kinds, &mut |doc| {
+                .session_documents(&keys[0], documents, kinds, filter, &mut |doc| {
                     found.push(doc.text);
                     Ok(())
                 })

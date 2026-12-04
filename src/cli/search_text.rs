@@ -31,15 +31,26 @@ pub(super) fn hit(out: &mut dyn Write, hit: &Hit, first: bool, sort: Sort) -> io
     writeln!(out, "Occurrences: {} | Score: {}", hit.matches, hit.score)?;
     hit.snippets
         .iter()
-        .try_for_each(|snippet| match snippet.match_parts() {
-            Some((before, matched, after)) => writeln!(
-                out,
-                "  {}\x1b[1;4m{}\x1b[0m{}",
-                DisplayText(before),
-                DisplayText(matched),
-                DisplayText(after),
-            ),
-            None => writeln!(out, "  {}", DisplayText(snippet.text())),
+        .enumerate()
+        .try_for_each(|(i, snippet)| {
+            write!(out, "  ")?;
+            if let Some(Some(index)) = hit
+                .snippet_locations
+                .as_ref()
+                .and_then(|locations| locations.get(i))
+            {
+                write!(out, "[entry {index}] ")?;
+            }
+            match snippet.match_parts() {
+                Some((before, matched, after)) => writeln!(
+                    out,
+                    "{}\x1b[1;4m{}\x1b[0m{}",
+                    DisplayText(before),
+                    DisplayText(matched),
+                    DisplayText(after),
+                ),
+                None => writeln!(out, "{}", DisplayText(snippet.text())),
+            }
         })
 }
 
@@ -60,14 +71,26 @@ pub(super) struct DisplayText<'a>(pub(super) &'a str);
 
 impl fmt::Display for DisplayText<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.chars().try_for_each(|ch| {
-            if ch.is_control()
-                || matches!(ch, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-            {
-                write!(f, "{}", ch.escape_default())
-            } else {
-                f.write_char(ch)
-            }
-        })
+        display_escaped(f, self.0, false)
     }
+}
+
+pub(super) struct DisplayLines<'a>(pub(super) &'a str);
+
+impl fmt::Display for DisplayLines<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        display_escaped(f, self.0, true)
+    }
+}
+
+fn display_escaped(f: &mut fmt::Formatter<'_>, text: &str, preserve_newlines: bool) -> fmt::Result {
+    text.chars().try_for_each(|ch| {
+        if (ch.is_control() && !(preserve_newlines && ch == '\n'))
+            || matches!(ch, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        {
+            write!(f, "{}", ch.escape_default())
+        } else {
+            f.write_char(ch)
+        }
+    })
 }

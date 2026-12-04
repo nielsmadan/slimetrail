@@ -9,7 +9,7 @@ use crate::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
-    ops::ControlFlow,
+    ops::{ControlFlow, RangeInclusive},
     path::{Component, Path, PathBuf},
 };
 
@@ -53,8 +53,18 @@ pub fn entries(
     refresh: &RefreshOptions<'_>,
     emit: &mut dyn FnMut(Entry) -> Result<()>,
 ) -> Result<Envelope<Session>> {
+    entries_in(ctx, key, refresh, None, emit)
+}
+
+fn entries_in(
+    ctx: &Context,
+    key: &SessionKey,
+    refresh: &RefreshOptions<'_>,
+    bounds: Option<&RangeInclusive<u64>>,
+    emit: &mut dyn FnMut(Entry) -> Result<()>,
+) -> Result<Envelope<Session>> {
     if refresh.mode == crate::RefreshMode::Query {
-        return IndexSession::open(ctx)?.exact_entries(key, emit);
+        return IndexSession::open(ctx)?.exact_entries(key, bounds, emit);
     }
     let (index, refreshed) = prepared(ctx, &BTreeSet::from([key.agent]), refresh)?;
     if !refreshed.available {
@@ -63,7 +73,7 @@ pub fn entries(
     let status = refreshed.status;
     let session = lookup(&index, key, status.incomplete)?;
     if session.is_some() {
-        index.visit_entries(key, emit)?;
+        index.visit_entries_in(key, bounds, emit)?;
     }
     Ok(with_data(status, session))
 }
@@ -186,7 +196,9 @@ pub fn read(
     if options.max_chars == 0 {
         return Err(Error::InvalidArgument("max_chars must be positive".into()));
     }
-    crate::read::run(options, |emit| entries(ctx, key, refresh, emit))
+    crate::read::run(options, |bounds, emit| {
+        entries_in(ctx, key, refresh, bounds, emit)
+    })
 }
 
 pub fn timeline(

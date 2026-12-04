@@ -2128,6 +2128,8 @@ fn over_limit_first_build_reports_the_estimate_and_writes_nothing() {
 
 fn query_options(query: &str) -> SearchOptions {
     SearchOptions {
+        entry_filter: EntryFilter::default(),
+        with_locations: false,
         filter: Filter {
             cwd: "/".into(),
             scope: Scope::All,

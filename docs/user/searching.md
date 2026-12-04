@@ -3,8 +3,10 @@
 - [Match text](#match-text)
 - [Match whole words](#match-whole-words)
 - [Narrow the sessions searched](#narrow-the-sessions-searched)
+- [Filter matching entries](#filter-matching-entries)
 - [Ranking](#ranking)
 - [Read the output](#read-the-output)
+- [Jump to a match](#jump-to-a-match)
 - [Print only refs](#print-only-refs)
 - [What compact coverage leaves out](#what-compact-coverage-leaves-out)
 - [Defaults](#defaults)
@@ -97,12 +99,37 @@ An empty result in `siblings` scope without `--app` or `--session` adds a `sibli
 naming the parent directory that was searched and suggesting `--scope all`. Use `--scope all` when
 the conversation may have started somewhere else.
 
+## Filter matching entries
+
+```sh
+slimetrail search 'migration' --role user,assistant --kind message
+slimetrail search 'migration' --human-only --since 2026-11-01 --until 2026-11-07
+```
+
+| Option | Effect |
+| --- | --- |
+| `--role ROLE[,ROLE…]` | Match exact, case-sensitive roles as shown by `entries`. Comma-separated or repeated values match any of those roles. |
+| `--human-only` | Match only non-automated `user` messages. |
+| `--since WHEN` | Include entries at or after this ISO date or datetime. |
+| `--until WHEN` | Exclude entries at or after this ISO datetime. For a date alone, include that entire local day. |
+
+Each bound can be used alone; neither supplies a default for the other. Comparisons use stored
+millisecond timestamps. An entry without a usable timestamp cannot match an active date bound.
+Dates and datetimes without an offset use `--time-zone`, then `TZ`, then the system zone. A date
+starts at local midnight; a date-only `--until` ends at the next local midnight. Use an explicit UTC
+offset if a local datetime is ambiguous or skipped by a daylight-saving change. Invalid or
+non-increasing bounds are usage errors before the index is opened.
+
+These filters intersect with one another and with `--kind` before counts, scores, first-match times,
+and snippets are calculated. Any of them excludes native titles from matching, though titles still
+appear as session metadata. `--days` can be combined with them and still tests source freshness.
+
 ## Ranking
 
 Results are grouped by session. A session's score sums its non-overlapping occurrences, weighted
 **native title 5, message 3, metadata 2, tool 1**. Only titles the agent stored count as titles; a
-title slimetrail derived from the first prompt is shown but never matched. A native title is
-searched even when `--kind` excludes the rest.
+title slimetrail derived from the first prompt is shown but never matched. `--kind` alone does not
+exclude native-title matches.
 
 | `--sort` | Order |
 | --- | --- |
@@ -142,6 +169,22 @@ many sessions with the same timestamp, can take longer to finish.
 
 Closing stdout early, as `| head -n 1` does, stops the search with exit 0; diagnostics still go to
 stderr.
+
+## Jump to a match
+
+```sh
+slimetrail search 'flaky test' --scope all --with-locations
+slimetrail read codex:SESSION_ID --around-entry 42
+```
+
+Take the session ref and the number from a snippet labelled `[entry 42]`. `--with-locations` adds
+this label to entry snippets, including the interactive preview when it shows a snippet. Title
+snippets have no entry number. JSON adds a [parallel array](json.md#command-data) instead of
+changing the snippet strings. Refs-only output is unchanged.
+
+The number is a zero-based position among the session's normalized entries, the same `index`
+printed by `entries`. It is not a permanent ID; a rewrite can move it or make it refer to a different
+entry. Re-run the search if the target is stale. See [read an entry window](sessions.md#read-an-entry-window).
 
 ## Print only refs
 

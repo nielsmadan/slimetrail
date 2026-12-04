@@ -12,6 +12,56 @@ use std::{
 };
 
 #[test]
+fn snippet_locations_align_with_occurrences_in_live_and_indexed_searches() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    claude(
+        &ctx,
+        "located",
+        Some("needle title"),
+        None,
+        &[
+            event("user", "nonmatching first entry", None),
+            event("assistant", "needle twice: needle", None),
+            event("user", "another needle", None),
+        ],
+    );
+    let mut opt = options("needle");
+    opt.max_snippets = 4;
+    let run = |options: &SearchOptions| {
+        search(&ctx, options, &RefreshOptions::QUERY)
+            .unwrap()
+            .data
+            .unwrap()
+    };
+    let default = run(&opt);
+    assert_eq!(default.results[0].snippet_locations, None);
+    assert!(
+        serde_json::to_value(&default.results[0])
+            .unwrap()
+            .get("snippet_locations")
+            .is_none()
+    );
+
+    opt.with_locations = true;
+    let live = run(&opt);
+    assert_eq!(live.results[0].snippets, default.results[0].snippets);
+    assert_eq!(
+        live.results[0].snippet_locations,
+        Some(vec![None, Some(1), Some(1), Some(2)])
+    );
+    refresh(&ctx, &opt.filter.agents, &RefreshOptions::FULL).unwrap();
+    assert_eq!(run(&opt), live);
+    opt.regex = true;
+    assert_eq!(run(&opt), live);
+    opt.max_snippets = 0;
+    let capped = run(&opt);
+    assert_eq!(capped.results[0].matches, 4);
+    assert_eq!(capped.results[0].snippets, [] as [String; 0]);
+    assert_eq!(capped.results[0].snippet_locations, Some(vec![]));
+}
+
+#[test]
 fn indexed_literals_equal_independent_scalar_matcher() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = context(dir.path());
@@ -750,20 +800,210 @@ fn duplicate_tool_use_result_is_stored_but_scored_once() {
     }
 }
 
+fn entry_filtered_hits(ctx: &Context, opt: &SearchOptions) -> Vec<SearchHit> {
+    let run = |options| {
+        let result = search(ctx, options, &RefreshOptions::QUERY).unwrap();
+        assert!(!result.incomplete, "{:?}", result.diagnostics);
+        result.data.unwrap().results
+    };
+    let literal = run(opt);
+    let scan = run(&SearchOptions {
+        regex: true,
+        ..opt.clone()
+    });
+    assert_eq!(literal, scan);
+    literal
+}
+
+fn assert_filtered_messages(hits: &[SearchHit], timestamp: i64, messages: &[&str]) {
+    assert_eq!(hits.len(), 1);
+    let hit = &hits[0];
+    let count = u64::try_from(messages.len()).unwrap();
+    assert_eq!(hit.session.key, "claude:mixed".parse().unwrap());
+    assert_eq!(hit.matches, count);
+    assert_eq!(hit.score, 3 * count);
+    assert_eq!(hit.by_kind, [("message".into(), count)].into());
+    assert_eq!(hit.snippets, messages);
+    assert_eq!(hit.first_match_at, Some(timestamp));
+}
+
+fn assert_date_only_filters_skip_titles(
+    ctx: &Context,
+    opt: &SearchOptions,
+    start: i64,
+    tool_time: i64,
+) {
+    for (entry_filter, by_kind) in [
+        (
+            EntryFilter {
+                since: Some(tool_time),
+                ..EntryFilter::default()
+            },
+            [("message".into(), 1), ("tool".into(), 1)].into(),
+        ),
+        (
+            EntryFilter {
+                until: Some(start),
+                ..EntryFilter::default()
+            },
+            [("message".into(), 1)].into(),
+        ),
+    ] {
+        let hits = entry_filtered_hits(
+            ctx,
+            &SearchOptions {
+                entry_filter,
+                ..opt.clone()
+            },
+        );
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].session.key, "claude:mixed".parse().unwrap());
+        assert_eq!(hits[0].by_kind, by_kind);
+    }
+}
+
+#[test]
+fn entry_filters_match_cold_indexed_and_append_prefix_and_tail() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    let start = "2026-11-10T00:00:00Z";
+    let end = "2026-11-10T00:00:00.005Z";
+    let tool_time = "2026-11-10T00:00:00.003Z";
+    let mixed = claude(
+        &ctx,
+        "mixed",
+        Some("needle mixed title"),
+        None,
+        &[
+            event("user", "needle before", Some("2026-11-09T23:59:59.999Z")),
+            event("user", "needle start needle", Some(start)),
+            json!({"type":"user","isMeta":true,"timestamp":"2026-11-10T00:00:00.001Z","message":{"content":"needle automated needle"}}),
+            event(
+                "assistant",
+                "needle reply",
+                Some("2026-11-10T00:00:00.002Z"),
+            ),
+            json!({"type":"user","timestamp":tool_time,"message":{"content":[{"type":"tool_result","content":"needle tool"}]}}),
+            event("user", "needle untimed", None),
+            event("user", "needle end", Some(end)),
+        ],
+    );
+    claude(
+        &ctx,
+        "title-only",
+        Some("needle only title"),
+        None,
+        &[event("user", "different", Some(start))],
+    );
+    let mut opt = options("needle");
+    opt.context_chars = 160;
+    opt.max_snippets = 8;
+    let messages = ["[user/message] needle start needle"; 2];
+    for warm in [false, true] {
+        if warm {
+            refresh(&ctx, &opt.filter.agents, &RefreshOptions::FULL).unwrap();
+        }
+        opt.filter.kinds.clear();
+        assert_date_only_filters_skip_titles(&ctx, &opt, ts(start), ts(tool_time));
+        opt.filter.kinds = BTreeSet::from([Kind::Tool]);
+        opt.entry_filter = EntryFilter::default();
+        let hits = entry_filtered_hits(&ctx, &opt);
+        assert_eq!(
+            hits.iter()
+                .map(|hit| (hit.session.key.id.as_str(), hit.matches, hit.score))
+                .collect::<Vec<_>>(),
+            [("mixed", 2, 6), ("title-only", 1, 5)]
+        );
+        opt.entry_filter.roles = BTreeSet::from(["user".into()]);
+        let hits = entry_filtered_hits(&ctx, &opt);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].session.key.id, "mixed");
+        assert_eq!((hits[0].matches, hits[0].score), (1, 1));
+        assert_eq!(hits[0].by_kind, [("tool".into(), 1)].into());
+        assert_eq!(hits[0].snippets, ["[user/tool] needle tool"]);
+        assert_eq!(hits[0].first_match_at, Some(ts(tool_time)));
+        opt.entry_filter.human_only = true;
+        assert_eq!(entry_filtered_hits(&ctx, &opt), []);
+        opt.filter.kinds.clear();
+        opt.entry_filter.roles.insert("assistant".into());
+        opt.entry_filter.since = Some(ts(start));
+        opt.entry_filter.until = Some(ts(end));
+        assert_filtered_messages(&entry_filtered_hits(&ctx, &opt), ts(start), &messages);
+    }
+
+    let lock = fs::File::open(ctx.index_dir.join("writer.lock")).unwrap();
+    lock.lock().unwrap();
+    let mut transcript = fs::OpenOptions::new().append(true).open(mixed).unwrap();
+    writeln!(
+        transcript,
+        "{}\n{}",
+        event("user", "needle appended", Some("2026-11-10T00:00:00.004Z")),
+        event("assistant", "needle excluded tail", Some(tool_time)),
+    )
+    .unwrap();
+    let appended = entry_filtered_hits(&ctx, &opt);
+    assert_filtered_messages(
+        &appended,
+        ts(start),
+        &[messages[0], messages[1], "[user/message] needle appended"],
+    );
+    drop(lock);
+    refresh(&ctx, &opt.filter.agents, &RefreshOptions::FULL).unwrap();
+    assert_eq!(entry_filtered_hits(&ctx, &opt), appended);
+}
+
+#[test]
+fn invalid_entry_bounds_are_rejected_before_opening_the_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    let mut opt = options("needle");
+    for (since, until, message) in [
+        (Some(i64::MIN), None, "since timestamp is out of range"),
+        (None, Some(i64::MAX), "until timestamp is out of range"),
+        (Some(1), Some(1), "since must precede until"),
+        (Some(2), Some(1), "since must precede until"),
+    ] {
+        opt.entry_filter.since = since;
+        opt.entry_filter.until = until;
+        assert!(matches!(
+            search(&ctx, &opt, &RefreshOptions::FULL),
+            Err(Error::InvalidArgument(actual)) if actual == message
+        ));
+        assert!(!ctx.index_dir.exists());
+    }
+}
+
 #[test]
 fn recent_common_literal_matches_direct_scan_and_candidate_fallback() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = context(dir.path());
     let cwd = Some("/fixture/project");
     let repeat = event("assistant", "repeated needle", Some("2026-11-02T00:00:00Z"));
-    let repeated = vec![repeat; 8_200];
+    let mut repeated = vec![repeat; 8_200];
+    repeated.push(event("user", "large needle", Some("2026-11-02T00:00:00Z")));
     claude(&ctx, "large", None, cwd, &repeated);
+    claude(
+        &ctx,
+        "peer",
+        None,
+        cwd,
+        &[event(
+            "user",
+            "peer needle needle",
+            Some("2026-11-02T00:00:00Z"),
+        )],
+    );
     claude(
         &ctx,
         "newest",
         Some("needle title"),
         cwd,
-        &[event("user", "recent needle", Some("2026-11-03T00:00:00Z"))],
+        &[event(
+            "assistant",
+            "recent needle",
+            Some("2026-11-03T00:00:00Z"),
+        )],
     );
     claude(
         &ctx,
@@ -798,28 +1038,24 @@ fn recent_common_literal_matches_direct_scan_and_candidate_fallback() {
     opt.sort = Sort::Recent;
     opt.filter.scope = Scope::Current;
     opt.filter.kinds = BTreeSet::from([Kind::Message]);
-    let expected = [("newest", 2), ("large", 8_200), ("nul", 3)];
-    for max_results in [1, expected.len()] {
-        opt.max_results = max_results;
-        opt.regex = false;
-        let literal = search(&ctx, &opt, &RefreshOptions::QUERY)
-            .unwrap()
-            .data
-            .unwrap();
-        assert_eq!(
-            literal
-                .results
-                .iter()
-                .map(|hit| (hit.session.key.id.as_str(), hit.matches))
-                .collect::<Vec<_>>(),
-            expected[..max_results]
-        );
-        opt.regex = true;
-        let scan = search(&ctx, &opt, &RefreshOptions::QUERY)
-            .unwrap()
-            .data
-            .unwrap();
-        assert_eq!(literal, scan);
+    for (human_only, expected) in [
+        (
+            false,
+            &[("newest", 2), ("large", 8_201), ("peer", 2), ("nul", 3)][..],
+        ),
+        (true, &[("peer", 2), ("large", 1), ("nul", 3)][..]),
+    ] {
+        opt.entry_filter.human_only = human_only;
+        for max_results in 1..=expected.len() {
+            opt.max_results = max_results;
+            assert_eq!(
+                entry_filtered_hits(&ctx, &opt)
+                    .iter()
+                    .map(|hit| (hit.session.key.id.as_str(), hit.matches))
+                    .collect::<Vec<_>>(),
+                expected[..max_results]
+            );
+        }
     }
 }
 

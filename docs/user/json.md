@@ -73,7 +73,9 @@ For an exact `read` or `entries` ref that does not exist, a complete inventory p
 not-found error. If the inventory is partial, `read` returns `data: null` and `entries` returns
 empty entries with `session: null`, both incomplete. A ref that was indexed earlier can still be
 returned while discovery is incomplete; if discovery finds a replacement at the same path, the old
-entries are excluded.
+entries are excluded. On an incomplete window read, a missing, hidden or unrenderable target
+returns `data: null` with exit 1. A renderable target can return a partial page; unrenderable
+neighbors are omitted and invalid optional session timestamps are null, with diagnostics.
 
 ## Informational diagnostics
 
@@ -132,13 +134,21 @@ have none. It is set whatever the sort. `count` is the number of hits returned a
 The payload echoes `query` but not the case mode, so pass `-i` or `-s` explicitly when forwarding a
 user's query. Snippets can contain sensitive text.
 
+With `--with-locations`, each hit also has a `snippet_locations` array parallel to `snippets`. Each
+value is the corresponding zero-based entry `index`, or null for a native-title snippet. Occurrences
+in the same entry repeat its index. The array is empty when there are no snippets and omitted without
+the flag. The snippet strings and protocol version do not change. Pass a non-null location and the
+hit's `ref` to `read --around-entry`; do not store the location as a stable ID.
+
 **Read.** `mode` is `lite`, `full` or `log`. `body` is the rendered page and `offset` echoes the
 requested start. `next_offset` is an integer only when `truncated` is true. Counts and offsets are
 Unicode scalar values (Python string indexing for ordinary text), not bytes or grapheme clusters.
-Concatenate pages by following `next_offset` with the same mode. Pages reflect the transcript at the
-time of each call, or its last indexed state when the agent was limited or the index busy, so a
-rewrite between calls can shift offsets. An offset past the end returns an empty, untruncated page
-with the full `total_chars`.
+Concatenate pages by following `next_offset` with the same mode. With `--around-entry`, the shape is
+unchanged: `body` has `[entry N]` headings, and offsets and counts refer to that rendered window.
+Keep the same anchor, context and mode on continuation. A missing target or a mode hiding it gives
+exit 2 on a complete source, and exit 1 with the source diagnostics on a partial one. Each call
+resolves the ref again, so a rewrite can shift both entry positions and offsets. An offset past the
+end returns an empty, untruncated page with the full `total_chars`.
 
 **Timeline.** A `TimelineSession` adds `spans`, `active_minutes`, `start` and `end`. Each span is
 `{start, end, minutes, prompts}` with RFC 3339 instants and floating-point minutes, unrounded. A
@@ -149,7 +159,7 @@ merges overlapping spans across sessions rather than summing them.
 
 | Field | Meaning |
 | --- | --- |
-| `index` | Dense position in the session |
+| `index` | Zero-based position among the session's normalized entries |
 | `source_id` | Stable through unchanged rereads and appends, not through arbitrary rewrites |
 | `timestamp` | Original timestamp string when present, otherwise an RFC 3339 fallback, or null |
 | `timestamp_ms` | UTC epoch milliseconds, or null; can be null while `timestamp` is set |

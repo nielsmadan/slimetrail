@@ -8,6 +8,7 @@ use crate::{
     },
     read::python_whitespace,
 };
+use jiff::Timestamp;
 use regex::{Regex, RegexBuilder};
 use regex_syntax::ast::{self, Ast, ClassSetItem, parse::Parser};
 use std::{
@@ -45,6 +46,19 @@ pub(crate) fn pattern(options: &SearchOptions) -> Result<Pattern> {
         return Err(Error::InvalidArgument(
             "max_results must be positive".into(),
         ));
+    }
+    let filter = &options.entry_filter;
+    for (name, value) in [("since", filter.since), ("until", filter.until)] {
+        if value.is_some_and(|ts| Timestamp::from_millisecond(ts).is_err()) {
+            return Err(Error::InvalidArgument(format!(
+                "{name} timestamp is out of range"
+            )));
+        }
+    }
+    if let (Some(since), Some(until)) = (filter.since, filter.until)
+        && since >= until
+    {
+        return Err(Error::InvalidArgument("since must precede until".into()));
     }
     let invalid = || Error::InvalidArgument("invalid or unsupported regular expression".into());
     let parsed = options
@@ -147,11 +161,19 @@ fn case_sensitive(mode: CaseMode, query: &str, regex: Option<&Ast>) -> bool {
 pub struct SearchSnippet {
     text: String,
     range: Option<Range<usize>>,
+    entry_index: Option<u64>,
 }
 
 impl SearchSnippet {
     pub const fn text(&self) -> &str {
         self.text.as_str()
+    }
+
+    fn preview(&self, with_locations: bool) -> std::borrow::Cow<'_, str> {
+        self.entry_index.filter(|_| with_locations).map_or_else(
+            || self.text().into(),
+            |index| format!("[entry {index}] {}", self.text()).into(),
+        )
     }
 
     pub fn match_parts(&self) -> Option<(&str, &str, &str)> {
@@ -183,13 +205,24 @@ struct Tally {
 }
 
 impl Tally {
-    fn hit<Snippet: From<SearchSnippet>>(self, session: Session) -> SearchHitWithSnippets<Snippet> {
+    fn hit<Snippet: From<SearchSnippet>>(
+        self,
+        session: Session,
+        with_locations: bool,
+    ) -> SearchHitWithSnippets<Snippet> {
+        let snippet_locations = with_locations.then(|| {
+            self.snippets
+                .iter()
+                .map(|snippet| snippet.entry_index)
+                .collect()
+        });
         SearchHitWithSnippets {
             session,
             score: self.score,
             matches: self.matches,
             by_kind: self.by_kind,
             snippets: self.snippets.into_iter().map(Snippet::from).collect(),
+            snippet_locations,
             first_match_at: self.first_match_at,
         }
     }
@@ -222,18 +255,9 @@ impl DocumentMatcher<'_> {
         kind: &str,
         role: &str,
         timestamp: Option<i64>,
+        entry_index: Option<u64>,
     ) {
         let options = self.options;
-        if kind != "title"
-            && !options.filter.kinds.is_empty()
-            && !options
-                .filter
-                .kinds
-                .iter()
-                .any(|selected| selected.as_str() == kind)
-        {
-            return;
-        }
         let weight = match kind {
             "title" => 5,
             "message" => 3,
@@ -257,6 +281,7 @@ impl DocumentMatcher<'_> {
                     found.range(),
                     options.context_chars,
                     self.highlight,
+                    entry_index,
                 ));
             }
         }
@@ -266,27 +291,38 @@ impl DocumentMatcher<'_> {
     }
     fn title(&self, session: &Session) -> Tally {
         let mut tally = Tally::default();
-        if session.title_origin == Some(crate::TitleOrigin::Native)
+        if !self.options.entry_filter.is_active()
+            && session.title_origin == Some(crate::TitleOrigin::Native)
             && let Some(title) = &session.title
         {
-            self.accumulate(&mut tally, title, "title", "", None);
+            self.accumulate(&mut tally, title, "title", "", None, None);
         }
         tally
     }
     fn entry(&self, tail: &mut Tally, entry: &crate::Entry, coverage: Coverage) {
-        if let Some(start) = crate::index::coverage::searchable_start(
-            coverage,
-            entry.kind,
-            entry.subtype.as_deref(),
-            entry.searchable,
-            &entry.text,
-        ) {
+        let kinds = &self.options.filter.kinds;
+        if (kinds.is_empty() || kinds.contains(&entry.kind))
+            && self.options.entry_filter.accepts(
+                &entry.role,
+                entry.kind.as_str(),
+                entry.automated,
+                entry.timestamp,
+            )
+            && let Some(start) = crate::index::coverage::searchable_start(
+                coverage,
+                entry.kind,
+                entry.subtype.as_deref(),
+                entry.searchable,
+                &entry.text,
+            )
+        {
             self.accumulate(
                 tail,
                 &entry.text[start..],
                 entry.kind.as_str(),
                 &entry.role,
                 entry.timestamp,
+                Some(entry.index),
             );
         }
     }
@@ -305,26 +341,33 @@ impl DocumentMatcher<'_> {
         if live.as_ref().is_none_or(|v| v.prefix > 0)
             && let Some(docs) = prefilter.documents(&session.key)
         {
-            index.session_documents(&session.key, docs, &self.options.filter.kinds, &mut |d| {
-                if live
-                    .as_ref()
-                    .is_none_or(|v| d.entry_index.is_some_and(|i| i < v.prefix))
-                {
-                    self.accumulate(
-                        &mut hit,
-                        &d.text,
-                        &d.kind,
-                        d.role.as_deref().unwrap_or(""),
-                        d.timestamp,
-                    );
-                }
-                Ok(())
-            })?;
+            index.session_documents(
+                &session.key,
+                docs,
+                &self.options.filter.kinds,
+                &self.options.entry_filter,
+                &mut |d| {
+                    if live
+                        .as_ref()
+                        .is_none_or(|v| d.entry_index.is_some_and(|i| i < v.prefix))
+                    {
+                        self.accumulate(
+                            &mut hit,
+                            &d.text,
+                            &d.kind,
+                            d.role.as_deref().unwrap_or(""),
+                            d.timestamp,
+                            d.entry_index,
+                        );
+                    }
+                    Ok(())
+                },
+            )?;
         }
         if let Some(live) = live {
             hit.append(live.tail, self.options.max_snippets);
         }
-        Ok(hit.hit(session))
+        Ok(hit.hit(session, self.options.with_locations))
     }
 }
 
@@ -373,14 +416,15 @@ pub(crate) fn run<Snippet: From<SearchSnippet>>(
                 && tally.matches > 0
                 && let Some(observer) = preview.take()
             {
-                observer.cold_search_match(
-                    &session.key,
-                    tally.snippets.first().map(SearchSnippet::text),
-                );
+                let snippet = tally
+                    .snippets
+                    .first()
+                    .map(|s| s.preview(options.with_locations));
+                observer.cold_search_match(&session.key, snippet.as_deref());
             }
             insert_ranked(
                 &mut finished,
-                tally.hit::<Snippet>(session),
+                tally.hit::<Snippet>(session, options.with_locations),
                 order(options.sort),
                 options.max_results,
             );
@@ -685,6 +729,7 @@ fn snippet(
     found: Range<usize>,
     context: usize,
     highlight: bool,
+    entry_index: Option<u64>,
 ) -> SearchSnippet {
     let left = if context == 0 {
         found.start
@@ -733,6 +778,7 @@ fn snippet(
     SearchSnippet {
         text: snippet,
         range,
+        entry_index,
     }
 }
 
@@ -743,9 +789,9 @@ mod tests {
     #[test]
     fn whitespace_match_tracks_only_the_visible_separator() {
         let text = "a \t b";
-        let visible = snippet("user/message", text, 1..4, 1, true);
+        let visible = snippet("user/message", text, 1..4, 1, true, None);
         assert_eq!(visible.match_parts(), Some(("[user/message] a", " ", "b")));
-        let clipped = snippet("user/message", text, 1..4, 0, true);
+        let clipped = snippet("user/message", text, 1..4, 0, true, None);
         assert_eq!(
             (clipped.text(), clipped.match_parts()),
             ("[user/message] ……", None)
@@ -866,6 +912,7 @@ mod tests {
                     matches: score,
                     by_kind: BTreeMap::new(),
                     snippets: Vec::new(),
+                    snippet_locations: None,
                     first_match_at: None,
                 })
             },
@@ -933,6 +980,7 @@ mod tests {
                     matches: score,
                     by_kind: BTreeMap::new(),
                     snippets: Vec::new(),
+                    snippet_locations: None,
                     first_match_at,
                 })
             },
