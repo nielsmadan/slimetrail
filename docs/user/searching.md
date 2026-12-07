@@ -205,10 +205,12 @@ sessions printed.
 An empty search prints `No matches.` A search that could not read every selected source says `search
 incomplete`, including when it found nothing in the sources it could read.
 
-On a terminal, the matched text in each snippet is bold and underlined. Redirected output,
-`TERM=dumb` and a nonempty `NO_COLOR` print plain text. Terminal control characters and
-bidirectional formatting characters are shown as escapes; ordinary Unicode is printed as is.
-`--format json` returns the original, unescaped values.
+With `--color auto` (the default), matched text in each snippet is bold and underlined on a
+terminal. Redirected output, `TERM=dumb` and a nonempty `NO_COLOR` print plain text.
+`--color always` forces highlighting even in those cases, for example when piping to `less -R`.
+`--color never` turns it off. This flag does not affect JSON, ref-only output or the preview.
+Terminal control characters and bidirectional formatting characters are shown as escapes in text
+output. Ordinary Unicode is printed as is. `--format json` returns the original values.
 
 While a search scans sessions the index does not have yet, an interactive terminal shows the first
 matching session and snippet as a preview. `--no-preview-snippet` shows only the ref in that

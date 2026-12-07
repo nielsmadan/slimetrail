@@ -148,6 +148,14 @@ struct SearchArgs {
     count: bool,
     #[arg(
         long,
+        value_name = "WHEN",
+        value_enum,
+        default_value = "auto",
+        help = "Highlight text snippets"
+    )]
+    color: SearchColor,
+    #[arg(
+        long,
         value_parser = PossibleValuesParser::new(Sort::ALL.map(Sort::as_str)).try_map(|v| v.parse::<Sort>()),
         help = "Order results: score; recent or least-recent by last activity; oldest by first activity; first-match by earliest matching entry (default: recent for text, score for JSON)"
     )]
@@ -156,6 +164,27 @@ struct SearchArgs {
     max_results: usize,
     #[command(flatten)]
     snippets: SnippetArgs,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum SearchColor {
+    Auto,
+    Always,
+    Never,
+}
+
+impl SearchColor {
+    fn highlights(self, stdout_is_terminal: bool, env: &BTreeMap<String, String>) -> bool {
+        match self {
+            Self::Auto => {
+                stdout_is_terminal
+                    && env.get("NO_COLOR").is_none_or(String::is_empty)
+                    && env.get("TERM").is_none_or(|term| term != "dumb")
+            }
+            Self::Always => true,
+            Self::Never => false,
+        }
+    }
 }
 
 #[derive(Args)]
@@ -506,9 +535,7 @@ fn execute(
                 SearchFormat::Json
             } else {
                 SearchFormat::Text {
-                    highlight: gate.terminal.stdout
-                        && env.get("NO_COLOR").is_none_or(String::is_empty)
-                        && env.get("TERM").is_none_or(|term| term != "dumb"),
+                    highlight: args.color.highlights(gate.terminal.stdout, env),
                 }
             };
             run_search(
@@ -1676,6 +1703,36 @@ mod tests {
                 (plain.code, plain.stdout.as_str()),
                 (0, expected_plain.as_str())
             );
+        }
+        let always = [&args[..], &["--color", "always"]].concat();
+        for (stdout_is_terminal, overrides) in [
+            (false, &[][..]),
+            (true, &[("NO_COLOR", "1")][..]),
+            (true, &[("TERM", "dumb")][..]),
+        ] {
+            let forced =
+                invoke_with_terminal(root, &always, u64::MAX, "", stdout_is_terminal, overrides);
+            assert_eq!(
+                (forced.code, forced.stdout.as_str()),
+                (0, run.stdout.as_str())
+            );
+        }
+        let never = [&args[..], &["--color", "never"]].concat();
+        let plain = invoke_with_terminal(root, &never, u64::MAX, "", true, &[]);
+        assert_eq!((plain.code, plain.stdout), (0, expected_plain));
+        for output in ["--format=json", "-l"] {
+            let plain_args = [&args[..], &[output]].concat();
+            let force_args = [&always[..], &[output]].concat();
+            let plain = invoke_with_terminal(root, &plain_args, u64::MAX, "", true, &[]);
+            let forced = invoke_with_terminal(root, &force_args, u64::MAX, "", true, &[]);
+            if output == "--format=json" {
+                let data: serde_json::Value = serde_json::from_str(&forced.stdout).unwrap();
+                assert_eq!(
+                    data["data"]["results"][0]["snippets"][0],
+                    "[title] Native café needle\u{1b}"
+                );
+            }
+            assert_eq!((forced.code, forced.stdout), (0, plain.stdout));
         }
     }
 

@@ -84,6 +84,7 @@ working directory and highlighted snippets. `-l` prints only the refs, one per l
 | `--sort recent\|least-recent\|oldest\|first-match\|score` | Last activity newest first (text default) or oldest first, first activity, earliest matching entry, or best match (JSON default). |
 | `--max-results N` | Return at most N sessions; default 50. |
 | `-c` / `--count` | Print uncapped totals for matching sessions and occurrences. |
+| `--color auto\|always\|never` | Control highlighting in text snippets, including redirected output. |
 | `--format json` | Print one JSON document; see [JSON output](docs/user/json.md). |
 
 [Searching](docs/user/searching.md) covers matching, ranking, scope and output in full.
