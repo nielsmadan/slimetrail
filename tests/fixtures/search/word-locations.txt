@@ -1,0 +1,9 @@
+Ref: codex:sample
+Title: Alpha alpha2 alpha. Beta42, beta17. café 🐌
+Cwd: /fixture/slimetrail/work/app
+Updated: 2026-10-25T00:40:00Z
+Occurrences: 2 | Score: 6
+  [entry 0] [user/message] Alpha alpha2 alpha. Beta42, beta17. café 🐌
+  [entry 0] [user/message] Alpha alpha2 alpha. Beta42, beta17. café 🐌
+
+Returned sessions: 1

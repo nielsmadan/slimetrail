@@ -33,8 +33,11 @@ impl Fixture {
     }
 
     fn write(&self, text: &str) {
+        self.write_at(&self.root().join("work/app"), text);
+    }
+    fn write_at(&self, cwd: &Path, text: &str) {
         let records = [
-            json!({"type":"session_meta","payload":{"id":"sample","cwd":self.root().join("work/app"),"git":{"branch":"main"}}}),
+            json!({"type":"session_meta","payload":{"id":"sample","cwd":cwd,"git":{"branch":"main"}}}),
             json!({"type":"response_item","timestamp":"2026-10-25T00:30:00Z","payload":{"type":"message","role":"user","content":text}}),
             json!({"type":"response_item","timestamp":"2026-10-25T00:40:00Z","payload":{"type":"message","role":"assistant","content":"Second reply"}}),
         ];
@@ -84,13 +87,224 @@ impl Fixture {
         assert_eq!(value["version"], 1);
         value
     }
-    fn occurrences(&self, args: &[&str]) -> u64 {
-        let value = self.json(
+    fn search(&self, args: &[&str], code: i32) -> Value {
+        self.json(
             &[&["search"], args, &["--agent=codex", "--scope", "all"]].concat(),
-            0,
-        );
+            code,
+        )
+    }
+    fn occurrences(&self, args: &[&str]) -> u64 {
+        let value = self.search(args, 0);
         value["data"]["results"][0]["matches"].as_u64().unwrap_or(0)
     }
+}
+
+#[test]
+fn existing_single_pattern_stdout_is_unchanged() {
+    let fixture = Fixture::new();
+    fixture.write_at(
+        Path::new("/fixture/slimetrail/work/app"),
+        "Alpha alpha2 alpha. Beta42, beta17. café 🐌",
+    );
+    let encoded_source = json!(fixture.root().join("codex/sessions/sample.jsonl")).to_string();
+    let base = ["search", "--scope", "all", "--agent=codex"];
+    for (args, text, json) in [
+        (
+            &["alpha"][..],
+            include_str!("fixtures/search/literal.txt"),
+            include_str!("fixtures/search/literal.json"),
+        ),
+        (
+            &["-E", "Beta[0-9]+"],
+            include_str!("fixtures/search/regex.txt"),
+            include_str!("fixtures/search/regex.json"),
+        ),
+        (
+            &["-w", "alpha", "--with-locations"],
+            include_str!("fixtures/search/word-locations.txt"),
+            include_str!("fixtures/search/word-locations.json"),
+        ),
+    ] {
+        for (format, expected) in [("text", text), ("json", json)] {
+            let output = fixture.run(&[base.as_slice(), args, &["--format", format]].concat());
+            assert_eq!(output.status.code(), Some(0), "{args:?} {format}");
+            let expected =
+                expected.replace(r#""/fixture/codex/sessions/sample.jsonl""#, &encoded_source);
+            assert_eq!(output.stdout, expected.as_bytes(), "{args:?} {format}");
+        }
+    }
+}
+
+#[test]
+fn repeated_patterns_keep_input_order_and_count_nonoverlapping_matches() {
+    let fixture = Fixture::new();
+    fixture.write("retry retrying Foo foo BAR xbar -foo");
+    let data = fixture.search(&["retry", "-e", "try"], 0)["data"].clone();
+    assert_eq!(data["query"], "retry");
+    assert_eq!(data["patterns"], json!(["retry", "try"]));
+    assert_eq!(data["results"][0]["matches"], 2);
+    assert_eq!(fixture.occurrences(&["-w", "-e", "retry", "-e", "bar"]), 2);
+    assert_eq!(fixture.occurrences(&["-w", "-e", "Foo", "-e", "bar"]), 2);
+    let dash = fixture.search(&["-e", "-foo"], 0);
+    assert_eq!(dash["data"]["query"], "-foo");
+    assert_eq!(dash["data"]["results"][0]["matches"], 1);
+    assert!(dash["data"].get("patterns").is_none());
+}
+
+#[test]
+fn pattern_files_accept_bom_crlf_and_blank_lines() {
+    let fixture = Fixture::new();
+    fixture.write("needle berry SECOND aaaa");
+    let first = fixture.root().join("first.patterns");
+    let second = fixture.root().join("second.patterns");
+    fs::write(&first, "\u{feff}needle\r\n\r\nberry\r").unwrap();
+    fs::write(&second, "berry\nsecond\n").unwrap();
+    let actual = fixture.search(
+        &[
+            "-f",
+            first.to_str().unwrap(),
+            "-f",
+            second.to_str().unwrap(),
+        ],
+        0,
+    );
+    let expected = fixture.search(&["-e", "needle", "-e", "berry", "-e", "second"], 0);
+    assert_eq!(actual, expected);
+    assert_eq!(actual["data"]["results"][0]["matches"], 4);
+    fs::write(&first, "berry\n").unwrap();
+    for (first_pattern, second_pattern, matches) in [("aa", "aaa", 3), ("aaa", "aa", 2)] {
+        let output = fixture.search(
+            &[
+                first_pattern,
+                "-e",
+                second_pattern,
+                "-f",
+                first.to_str().unwrap(),
+            ],
+            0,
+        );
+        assert_eq!(
+            output["data"]["patterns"],
+            json!([first_pattern, second_pattern, "berry"])
+        );
+        assert_eq!(output["data"]["results"][0]["matches"], matches);
+    }
+}
+
+#[test]
+fn pattern_files_report_path_and_apply_the_limit_to_distinct_patterns() {
+    let fixture = Fixture::new();
+    fixture.write("needle");
+    let path = fixture.root().join("terms.patterns");
+    let args = ["-f", path.to_str().unwrap()];
+    let diagnostic = |args| fixture.search(args, 2)["diagnostics"][0]["message"].to_string();
+    assert!(diagnostic(&args).contains("terms.patterns"));
+    fs::write(&path, [0xff]).unwrap();
+    let invalid = diagnostic(&args);
+    assert!(invalid.contains("terms.patterns") && invalid.contains("utf-8"));
+    fs::write(&path, "\u{feff}\r\n\n").unwrap();
+    assert!(diagnostic(&args).contains("no search pattern"));
+    let terms = (0..257)
+        .map(|i| format!("word{i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(&path, terms).unwrap();
+    assert!(diagnostic(&args).contains("at most 256 distinct search patterns"));
+    fs::write(&path, "needle\n".repeat(300)).unwrap();
+    assert_eq!(fixture.search(&args, 0)["data"]["results"][0]["matches"], 1);
+    assert!(diagnostic(&["-f", "-", "-f", "-"]).contains("may only be specified once"));
+    let bare = fixture.run(&["search", "--format=json"]);
+    assert_eq!(bare.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bare.stderr).contains("required arguments"));
+    assert_eq!(bare.stdout, [] as [u8; 0]);
+}
+
+#[test]
+fn multiple_regexes_keep_comments_and_capture_names_local() {
+    let fixture = Fixture::new();
+    fixture.write("retry berry xxx");
+    for mode in [&[][..], &["-w"]] {
+        let args = &[
+            mode,
+            &[
+                "-E",
+                "-e",
+                "(?x)(?<word>retry) # any comment",
+                "-e",
+                "(?<word>berry)",
+            ],
+        ]
+        .concat();
+        assert_eq!(fixture.occurrences(args), 2);
+    }
+    let diagnostic = |pattern| {
+        fixture.search(&["-E", "-e", pattern, "-e", "retry"], 2)["diagnostics"][0]["message"]
+            .to_string()
+    };
+    assert!(diagnostic("x*").contains("pattern 1 can match empty text"));
+    assert!(diagnostic(r"\b").contains("pattern 1 can match empty text"));
+    assert!(diagnostic("(").contains("regular expression (pattern 1)"));
+    assert!(diagnostic("[a-z]{9999999}").contains("patterns are too large to compile"));
+    assert_eq!(fixture.occurrences(&["-E", "x*"]), 1);
+}
+
+#[test]
+fn single_pattern_diagnostics_distinguish_syntax_from_size() {
+    let fixture = Fixture::new();
+    let pattern_file = fixture.root().join("regex.patterns");
+    for (pattern, message) in [
+        (
+            "syntheticmarker(",
+            "invalid or unsupported regular expression (pattern 1)",
+        ),
+        ("[a-z]{9999999}", "patterns are too large to compile"),
+    ] {
+        fs::write(&pattern_file, pattern).unwrap();
+        for args in [
+            ["-E", "-e", pattern],
+            ["-E", "-f", pattern_file.to_str().unwrap()],
+        ] {
+            assert_eq!(
+                fixture.search(&args, 2)["diagnostics"][0]["message"],
+                format!("invalid argument: {message}")
+            );
+        }
+        assert_eq!(
+            fixture.search(&["-E", pattern], 2)["diagnostics"][0]["message"],
+            "invalid argument: invalid or unsupported regular expression"
+        );
+    }
+}
+
+#[test]
+fn pattern_file_errors_keep_the_operand_and_escape_stderr() {
+    let fixture = Fixture::new();
+    fs::create_dir(fixture.root().join("-")).unwrap();
+    let run = |path| {
+        fixture
+            .command()
+            .current_dir(fixture.root())
+            .args(["search", "--format=json", "--agent=codex"])
+            .arg(format!("--file={path}"))
+            .output()
+            .unwrap()
+    };
+    let directory = run("-/");
+    assert_eq!(directory.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&directory.stderr);
+    assert!(stderr.contains("I/O failure at -/"), "{stderr}");
+    let newline = run("first\nsecond.patterns");
+    assert_eq!(newline.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&newline.stderr);
+    assert_eq!(stderr.lines().count(), 1);
+    assert!(stderr.contains(r"first\nsecond.patterns"));
+    let data: Value = serde_json::from_slice(&newline.stdout).unwrap();
+    assert!(
+        data["diagnostics"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("first\nsecond.patterns")
+    );
 }
 
 #[test]

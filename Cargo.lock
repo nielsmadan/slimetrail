@@ -582,6 +582,7 @@ dependencies = [
  "clap",
  "jiff",
  "regex",
+ "regex-automata",
  "regex-syntax",
  "rusqlite",
  "ruzstd",

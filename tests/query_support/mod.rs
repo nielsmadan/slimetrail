@@ -22,19 +22,7 @@ pub(crate) fn filter(agent: Agent) -> Filter {
     }
 }
 pub(crate) fn options(query: &str) -> SearchOptions {
-    SearchOptions {
-        entry_filter: EntryFilter::default(),
-        with_locations: false,
-        filter: filter(Agent::Claude),
-        query: query.into(),
-        regex: false,
-        case_mode: CaseMode::Insensitive,
-        whole_word: false,
-        sort: Sort::Score,
-        max_results: 50,
-        max_snippets: 3,
-        context_chars: 8,
-    }
+    crate::support::search_options(query, filter(Agent::Claude))
 }
 pub(crate) const fn case_mode(sensitive: bool) -> CaseMode {
     if sensitive {

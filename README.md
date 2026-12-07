@@ -21,6 +21,7 @@ tools.
 
 ```sh
 slimetrail search 'connection refused' --scope all
+slimetrail search -e 'timeout' -e 'retry' --scope all
 ```
 
 ## Installation
@@ -66,6 +67,7 @@ working directory and highlighted snippets. `-l` prints only the refs, one per l
 
 | Parameter | Purpose |
 | --- | --- |
+| `-e PATTERN` / `-f FILE` | Search for any of several patterns. Repeat either flag. Files and stdin (`-f -`) allow 64 KiB per line and 16 MiB total. |
 | `--agent NAME[,NAME…]` | Search only these agents; `all` (default) or `current` (from `AGENT_HARNESS`). |
 | `--scope current\|siblings\|subtree\|all` | Sessions from this directory, it and its siblings (default), it and everything below it, or everywhere. |
 | `--session REF[,REF…]` | Only these sessions, wherever they ran. |

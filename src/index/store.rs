@@ -185,6 +185,17 @@ fn candidate_phrase(literal: &str) -> Option<String> {
         .then(|| format!("\"{}\"", literal.to_ascii_lowercase().replace('"', "\"\"")))
 }
 
+fn candidate_expression(literals: &[&str]) -> Option<String> {
+    if literals.is_empty() {
+        return None;
+    }
+    let phrases = literals
+        .iter()
+        .map(|literal| candidate_phrase(literal))
+        .collect::<Option<BTreeSet<_>>>()?;
+    Some(phrases.into_iter().collect::<Vec<_>>().join(" OR "))
+}
+
 pub(super) fn encode<T: serde::Serialize>(value: &T) -> Result<String> {
     Ok(serde_json::to_string(value)?)
 }
@@ -930,20 +941,24 @@ impl IndexSession {
         keys: &[SessionKey],
         kinds: &BTreeSet<Kind>,
     ) -> Result<Prefilter> {
-        self.with_prefilter(candidate_literal, keys, kinds, false, |_, collect| {
-            collect()
-        })
+        self.with_prefilter(
+            candidate_literal.as_slice(),
+            keys,
+            kinds,
+            false,
+            |_, collect| collect(),
+        )
     }
 
     pub(crate) fn with_prefilter<T>(
         &self,
-        candidate_literal: Option<&str>,
+        candidate_literals: &[&str],
         keys: &[SessionKey],
         kinds: &BTreeSet<Kind>,
         probe_recent: bool,
         run: impl FnOnce(bool, &mut dyn FnMut() -> Result<Prefilter>) -> Result<T>,
     ) -> Result<T> {
-        let Some(phrase) = candidate_literal.and_then(candidate_phrase) else {
+        let Some(phrase) = candidate_expression(candidate_literals) else {
             return run(false, &mut || Ok(Prefilter::All));
         };
         if keys.is_empty() {

@@ -15,6 +15,8 @@ use std::{
 
 #[doc(hidden)]
 pub use crate::search::SearchSnippet;
+#[doc(hidden)]
+pub use crate::search::validate_limits as validate_search_limits;
 
 pub fn refresh(
     ctx: &Context,

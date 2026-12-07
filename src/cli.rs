@@ -7,10 +7,10 @@ use jiff::{Timestamp, civil, fmt::temporal::DateTimeParser, tz::TimeZone};
 use serde::Serialize;
 use slimetrail::{
     Admission, Agent, Archived, BuildPolicy, CaseMode, Context, Coverage, Diagnostic, Entry,
-    EntryFilter, EntryWindow, Envelope, Error, Filter, JobEstimate, Kind, Observer, ReadMode,
-    ReadOptions, ReadPage, RefreshOptions, Result, Scope, SearchOptions, Session, SessionKey, Sort,
-    TimelineOptions,
-    api::search_for_display,
+    EntryFilter, EntryWindow, Envelope, Error, Filter, JobEstimate, Kind, Observer, QuerySet,
+    ReadMode, ReadOptions, ReadPage, RefreshOptions, Result, Scope, SearchOptions, Session,
+    SessionKey, Sort, TimelineOptions,
+    api::{search_for_display, validate_search_limits},
     config,
     dto::{
         EntryDto, ReadDataDto, SearchDataDto, SearchHitDtoWithSnippets, SessionDto,
@@ -19,8 +19,11 @@ use slimetrail::{
     entries, read, refresh, resolve_roots, search, sessions, timeline,
 };
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
-    io::{self, BufRead, IsTerminal, Write},
+    ffi::OsStr,
+    fs::File,
+    io::{self, BufRead, BufReader, IsTerminal, Read, Write},
     ops::ControlFlow,
     path::{Path, PathBuf},
 };
@@ -32,6 +35,8 @@ mod search_worker;
 
 const INTERACTIVE_BUILD_MS: u64 = 120_000;
 const BATCH_BUILD_MS: u64 = 20_000;
+const PATTERN_FILE_BYTES: usize = 16 * (1 << 20);
+const PATTERN_LINE_BYTES: usize = 64 * (1 << 10);
 
 struct Terminal<'a> {
     tty: bool,
@@ -110,7 +115,13 @@ const SYNTAX_FLAGS: [&str; 2] = ["fixed_strings", "regex"];
 
 #[derive(Args)]
 struct SearchArgs {
-    query: String,
+    #[arg(
+        required_unless_present_any = ["regexp", "file"],
+        help = "Pattern to search for (optional with -e or -f)"
+    )]
+    query: Option<String>,
+    #[command(flatten)]
+    patterns: PatternArgs,
     #[command(flatten)]
     case: CaseArgs,
     #[command(flatten)]
@@ -139,6 +150,25 @@ struct SearchArgs {
     max_results: usize,
     #[command(flatten)]
     snippets: SnippetArgs,
+}
+
+#[derive(Args)]
+struct PatternArgs {
+    #[arg(
+        short = 'e',
+        long,
+        value_name = "PATTERN",
+        allow_hyphen_values = true,
+        help = "Add a pattern (repeatable, literal unless -E)"
+    )]
+    regexp: Vec<String>,
+    #[arg(
+        short = 'f',
+        long,
+        value_name = "PATTERNFILE",
+        help = "Read patterns one per line (repeatable, - for stdin)"
+    )]
+    file: Vec<PathBuf>,
 }
 
 #[derive(Args)]
@@ -385,12 +415,13 @@ pub(crate) fn run() -> i32 {
         Err(error) if broken_pipe(&error) => 0,
         Err(error) => {
             let diagnostic = fatal(&error);
-            let _ = writeln!(
-                io::stderr().lock(),
-                "{}: {}",
-                diagnostic.code,
-                diagnostic.message
-            );
+            let message = if matches!(&cli.command, Command::Search(args) if !args.patterns.file.is_empty())
+            {
+                Cow::Owned(search_text::DisplayText(&diagnostic.message).to_string())
+            } else {
+                Cow::Borrowed(diagnostic.message.as_str())
+            };
+            let _ = writeln!(io::stderr().lock(), "{}: {message}", diagnostic.code);
             if cli.common.format == "json" {
                 let envelope: Envelope<()> = Envelope {
                     version: 1,
@@ -462,7 +493,15 @@ fn execute(
                         && env.get("TERM").is_none_or(|term| term != "dumb"),
                 }
             };
-            run_search(&ctx, refreshing, filter, args, format, out)
+            run_search(
+                &ctx,
+                refreshing,
+                filter,
+                args,
+                format,
+                gate.terminal.input,
+                out,
+            )
         }
         Command::Read {
             session,
@@ -707,12 +746,115 @@ fn gated<T>(
     }
 }
 
+fn pattern_io(path: &Path, source: io::Error) -> Error {
+    Error::Io {
+        path: path.into(),
+        source,
+    }
+}
+
+fn read_patterns(
+    input: &mut dyn BufRead,
+    path: &Path,
+    remaining: &mut usize,
+    mut add: impl FnMut(&str) -> Result<()>,
+) -> Result<()> {
+    let mut buffer = Vec::new();
+    let mut first = true;
+    loop {
+        buffer.clear();
+        let read = (&mut *input)
+            .take(((*remaining).min(PATTERN_LINE_BYTES) + 1) as u64)
+            .read_until(b'\n', &mut buffer)
+            .map_err(|source| pattern_io(path, source))?;
+        if read == 0 {
+            return Ok(());
+        }
+        *remaining = remaining.checked_sub(read).ok_or_else(|| {
+            Error::InvalidArgument(format!(
+                "pattern files and stdin exceed 16 MiB in total while reading {}",
+                path.display()
+            ))
+        })?;
+        if read > PATTERN_LINE_BYTES {
+            return Err(Error::InvalidArgument(format!(
+                "pattern line exceeds 64 KiB in {}",
+                path.display()
+            )));
+        }
+        let line = std::str::from_utf8(&buffer)
+            .map_err(|error| pattern_io(path, io::Error::new(io::ErrorKind::InvalidData, error)))?;
+        let line = line.strip_suffix('\n').unwrap_or(line);
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        let pattern = if first {
+            line.strip_prefix('\u{feff}').unwrap_or(line)
+        } else {
+            line
+        };
+        first = false;
+        if !pattern.is_empty() {
+            add(pattern)?;
+        }
+    }
+}
+
+fn search_queries(args: &SearchArgs, input: &mut dyn BufRead) -> Result<(String, QuerySet)> {
+    let mut positive = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut add = |value: &str| {
+        if !seen.contains(value) {
+            QuerySet::validate_count(positive.len() + 1)?;
+            seen.insert(value.to_owned());
+            positive.push(value.to_owned());
+        }
+        Ok(())
+    };
+    args.query
+        .iter()
+        .chain(&args.patterns.regexp)
+        .try_for_each(|value| add(value))?;
+    let stdin = OsStr::new("-");
+    if args
+        .patterns
+        .file
+        .iter()
+        .filter(|path| path.as_os_str() == stdin)
+        .count()
+        > 1
+    {
+        return Err(Error::InvalidArgument(
+            "-f - may only be specified once".into(),
+        ));
+    }
+    let mut remaining = PATTERN_FILE_BYTES;
+    for path in &args.patterns.file {
+        if path.as_os_str() == stdin {
+            read_patterns(input, path, &mut remaining, &mut add)?;
+        } else {
+            let file = File::open(path).map_err(|source| pattern_io(path, source))?;
+            read_patterns(&mut BufReader::new(file), path, &mut remaining, &mut add)?;
+        }
+    }
+    let mut positive = positive.into_iter();
+    let query = positive
+        .next()
+        .ok_or_else(|| Error::InvalidArgument("no search pattern".into()))?;
+    Ok((
+        query,
+        QuerySet {
+            more_patterns: positive.collect(),
+            explicit_input: !args.patterns.regexp.is_empty() || !args.patterns.file.is_empty(),
+        },
+    ))
+}
+
 fn run_search(
     ctx: &Context,
     refreshing: RefreshOptions<'_>,
     filter: Filter,
     args: &SearchArgs,
     format: SearchFormat,
+    input: &mut dyn BufRead,
     out: &mut dyn Write,
 ) -> Result<i32> {
     if args.refs_only && matches!(format, SearchFormat::Json) {
@@ -720,11 +862,17 @@ fn run_search(
             "--refs-only applies to text output; JSON results already include ref".into(),
         ));
     }
+    let entry_filter = args.entry_filter.resolve(&ctx.time_zone)?;
+    if !args.patterns.file.is_empty() {
+        validate_search_limits(Some(args.max_results), &entry_filter)?;
+    }
+    let (query, patterns) = search_queries(args, input)?;
     let options = SearchOptions {
         filter,
-        entry_filter: args.entry_filter.resolve(&ctx.time_zone)?,
+        entry_filter,
         with_locations: args.snippets.with_locations,
-        query: args.query.clone(),
+        query,
+        patterns,
         regex: args.syntax.regex,
         case_mode: args.case.mode(),
         whole_word: args.word_regexp,
@@ -1311,6 +1459,56 @@ mod tests {
     const SEARCH: [&str; 3] = ["--agent=codex", "search", "needle"];
 
     #[test]
+    fn search_reads_pattern_lines_from_the_terminal_input() {
+        let dir = tempfile::tempdir().unwrap();
+        codex(dir.path(), "needle beside berry");
+        let run = invoke(
+            dir.path(),
+            &["--agent=codex", "search", "-f", "-", "--format=json"],
+            u64::MAX,
+            "needle\nberry\n",
+        );
+        assert_eq!(run.code, 0);
+        let output: serde_json::Value = serde_json::from_str(&run.stdout).unwrap();
+        assert_eq!(
+            output["data"]["patterns"],
+            serde_json::json!(["needle", "berry"])
+        );
+        assert_eq!(output["data"]["results"][0]["matches"], 2);
+    }
+
+    #[test]
+    fn pattern_input_budget_counts_all_bytes_across_sources() {
+        let mut remaining = 9;
+        let mut terms = Vec::new();
+        let mut add = |value: &str| {
+            terms.push(value.to_owned());
+            Ok(())
+        };
+        read_patterns(
+            &mut &b"one\n\n"[..],
+            Path::new("one"),
+            &mut remaining,
+            &mut add,
+        )
+        .unwrap();
+        let mut too_long: &[u8] = b"too long without newline";
+        let error = read_patterns(&mut too_long, Path::new("-"), &mut remaining, add).unwrap_err();
+        assert!(error.to_string().contains("exceed 16 MiB in total"));
+        assert_eq!(terms, ["one"]);
+        assert_eq!(too_long, b"ong without newline");
+        let line = vec![b' '; PATTERN_LINE_BYTES + 2];
+        let mut input = line.as_slice();
+        let mut remaining = PATTERN_FILE_BYTES;
+        let error = read_patterns(&mut input, Path::new("long"), &mut remaining, |_| {
+            panic!("a partial line must never be treated as a pattern")
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("pattern line exceeds 64 KiB"));
+        assert_eq!(input, b" ");
+    }
+
+    #[test]
     fn cold_terminal_search_preview_respects_locations_opt_out_and_json() {
         const CHILD_MODE: &str = "SLIMETRAIL_TEST_PREVIEW_MODE";
         if let Ok(mode) = std::env::var(CHILD_MODE) {
@@ -1362,6 +1560,10 @@ mod tests {
                     )
                 ),
                 "no-snippet" => assert_eq!(stderr, format!("{label}\n")),
+                "excluded" => assert_eq!(
+                    stderr,
+                    "Found codex:kept while searching history…\n  [entry 0] [user/message] eligible synthetic needle\n"
+                ),
                 _ => assert!(stderr.is_empty(), "{stderr}"),
             }
         }
@@ -1445,6 +1647,7 @@ mod tests {
                 filter.clone(),
                 &args,
                 SearchFormat::Text { highlight: true },
+                &mut io::empty(),
                 out,
             )
         };

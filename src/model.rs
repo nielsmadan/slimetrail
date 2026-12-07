@@ -395,6 +395,27 @@ impl EntryFilter {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuerySet {
+    #[serde(default)]
+    pub more_patterns: Vec<String>,
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub explicit_input: bool,
+}
+
+impl QuerySet {
+    #[doc(hidden)]
+    pub fn validate_count(count: usize) -> crate::Result<()> {
+        if count > 256 {
+            return Err(crate::Error::InvalidArgument(
+                "at most 256 distinct search patterns are supported".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchOptions {
     pub filter: Filter,
@@ -403,6 +424,8 @@ pub struct SearchOptions {
     #[serde(default)]
     pub with_locations: bool,
     pub query: String,
+    #[serde(default)]
+    pub patterns: QuerySet,
     pub regex: bool,
     pub case_mode: CaseMode,
     pub whole_word: bool,
@@ -490,6 +513,8 @@ pub struct SearchResultWithSnippets<Snippet> {
     pub sort: Sort,
     pub count: usize,
     pub results: Vec<SearchHitWithSnippets<Snippet>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patterns: Option<Vec<String>>,
 }
 
 #[cfg(test)]

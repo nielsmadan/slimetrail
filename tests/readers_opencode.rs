@@ -1178,17 +1178,10 @@ fn opencode_child_is_searchable_but_excluded_from_timeline() {
     let hits = search(
         &ctx,
         &SearchOptions {
-            entry_filter: EntryFilter::default(),
-            with_locations: false,
-            filter: filter.clone(),
-            query: "opencode child prompt".into(),
-            regex: false,
-            case_mode: CaseMode::Insensitive,
-            whole_word: false,
-            sort: Sort::Score,
             max_results: 10,
             max_snippets: 1,
             context_chars: 40,
+            ..support::search_options("opencode child prompt", filter.clone())
         },
         &RefreshOptions::QUERY,
     )

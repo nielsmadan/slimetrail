@@ -1,6 +1,9 @@
 use rusqlite::{Connection, params};
 use serde_json::json;
-use slimetrail::{Context, Coverage, Roots, Session, SessionKey, TitleOrigin, resolve_roots};
+use slimetrail::{
+    CaseMode, Context, Coverage, EntryFilter, Filter, QuerySet, Roots, SearchOptions, Session,
+    SessionKey, Sort, TitleOrigin, resolve_roots,
+};
 use std::{
     collections::BTreeMap,
     fs,
@@ -21,6 +24,23 @@ fn env(base: &Path, codex_home: bool, data_home: bool) -> BTreeMap<String, Strin
 
 pub(crate) fn roots_at(base: &Path) -> Roots {
     resolve_roots(base, &env(base, true, true)).unwrap()
+}
+
+pub(crate) fn search_options(query: &str, filter: Filter) -> SearchOptions {
+    SearchOptions {
+        filter,
+        entry_filter: EntryFilter::default(),
+        with_locations: false,
+        query: query.into(),
+        patterns: QuerySet::default(),
+        regex: false,
+        case_mode: CaseMode::Insensitive,
+        whole_word: false,
+        sort: Sort::Score,
+        max_results: 50,
+        max_snippets: 3,
+        context_chars: 8,
+    }
 }
 
 pub(crate) fn opencode_store(ctx: &Context) -> Connection {

@@ -285,14 +285,17 @@ against the folded FTS text: ASCII lowercase plus U+212A KELVIN SIGN → `k` and
 the only non-ASCII characters whose simple case folding reaches an ASCII letter, so the candidates
 stay a superset in both case modes. A unit test checks that pair against the regex crate's folding,
 and changing the folded text requires a new index version. Both case modes union NUL-containing
-documents. Short, non-ASCII and NUL literals, and arbitrary regexes, scan indexed documents; a
-compact tool-result document reads only the stored tail. Both paths verify, count and build snippets
-on the same searchable slice of the original text. Rust regex verification of that slice is the
-final authority, including Unicode simple case folding; the two-character fold only shapes
-candidates. There is no speculative regex prefilter. The library resolves `CaseMode::Smart` before
-choosing candidates; a regex query is parsed once with regex-syntax, which both decides smart case
-and finds a trailing verbose-mode comment. Whole-word matching wraps the verification regex in half
-word boundaries without changing candidate retrieval: a whole-word literal match is always a
+documents. Multiple positive literals use the OR of their quoted phrases. A short, non-ASCII or
+NUL positive, or regex mode, disables the index prefilter. A compact tool-result document reads
+only the stored tail. Both paths verify matches on the same searchable slice of the original text.
+Rust regex verification of that slice is the final authority, including Unicode simple case
+folding. The two-character fold only shapes candidates.
+
+The library resolves `CaseMode::Smart` per pattern. The regex-syntax AST distinguishes literal
+uppercase from syntax and detects trailing verbose-mode comments before wrapping. A multi-pattern
+matcher counts leftmost-first, non-overlapping positive spans in each document. Whole-word
+matching wraps verification in half word boundaries without changing candidate retrieval.
+A whole-word literal match is always a
 substring match, so the literal candidate set must stay a superset under any future candidate
 scheme. Unicode word-boundary assertions push the regex crate off its lazy DFA for non-ASCII text,
 so each document is first checked with the unwrapped regex and only matching documents run the
@@ -312,8 +315,7 @@ Search pins its reader before accessing cached source fingerprints and append ch
 reconciles the live session identities against that snapshot. Complete inventories remove missing
 sessions. Incomplete inventories retain unseen indexed sessions with a diagnostic. New or replaced
 sessions are parsed through the native readers. Verified appends retain indexed entries below the
-checkpoint, replace the native title, and rescan the remaining entries. All paths share coverage,
-matching, snippets and ranking. Complete live hits are reduced to the requested top N as sessions
+checkpoint, replace the native title, and rescan the remaining entries. All paths share coverage, matching, snippets and ranking. Complete live hits are reduced to the requested top N as sessions
 finish. Appended sessions retain counts and bounded snippets until their indexed prefix is merged.
 
 The CLI and Query-mode API resolve an exact ref against the selected native store. Read and entries
@@ -343,8 +345,7 @@ For newest-first ASCII literal searches with over 8,192 FTS candidates, search f
 capped at 512 search documents and 1 MiB of entry text. If these sessions fill the requested result
 window, the search can finish there. Otherwise the prefilter collects candidate document ids for the
 in-scope session keys (FTS rowids ∪ NUL documents, kind filter applied) without reading text;
-regexes and other unprefiltered queries scan every in-scope session instead. Each session is then
-hydrated on its own with visibility and kinds reapplied. Candidate ids are fetched by rowid seek;
+regexes and other unprefiltered queries scan every in-scope session instead. Each session is hydrated with visibility and kinds reapplied. Candidate ids are fetched by rowid seek;
 a scan walks the session index in entry order with no sort. The metadata predicate rejects entries
 before Rust decodes their text, although SQLite can still evaluate the existing payload projection.
 `--sort recent`, `least-recent` and `oldest` walk sessions by `updated_at`
@@ -355,7 +356,9 @@ hit's first-match time is the earliest timestamp of a matching entry, from the i
 the live tail alike. Sessions sharing a walk timestamp must all be scored before the first hit in
 that group can be emitted. `search_each` streams hits to a callback that returns `ControlFlow`;
 after `Break` the returned result holds exactly the hits delivered, including the one that broke,
-and `search` is `search_each` with a callback that always continues. Read pages stream entries but
+and `search` is `search_each` with a callback that always continues.
+
+Read pages stream entries but
 must count all the text in the rendered session or selected window to calculate `total_chars`.
 Timeline selects event metadata only, retaining in-window events and missing-timestamp counts without loading entry text. See
 [performance](performance.md) for measured costs.

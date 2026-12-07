@@ -1,6 +1,7 @@
 # Searching
 
 - [Match text](#match-text)
+- [Search for several patterns](#search-for-several-patterns)
 - [Match whole words](#match-whole-words)
 - [Narrow the sessions searched](#narrow-the-sessions-searched)
 - [Filter matching entries](#filter-matching-entries)
@@ -44,10 +45,35 @@ Case-insensitive matching uses Unicode simple case folding. It is not accent nor
 multi-character folding. Regexes use [Rust regex
 syntax](https://docs.rs/regex/latest/regex/#syntax): no look-around or backreferences, and inline
 flags such as `(?i)` and `(?-i)` override the case mode for the part of the pattern they cover. A
-regex that does not parse is rejected, and so is an empty literal. Zero-width matches are ignored.
+regex that does not parse is rejected, and so is an empty literal. A single pattern ignores
+zero-width matches. See [several patterns](#search-for-several-patterns) for the stricter rule.
 Matches are non-overlapping and counted separately in each title and entry.
 
 Put `--` before a query that starts with `-`.
+
+## Search for several patterns
+
+Repeat `-e PATTERN` / `--regexp PATTERN`, or pass `-f FILE` / `--file FILE` for one pattern
+per line. `-f -` reads from stdin and can be used once. Pattern files must be UTF-8. An initial
+BOM, line-ending carriage returns and empty lines are ignored. Other whitespace is part of the
+pattern. Pattern files and stdin allow 64 KiB per line and 16 MiB total, including line endings.
+A pattern starting with `-` is accepted after `-e` without `--`.
+
+```sh
+slimetrail search -e 'timeout' -e 'retry' --scope all
+slimetrail search -E -f errors.regex --agent codex
+```
+
+By default a session can match any pattern. Counting takes the earliest match in each entry or
+title, then resumes after it, so overlapping matches count once. When matches start at the same
+position, the first pattern wins. The positional query comes first, then the `-e` values in order,
+then the lines of each `-f` file in order.
+
+`-F` / `-E`, case flags and `-w` apply to every pattern. Unlike ripgrep, slimetrail decides smart
+case independently for each pattern. When more than one distinct pattern is given, none may
+produce a zero-width match, even a boundary assertion such as `\b`. Up to 256 distinct patterns
+are accepted after removing exact duplicates. Large sets of case-insensitive patterns can make
+searches slower.
 
 ## Match whole words
 
@@ -59,8 +85,8 @@ itself may begin or end with a non-word character:
 - `-w rust` matches `rust code`, but not `trust`, `rusty` or `rust_`.
 - `-w 'Result<T>'` matches `use Result<T> here`.
 
-With `--regex` the pattern is validated on its own before it is wrapped. A `-w` regex that can match
-the empty string counts only its non-empty matches.
+With `--regex`, each pattern is validated on its own before it is wrapped. A single `-w` regex
+that permits zero-width matches counts only its non-empty matches.
 
 ## Narrow the sessions searched
 
@@ -164,8 +190,9 @@ bidirectional formatting characters are shown as escapes; ordinary Unicode is pr
 
 While a search scans sessions the index does not have yet, an interactive terminal shows the first
 matching session and snippet as a preview. `--no-preview-snippet` shows only the ref in that
-preview; the final results keep their snippets. A broad query over a large unindexed history, or
-many sessions with the same timestamp, can take longer to finish.
+preview. The final results keep their snippets.
+A broad query over a large unindexed history, or one with many sessions sharing a timestamp, can
+take longer to finish.
 
 Closing stdout early, as `| head -n 1` does, stops the search with exit 0; diagnostics still go to
 stderr.

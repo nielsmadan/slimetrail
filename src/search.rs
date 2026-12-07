@@ -1,6 +1,6 @@
 use crate::{
-    CaseMode, Context, Coverage, Diagnostic, Error, Kind, Result, SearchHitWithSnippets,
-    SearchOptions, SearchResultWithSnippets, Session, Sort,
+    CaseMode, Context, Coverage, Diagnostic, EntryFilter, Error, Kind, QuerySet, Result,
+    SearchHitWithSnippets, SearchOptions, SearchResultWithSnippets, Session, Sort,
     api::{accepts, selected},
     index::{
         IndexSession,
@@ -10,6 +10,7 @@ use crate::{
 };
 use jiff::Timestamp;
 use regex::{Regex, RegexBuilder};
+use regex_automata::meta::Regex as MultiRegex;
 use regex_syntax::ast::{self, Ast, ClassSetItem, parse::Parser};
 use std::{
     cmp::Ordering,
@@ -18,36 +19,90 @@ use std::{
     ops::{ControlFlow, Range},
 };
 
-pub(crate) struct Pattern {
-    matcher: Regex,
-    prefilter: Option<Regex>,
+enum Matcher {
+    Single(Regex),
+    Multiple(MultiRegex),
 }
 
-impl Pattern {
-    fn find_iter<'t>(&self, text: &'t str) -> impl Iterator<Item = regex::Match<'t>> {
-        let possible = self
+impl Matcher {
+    fn is_match(&self, text: &str) -> bool {
+        match self {
+            Self::Single(regex) => regex.is_match(text),
+            Self::Multiple(regex) => regex.is_match(text),
+        }
+    }
+
+    fn visit(&self, text: &str, mut emit: impl FnMut(Range<usize>)) {
+        match self {
+            Self::Single(regex) => regex
+                .find_iter(text)
+                .filter(|m| !m.is_empty())
+                .for_each(|m| emit(m.range())),
+            Self::Multiple(regex) => regex.find_iter(text).for_each(|m| emit(m.range())),
+        }
+    }
+}
+
+pub(crate) struct Pattern<'a> {
+    terms: Vec<&'a str>,
+    matcher: Matcher,
+    prefilter: Option<Matcher>,
+}
+
+impl Pattern<'_> {
+    fn echoed_terms(&self) -> Option<Vec<String>> {
+        (self.terms.len() > 1).then(|| self.terms.iter().map(|term| (*term).to_owned()).collect())
+    }
+
+    fn visit(&self, text: &str, emit: impl FnMut(Range<usize>)) {
+        if self
             .prefilter
             .as_ref()
-            .is_none_or(|prefilter| prefilter.is_match(text));
-        possible
-            .then(|| self.matcher.find_iter(text))
-            .into_iter()
-            .flatten()
+            .is_none_or(|prefilter| prefilter.is_match(text))
+        {
+            self.matcher.visit(text, emit);
+        }
     }
 }
 
-pub(crate) fn pattern(options: &SearchOptions) -> Result<Pattern> {
-    if !options.regex && options.query.is_empty() {
-        return Err(Error::InvalidArgument(
-            "literal query must not be empty".into(),
-        ));
+fn unique<'a>(terms: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
+    let mut seen = BTreeSet::new();
+    terms.filter(|term| seen.insert(*term)).collect()
+}
+
+pub(crate) fn pattern(options: &SearchOptions) -> Result<Pattern<'_>> {
+    let terms = unique(
+        std::iter::once(options.query.as_str())
+            .chain(options.patterns.more_patterns.iter().map(String::as_str)),
+    );
+    if terms.len() == 1 && !options.regex && options.query.is_empty() {
+        return Err(Error::InvalidArgument(if options.patterns.explicit_input {
+            "literal pattern 1 must not be empty".into()
+        } else {
+            "literal query must not be empty".into()
+        }));
     }
-    if options.max_results == 0 {
+    QuerySet::validate_count(terms.len())?;
+    validate_limits(Some(options.max_results), &options.entry_filter)?;
+    let (matcher, prefilter) = if terms.len() == 1 {
+        single_matcher(options)?
+    } else {
+        multi_matcher(&terms, options)?
+    };
+    Ok(Pattern {
+        terms,
+        matcher,
+        prefilter,
+    })
+}
+
+#[doc(hidden)]
+pub fn validate_limits(max_results: Option<usize>, filter: &EntryFilter) -> Result<()> {
+    if max_results == Some(0) {
         return Err(Error::InvalidArgument(
             "max_results must be positive".into(),
         ));
     }
-    let filter = &options.entry_filter;
     for (name, value) in [("since", filter.since), ("until", filter.until)] {
         if value.is_some_and(|ts| Timestamp::from_millisecond(ts).is_err()) {
             return Err(Error::InvalidArgument(format!(
@@ -60,13 +115,28 @@ pub(crate) fn pattern(options: &SearchOptions) -> Result<Pattern> {
     {
         return Err(Error::InvalidArgument("since must precede until".into()));
     }
-    let invalid = || Error::InvalidArgument("invalid or unsupported regular expression".into());
+    Ok(())
+}
+
+fn invalid_pattern(position: Option<usize>) -> Error {
+    let position = position.map_or_else(String::new, |position| format!(" (pattern {position})"));
+    Error::InvalidArgument(format!(
+        "invalid or unsupported regular expression{position}"
+    ))
+}
+
+fn patterns_too_large() -> Error {
+    Error::InvalidArgument("patterns are too large to compile".into())
+}
+
+fn single_matcher(options: &SearchOptions) -> Result<(Matcher, Option<Matcher>)> {
+    let position = options.patterns.explicit_input.then_some(1);
     let parsed = options
         .regex
         .then(|| {
             Parser::new()
                 .parse_with_comments(&options.query)
-                .map_err(|_| invalid())
+                .map_err(|_| invalid_pattern(position))
         })
         .transpose()?;
     let case_sensitive = case_sensitive(
@@ -78,35 +148,109 @@ pub(crate) fn pattern(options: &SearchOptions) -> Result<Pattern> {
         RegexBuilder::new(pattern)
             .case_insensitive(!case_sensitive)
             .build()
-            .map_err(|_| invalid())
+            .map_err(|error| {
+                if position.is_some() && matches!(error, regex::Error::CompiledTooBig(_)) {
+                    patterns_too_large()
+                } else {
+                    invalid_pattern(position)
+                }
+            })
     };
     let body = if options.regex {
         options.query.clone()
     } else {
         regex::escape(&options.query)
     };
-    let plain = build(&body)?;
+    let plain = Matcher::Single(build(&body)?);
     if !options.whole_word {
-        return Ok(Pattern {
-            matcher: plain,
-            prefilter: None,
-        });
+        return Ok((plain, None));
     }
     // A trailing (?x) comment would otherwise swallow the wrapper's closing parenthesis.
-    let tail = if parsed.is_some_and(|parsed| {
+    let tail = comment_guard(parsed.as_ref(), body.len());
+    Ok((
+        Matcher::Single(build(&whole_word(&format!("{body}{tail}")))?),
+        Some(plain),
+    ))
+}
+
+fn comment_guard(parsed: Option<&ast::WithComments>, body_len: usize) -> &'static str {
+    if parsed.is_some_and(|parsed| {
         parsed
             .comments
             .iter()
-            .any(|comment| comment.span.end.offset == body.len())
+            .any(|comment| comment.span.end.offset == body_len)
     }) {
         "\n"
     } else {
         ""
+    }
+}
+
+fn whole_word(body: &str) -> String {
+    format!(r"\b{{start-half}}(?:{body})\b{{end-half}}")
+}
+
+fn multi_matcher(terms: &[&str], options: &SearchOptions) -> Result<(Matcher, Option<Matcher>)> {
+    let expressions = terms
+        .iter()
+        .enumerate()
+        .map(|(index, query)| expression(options, query, index + 1))
+        .collect::<Result<Vec<_>>>()?;
+    let plain = Matcher::Multiple(build_many(&expressions, 0)?);
+    if !options.whole_word {
+        return Ok((plain, None));
+    }
+    let wrapped: Vec<_> = expressions.iter().map(|body| whole_word(body)).collect();
+    Ok((Matcher::Multiple(build_many(&wrapped, 0)?), Some(plain)))
+}
+
+fn expression(options: &SearchOptions, query: &str, position: usize) -> Result<String> {
+    let invalid = || invalid_pattern(Some(position));
+    let parsed = options
+        .regex
+        .then(|| {
+            Parser::new()
+                .parse_with_comments(query)
+                .map_err(|_| invalid())
+        })
+        .transpose()?;
+    let mode = if case_sensitive(options.case_mode, query, parsed.as_ref().map(|p| &p.ast)) {
+        "-i"
+    } else {
+        "i"
     };
-    Ok(Pattern {
-        matcher: build(&format!(r"\b{{start-half}}(?:{body}{tail})\b{{end-half}}"))?,
-        prefilter: Some(plain),
-    })
+    let wrapped = if options.regex {
+        let tail = comment_guard(parsed.as_ref(), query.len());
+        format!("(?{mode}:{query}{tail})")
+    } else {
+        format!("(?{mode}:{})", regex::escape(query))
+    };
+    if query.is_empty()
+        || (options.regex
+            && regex_syntax::parse(&wrapped)
+                .map_err(|_| invalid())?
+                .properties()
+                .minimum_len()
+                == Some(0))
+    {
+        return Err(Error::InvalidArgument(format!(
+            "pattern {position} can match empty text; multiple patterns must match non-empty text"
+        )));
+    }
+    Ok(wrapped)
+}
+
+fn build_many(expressions: &[String], offset: usize) -> Result<MultiRegex> {
+    MultiRegex::builder()
+        .configure(MultiRegex::config().nfa_size_limit(Some(10 * (1 << 20))))
+        .build_many(expressions)
+        .map_err(|error| {
+            if error.size_limit().is_some() {
+                patterns_too_large()
+            } else {
+                invalid_pattern(error.pattern().map(|id| offset + id.as_usize() + 1))
+            }
+        })
 }
 
 struct UppercaseLiteral(bool);
@@ -244,7 +388,7 @@ impl Tally {
 
 struct DocumentMatcher<'a> {
     options: &'a SearchOptions,
-    pattern: &'a Pattern,
+    pattern: &'a Pattern<'a>,
     highlight: bool,
 }
 impl DocumentMatcher<'_> {
@@ -265,7 +409,7 @@ impl DocumentMatcher<'_> {
             _ => 1,
         };
         let before = hit.matches;
-        for found in self.pattern.find_iter(text).filter(|m| !m.is_empty()) {
+        self.pattern.visit(text, |range| {
             hit.matches += 1;
             hit.score += weight;
             *hit.by_kind.entry(kind.into()).or_default() += 1;
@@ -278,13 +422,13 @@ impl DocumentMatcher<'_> {
                 hit.snippets.push(snippet(
                     &label,
                     text,
-                    found.range(),
+                    range,
                     options.context_chars,
                     self.highlight,
                     entry_index,
                 ));
             }
-        }
+        });
         if hit.matches > before {
             hit.first_match_at = earliest(hit.first_match_at, timestamp);
         }
@@ -381,7 +525,7 @@ pub(crate) fn run<Snippet: From<SearchSnippet>>(
     ctx: &Context,
     index: &mut IndexSession,
     options: &SearchOptions,
-    pattern: &Pattern,
+    pattern: &Pattern<'_>,
     highlight: bool,
     emit: &mut Emit<'_, Snippet>,
     refresh: &crate::RefreshOptions<'_>,
@@ -443,7 +587,7 @@ pub(crate) fn run<Snippet: From<SearchSnippet>>(
         .collect();
     sessions.extend(complete_hits.values().map(|hit| hit.session.clone()));
     let results = index.with_prefilter(
-        (!options.regex).then_some(options.query.as_str()),
+        if options.regex { &[] } else { &pattern.terms },
         &keys,
         &options.filter.kinds,
         options.sort == Sort::Recent,
@@ -480,6 +624,7 @@ pub(crate) fn run<Snippet: From<SearchSnippet>>(
             sort: options.sort,
             count: results.len(),
             results,
+            patterns: pattern.echoed_terms(),
         },
         diagnostics: inventory.diagnostics,
         dirty_agents: inventory.dirty_agents,

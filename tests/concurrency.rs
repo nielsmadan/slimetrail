@@ -67,22 +67,17 @@ fn ready(worker: &mut Worker) {
 
 fn options() -> SearchOptions {
     SearchOptions {
-        entry_filter: EntryFilter::default(),
-        with_locations: false,
-        filter: Filter {
-            agents: BTreeSet::from([Agent::Claude]),
-            cwd: "/".into(),
-            scope: Scope::All,
-            ..Filter::default()
-        },
-        query: "content".into(),
-        regex: false,
-        case_mode: CaseMode::Insensitive,
-        whole_word: false,
-        sort: Sort::Score,
         max_results: 10,
         max_snippets: 1,
-        context_chars: 8,
+        ..support::search_options(
+            "content",
+            Filter {
+                agents: BTreeSet::from([Agent::Claude]),
+                cwd: "/".into(),
+                scope: Scope::All,
+                ..Filter::default()
+            },
+        )
     }
 }
 

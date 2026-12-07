@@ -134,6 +134,9 @@ have none. It is set whatever the sort. `count` is the number of hits returned a
 The payload echoes `query` but not the case mode, so pass `-i` or `-s` explicitly when forwarding a
 user's query. Snippets can contain sensitive text.
 
+When searching for more than one distinct positive pattern, `query` is the first pattern and
+`patterns` lists all positive patterns in search order. `patterns` is omitted for a single pattern.
+
 With `--with-locations`, each hit also has a `snippet_locations` array parallel to `snippets`. Each
 value is the corresponding zero-based entry `index`, or null for a native-title snippet. Occurrences
 in the same entry repeat its index. The array is empty when there are no snippets and omitted without

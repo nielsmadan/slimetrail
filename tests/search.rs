@@ -8,6 +8,7 @@ use slimetrail::*;
 use std::{
     collections::BTreeSet,
     fs,
+    io::Write as _,
     time::{Duration, SystemTime},
 };
 
@@ -131,15 +132,99 @@ fn indexed_literals_equal_independent_scalar_matcher() {
     }
 }
 
+#[test]
+fn multi_pattern_matches_cover_cold_indexed_and_appended_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    let mut opt = options("alpha");
+    opt.patterns.more_patterns.push("berry".into());
+    let mut expected = [("first".into(), 1), ("second".into(), 2)].into();
+    let paths = [
+        ("first", "alpha"),
+        ("second", "berry berry"),
+        ("short", "only ab"),
+        ("miss", "unrelated"),
+    ]
+    .map(|(id, text)| {
+        claude(
+            &ctx,
+            id,
+            None,
+            None,
+            &[event("user", text, Some("2026-11-10T00:00:00Z"))],
+        )
+    });
+    assert_eq!(session_matches(&ctx, &opt), expected);
+    refresh(&ctx, &opt.filter.agents, &RefreshOptions::FULL).unwrap();
+    assert_eq!(session_matches(&ctx, &opt), expected);
+    opt.patterns.more_patterns[0] = "ab".into();
+    assert_eq!(
+        session_matches(&ctx, &opt),
+        [("first".into(), 1), ("short".into(), 1)].into()
+    );
+    opt.patterns.more_patterns[0] = "berry".into();
+    let lock = fs::File::open(ctx.index_dir.join("writer.lock")).unwrap();
+    lock.lock().unwrap();
+    let mut transcript = fs::OpenOptions::new().append(true).open(&paths[1]).unwrap();
+    writeln!(
+        transcript,
+        "{}",
+        event("assistant", "berry", Some("2026-11-10T00:01:00Z"))
+    )
+    .unwrap();
+    expected.insert("second".into(), 3);
+    assert_eq!(session_matches(&ctx, &opt), expected);
+    drop(lock);
+    refresh(&ctx, &opt.filter.agents, &RefreshOptions::FULL).unwrap();
+    assert_eq!(session_matches(&ctx, &opt), expected);
+}
+
+#[test]
+fn indexed_multi_pattern_matches_equal_independent_scalar_matcher() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    let texts = word_texts(&ctx);
+    refresh(
+        &ctx,
+        &BTreeSet::from([Agent::Claude]),
+        &RefreshOptions::FULL,
+    )
+    .unwrap();
+    for (first, rest) in [
+        ("a.b", &["\"quoted\""][..]),
+        ("kelvin", &["search"]),
+        ("aaa", &["aa", "----"]),
+        ("needle", &["ab"]),
+        ("café", &["🐌"]),
+        ("needle", &["\0needle"]),
+    ] {
+        let queries = [&[first][..], rest].concat();
+        for sensitive in [false, true] {
+            let mut opt = options(first);
+            opt.patterns.more_patterns = rest.iter().map(|term| (*term).into()).collect();
+            opt.case_mode = case_mode(sensitive);
+            let expected = texts
+                .iter()
+                .enumerate()
+                .filter_map(|(i, text)| {
+                    let count = count_matches(text, &queries, sensitive, false);
+                    (count > 0).then_some((format!("s{i}"), count))
+                })
+                .collect();
+            assert_eq!(session_matches(&ctx, &opt), expected, "{queries:?}");
+        }
+    }
+}
+
 fn brute(text: &str, query: &str, sensitive: bool) -> u64 {
-    count_matches(text, query, sensitive, false)
+    count_matches(text, &[query], sensitive, false)
 }
 
 fn brute_word(text: &str, query: &str, sensitive: bool) -> u64 {
-    count_matches(text, query, sensitive, true)
+    count_matches(text, &[query], sensitive, true)
 }
 
-fn count_matches(text: &str, query: &str, sensitive: bool, word: bool) -> u64 {
+fn count_matches(text: &str, queries: &[&str], sensitive: bool, word: bool) -> u64 {
     fn fold(c: char) -> char {
         match c {
             'İ' => 'İ',
@@ -158,16 +243,18 @@ fn count_matches(text: &str, query: &str, sensitive: bool, word: bool) -> u64 {
     let is_word = |c: Option<&char>| c.is_some_and(|c| word_char.is_match(&c.to_string()));
     let original = text.chars().collect::<Vec<_>>();
     let text = convert(text);
-    let query = convert(query);
+    let queries: Vec<_> = queries.iter().map(|query| convert(query)).collect();
     let mut position = 0;
     let mut count = 0;
-    while position + query.len() <= text.len() {
-        let end = position + query.len();
-        if text[position..end] == query
-            && (!word
-                || (!is_word(position.checked_sub(1).and_then(|i| original.get(i)))
-                    && !is_word(original.get(end))))
-        {
+    while position < text.len() {
+        if let Some(end) = queries.iter().find_map(|query| {
+            let end = position + query.len();
+            (text.get(position..end) == Some(query)
+                && (!word
+                    || (!is_word(position.checked_sub(1).and_then(|i| original.get(i)))
+                        && !is_word(original.get(end)))))
+            .then_some(end)
+        }) {
             count += 1;
             position = end;
         } else {
@@ -864,7 +951,6 @@ fn assert_date_only_filters_skip_titles(
 
 #[test]
 fn entry_filters_match_cold_indexed_and_append_prefix_and_tail() {
-    use std::io::Write;
     let dir = tempfile::tempdir().unwrap();
     let ctx = context(dir.path());
     let start = "2026-11-10T00:00:00Z";
@@ -1061,7 +1147,6 @@ fn recent_common_literal_matches_direct_scan_and_candidate_fallback() {
 
 #[test]
 fn live_append_and_replacements_match_refreshed_result() {
-    use std::io::Write;
     let dir = tempfile::tempdir().unwrap();
     let ctx = context(dir.path());
     let original = event("user", "needle", Some("2026-10-01T00:00:00Z"));
