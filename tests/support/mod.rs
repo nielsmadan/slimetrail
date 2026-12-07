@@ -1,8 +1,8 @@
 use rusqlite::{Connection, params};
 use serde_json::json;
 use slimetrail::{
-    CaseMode, Context, Coverage, EntryFilter, Filter, QuerySet, Roots, SearchOptions, Session,
-    SessionKey, Sort, TitleOrigin, resolve_roots,
+    CaseMode, Context, Coverage, EntryFilter, Filter, QuerySet, Roots, SearchMode, SearchOptions,
+    Session, SessionKey, Sort, TitleOrigin, resolve_roots,
 };
 use std::{
     collections::BTreeMap,
@@ -33,6 +33,7 @@ pub(crate) fn search_options(query: &str, filter: Filter) -> SearchOptions {
         with_locations: false,
         query: query.into(),
         patterns: QuerySet::default(),
+        mode: SearchMode::Ranked,
         regex: false,
         case_mode: CaseMode::Insensitive,
         whole_word: false,

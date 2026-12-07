@@ -10,6 +10,7 @@
 - [Read the output](#read-the-output)
 - [Jump to a match](#jump-to-a-match)
 - [Print only refs](#print-only-refs)
+- [Count matches](#count-matches)
 - [What compact coverage leaves out](#what-compact-coverage-leaves-out)
 - [Defaults](#defaults)
 
@@ -211,7 +212,7 @@ bidirectional formatting characters are shown as escapes; ordinary Unicode is pr
 
 While a search scans sessions the index does not have yet, an interactive terminal shows the first
 matching session and snippet as a preview. `--no-preview-snippet` shows only the ref in that
-preview. The final results keep their snippets.
+preview. The final results keep their snippets. Count mode does not show a preview.
 A broad query over a large unindexed history, or one with many sessions sharing a timestamp, can
 take longer to finish.
 
@@ -245,6 +246,21 @@ combining `-l` with `--format json` is a usage error, since JSON results already
 ```sh
 slimetrail search -l 'flaky test' --scope all | head -n 1 | xargs -I{} slimetrail read {} --mode log
 ```
+
+## Count matches
+
+`-c` / `--count` prints only the number of matching sessions and the number of occurrences.
+It checks every candidate session, so it can be slower than newest-first search, which stops
+after `--max-results` hits. It uses the same filters, pattern matching and coverage as ordinary
+search. Incomplete searches report totals from available data and still exit with code 1.
+
+```sh
+slimetrail search 'timeout' --count --scope all
+```
+
+`--sort`, `--max-results`, `--max-snippets`, `--context` and `--with-locations` do not affect
+totals. `--count` cannot be combined with `-l` / `--refs-only`. With `--format json`, totals
+appear in [`data.total`](json.md#command-data) instead of per-session hits.
 
 ## What compact coverage leaves out
 

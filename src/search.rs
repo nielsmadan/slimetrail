@@ -1,6 +1,7 @@
 use crate::{
     CaseMode, Context, Coverage, Diagnostic, EntryFilter, Error, Kind, QuerySet, Result,
-    SearchHitWithSnippets, SearchOptions, SearchResultWithSnippets, Session, SessionKey, Sort,
+    SearchHitWithSnippets, SearchMode, SearchOptions, SearchResultWithSnippets, SearchTotal,
+    Session, SessionKey, Sort,
     api::{accepts, selected},
     index::{
         CandidateTerms, IndexSession, Live, Prefilter,
@@ -62,6 +63,26 @@ impl Pattern<'_> {
             self.matcher.visit(text, emit);
         }
     }
+
+    fn result<Snippet>(
+        &self,
+        options: &SearchOptions,
+        results: Vec<SearchHitWithSnippets<Snippet>>,
+        total: Option<SearchTotal>,
+    ) -> SearchResultWithSnippets<Snippet> {
+        let owned = |terms: &[&str]| terms.iter().map(|term| (*term).to_owned()).collect();
+        SearchResultWithSnippets {
+            query: options.query.clone(),
+            agents: selected(&options.filter.agents).into_iter().collect(),
+            sort: options.sort,
+            count: results.len(),
+            results,
+            patterns: (self.terms.len() > 1).then(|| owned(&self.terms)),
+            not: (!self.negative_terms.is_empty()).then(|| owned(&self.negative_terms)),
+            all_match: options.patterns.all_match,
+            total,
+        }
+    }
 }
 
 fn unique<'a>(terms: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
@@ -84,7 +105,10 @@ pub(crate) fn pattern(options: &SearchOptions) -> Result<Pattern<'_>> {
         }));
     }
     QuerySet::validate_count(count)?;
-    validate_limits(Some(options.max_results), &options.entry_filter)?;
+    validate_limits(
+        (options.mode == SearchMode::Ranked).then_some(options.max_results),
+        &options.entry_filter,
+    )?;
     let (matcher, prefilter, presence) = if count == 1 {
         let (matcher, prefilter) = single_matcher(options)?;
         (matcher, prefilter, None)
@@ -387,6 +411,13 @@ struct Tally {
 }
 
 impl Tally {
+    fn count_into(self, total: &mut SearchTotal) {
+        total.sessions += 1;
+        total.matches += self.matches;
+        for (kind, count) in self.by_kind {
+            *total.by_kind.entry(kind).or_default() += count;
+        }
+    }
     fn admitted(&self, pattern: &Pattern<'_>) -> bool {
         self.matches > 0
             && !self.excluded
@@ -448,6 +479,13 @@ struct DocumentMatcher<'a> {
     highlight: bool,
 }
 impl DocumentMatcher<'_> {
+    const fn snippet_limit(&self) -> usize {
+        match self.options.mode {
+            SearchMode::Count => 0,
+            SearchMode::Ranked => self.options.max_snippets,
+        }
+    }
+
     fn accumulate(
         &self,
         hit: &mut Tally,
@@ -469,7 +507,7 @@ impl DocumentMatcher<'_> {
         }
         let options = self.options;
         let mut matches = 0;
-        let snippet_limit = self.options.max_snippets;
+        let snippet_limit = self.snippet_limit();
         self.pattern.visit(text, |range| {
             matches += 1;
             if hit.snippets.len() < snippet_limit {
@@ -498,14 +536,16 @@ impl DocumentMatcher<'_> {
         {
             hit.present.extend(set.matches(text).iter());
         }
-        let weight = match kind {
-            "title" => 5,
-            "message" => 3,
-            "meta" => 2,
-            _ => 1,
-        };
-        hit.score += weight * matches;
-        hit.first_match_at = earliest(hit.first_match_at, timestamp);
+        if options.mode == SearchMode::Ranked {
+            let weight = match kind {
+                "title" => 5,
+                "message" => 3,
+                "meta" => 2,
+                _ => 1,
+            };
+            hit.score += weight * matches;
+            hit.first_match_at = earliest(hit.first_match_at, timestamp);
+        }
     }
     fn searchable_title<'s>(&self, session: &'s Session) -> Option<&'s str> {
         (!self.options.entry_filter.is_active()
@@ -597,7 +637,7 @@ impl DocumentMatcher<'_> {
             )?;
         }
         if let Some(live) = live {
-            hit.append(live.tail, self.options.max_snippets);
+            hit.append(live.tail, self.snippet_limit());
         }
         Ok(hit.admitted(self.pattern).then_some(hit))
     }
@@ -699,6 +739,26 @@ impl DocumentMatcher<'_> {
             },
         )
     }
+
+    fn count(
+        &self,
+        index: &IndexSession,
+        sessions: Vec<Session>,
+        mut changes: Changes,
+        mut total: SearchTotal,
+    ) -> Result<SearchTotal> {
+        let keys = self.candidate_keys(&sessions, &changes);
+        self.with_candidates(index, &keys, false, |_, build| {
+            let candidates = build()?;
+            for session in sessions {
+                let live = changes.remove(&session.key);
+                if let Some(tally) = self.hydrate(index, &candidates, &session, live)? {
+                    tally.count_into(&mut total);
+                }
+            }
+            Ok(total)
+        })
+    }
 }
 
 pub(crate) struct SearchOutcome<Snippet> {
@@ -724,6 +784,7 @@ pub(crate) fn run<Snippet: From<SearchSnippet>>(
     let coverage = index.coverage()?;
     let mut preview = refresh.observer;
     let mut finished = Vec::new();
+    let mut total = SearchTotal::default();
     let matcher = DocumentMatcher {
         options,
         pattern,
@@ -741,8 +802,12 @@ pub(crate) fn run<Snippet: From<SearchSnippet>>(
                 return Some((session, live));
             }
             let mut tally = matcher.title(&session);
-            tally.append(live.tail, options.max_snippets);
+            tally.append(live.tail, matcher.snippet_limit());
             if !tally.admitted(pattern) {
+                return None;
+            }
+            if options.mode == SearchMode::Count {
+                tally.count_into(&mut total);
                 return None;
             }
             if cold && let Some(observer) = preview.take() {
@@ -766,30 +831,18 @@ pub(crate) fn run<Snippet: From<SearchSnippet>>(
         .into_values()
         .filter(|s| accepts(ctx, &options.filter, s))
         .collect();
-    let results = matcher.ranked(index, sessions, inventory.changes, finished, emit)?;
+    let (results, total) = match options.mode {
+        SearchMode::Ranked => (
+            matcher.ranked(index, sessions, inventory.changes, finished, emit)?,
+            None,
+        ),
+        SearchMode::Count => (
+            Vec::new(),
+            Some(matcher.count(index, sessions, inventory.changes, total)?),
+        ),
+    };
     Ok(SearchOutcome {
-        result: SearchResultWithSnippets {
-            query: options.query.clone(),
-            agents: selected(&options.filter.agents).into_iter().collect(),
-            sort: options.sort,
-            count: results.len(),
-            results,
-            patterns: (pattern.terms.len() > 1).then(|| {
-                pattern
-                    .terms
-                    .iter()
-                    .map(|term| (*term).to_owned())
-                    .collect()
-            }),
-            not: (!pattern.negative_terms.is_empty()).then(|| {
-                pattern
-                    .negative_terms
-                    .iter()
-                    .map(|term| (*term).to_owned())
-                    .collect()
-            }),
-            all_match: options.patterns.all_match,
-        },
+        result: pattern.result(options, results, total),
         diagnostics: inventory.diagnostics,
         dirty_agents: inventory.dirty_agents,
     })

@@ -36,13 +36,16 @@ impl Fixture {
         self.write_at(&self.root().join("work/app"), text);
     }
     fn write_at(&self, cwd: &Path, text: &str) {
+        self.write_session("sample", cwd, text);
+    }
+    fn write_session(&self, id: &str, cwd: &Path, text: &str) {
         let records = [
-            json!({"type":"session_meta","payload":{"id":"sample","cwd":cwd,"git":{"branch":"main"}}}),
+            json!({"type":"session_meta","payload":{"id":id,"cwd":cwd,"git":{"branch":"main"}}}),
             json!({"type":"response_item","timestamp":"2026-10-25T00:30:00Z","payload":{"type":"message","role":"user","content":text}}),
             json!({"type":"response_item","timestamp":"2026-10-25T00:40:00Z","payload":{"type":"message","role":"assistant","content":"Second reply"}}),
         ];
         fs::write(
-            self.root().join("codex/sessions/sample.jsonl"),
+            self.root().join(format!("codex/sessions/{id}.jsonl")),
             records
                 .iter()
                 .map(Value::to_string)
@@ -377,6 +380,87 @@ fn combined_pattern_budget_deduplicates_before_opening_inputs() {
     assert_eq!(
         fixture.search(&args, 2)["diagnostics"][0]["message"],
         "invalid argument: at most 256 distinct search patterns are supported"
+    );
+}
+
+#[test]
+fn count_search_outputs_uncapped_totals_in_both_formats() {
+    let fixture = Fixture::new();
+    let cwd = fixture.root().join("work/app");
+    for (id, body) in [
+        ("one", "needle"),
+        ("two", "needle needle"),
+        ("three", "needle needle needle"),
+    ] {
+        fixture.write_session(id, &cwd, body);
+    }
+    for limit in ["0", "1"] {
+        let args = [
+            "needle",
+            "-c",
+            "--max-results",
+            limit,
+            "--sort",
+            "recent",
+            "--with-locations",
+            "--max-snippets",
+            "6",
+            "--context",
+            "250",
+        ];
+        let output =
+            fixture.run(&[&["search", "--scope=all", "--agent=codex"][..], &args].concat());
+        assert_eq!(output.status.code(), Some(0));
+        assert_eq!(output.stdout, b"Matching sessions: 3\nMatches: 6\n");
+        let data = &fixture.search(&args, 0)["data"];
+        assert_eq!(data["count"], 0);
+        assert_eq!(data["results"], json!([]));
+        assert_eq!(
+            data["total"],
+            json!({"sessions":3, "matches":6, "by_kind":{"message":6}})
+        );
+    }
+    let output = fixture.run(&["search", "needle", "--agent=codex", "--count", "-l"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--count cannot be combined"));
+}
+
+#[test]
+fn count_search_uses_totals_for_siblings_hints_and_preserves_partial_status() {
+    let fixture = Fixture::new();
+    fixture.write("needle");
+    let cwd = fixture.root().join("work/app");
+    let args = |query| {
+        [
+            "search",
+            query,
+            "--count",
+            "--agent=codex",
+            "--cwd",
+            cwd.to_str().unwrap(),
+        ]
+    };
+    let codes = |query| {
+        fixture.json(&args(query), 0)["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value["code"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(codes("needle"), ["search_coverage"]);
+    assert_eq!(codes("other"), ["search_coverage", "siblings_scope"]);
+    let partial = fixture.run(&[
+        "search",
+        "needle",
+        "--count",
+        "--agent=codex,claude",
+        "--scope=all",
+    ]);
+    assert_eq!(partial.status.code(), Some(1));
+    assert_eq!(
+        partial.stdout,
+        b"Matching sessions: 1 (search incomplete)\nMatches: 1\n"
     );
 }
 

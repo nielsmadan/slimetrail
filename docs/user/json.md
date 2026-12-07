@@ -139,6 +139,11 @@ When searching for more than one distinct positive pattern, `query` is the first
 With `--not`, `not` lists the distinct negative patterns. With `--all-match`, `all_match` is
 `true`. Each field is omitted when its flag is not used.
 
+With `-c` / `--count`, `total` is `{sessions, matches, by_kind}`. `sessions` and `matches` count
+all matching sessions and occurrences, and `by_kind` counts those occurrences by document kind.
+`results` is empty and `count` is 0. `sort` is still echoed but does not affect the totals.
+Without `--count`, `total` is omitted.
+
 With `--with-locations`, each hit also has a `snippet_locations` array parallel to `snippets`. Each
 value is the corresponding zero-based entry `index`, or null for a native-title snippet. Occurrences
 in the same entry repeat its index. The array is empty when there are no snippets and omitted without

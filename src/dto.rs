@@ -2,7 +2,8 @@ use crate::{
     Result,
     model::{
         Agent, Archived, Coverage, Entry, Kind, ReadMode, ReadPage, SearchHitWithSnippets,
-        SearchResultWithSnippets, Session, SessionKey, Sort, TimelineResult, Timestamp,
+        SearchResultWithSnippets, SearchTotal, Session, SessionKey, Sort, TimelineResult,
+        Timestamp,
     },
 };
 use serde::Serialize;
@@ -53,7 +54,17 @@ pub struct SearchDataDtoWithSnippets<Snippet> {
     pub not: Option<Vec<String>>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub all_match: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total: Option<SearchTotalDto>,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SearchTotalDto {
+    pub sessions: u64,
+    pub matches: u64,
+    pub by_kind: BTreeMap<String, u64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ReadDataDto {
     #[serde(flatten)]
@@ -315,6 +326,16 @@ pub struct SessionsDataDto {
     pub sessions: Vec<SessionDto>,
 }
 
+impl From<&SearchTotal> for SearchTotalDto {
+    fn from(total: &SearchTotal) -> Self {
+        Self {
+            sessions: total.sessions,
+            matches: total.matches,
+            by_kind: total.by_kind.clone(),
+        }
+    }
+}
+
 impl<Snippet: Clone> TryFrom<&SearchResultWithSnippets<Snippet>>
     for SearchDataDtoWithSnippets<Snippet>
 {
@@ -333,6 +354,7 @@ impl<Snippet: Clone> TryFrom<&SearchResultWithSnippets<Snippet>>
             patterns: result.patterns.clone(),
             not: result.not.clone(),
             all_match: result.all_match,
+            total: result.total.as_ref().map(SearchTotalDto::from),
         })
     }
 }

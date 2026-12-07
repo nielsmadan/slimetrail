@@ -43,7 +43,7 @@ pub fn sessions(
         }
         Ok(())
     })?;
-    let hint = siblings_hint(ctx, filter, &status.diagnostics, sessions.len());
+    let hint = siblings_hint(ctx, filter, &status.diagnostics, sessions.is_empty());
     let mut envelope = with_data(status, Some(sessions));
     envelope.diagnostics.extend(hint);
     Ok(envelope)
@@ -126,7 +126,11 @@ fn search_result<Snippet: From<SearchSnippet>>(
         diagnostics,
         dirty_agents,
     } = crate::search::run(ctx, &mut index, options, &pattern, highlight, emit, refresh)?;
-    let hint = siblings_hint(ctx, &options.filter, &diagnostics, result.count);
+    let empty = result
+        .total
+        .as_ref()
+        .map_or_else(|| result.results.is_empty(), |total| total.sessions == 0);
+    let hint = siblings_hint(ctx, &options.filter, &diagnostics, empty);
     let mut envelope = Envelope {
         version: 1,
         incomplete: !diagnostics.is_empty(),
@@ -162,9 +166,9 @@ fn siblings_hint(
     ctx: &Context,
     filter: &Filter,
     diagnostics: &[Diagnostic],
-    count: usize,
+    empty: bool,
 ) -> Option<Diagnostic> {
-    let applies = count == 0
+    let applies = empty
         && filter.scope == Scope::Siblings
         && filter.sessions.is_empty()
         && effective_app(filter).is_none()
@@ -231,7 +235,7 @@ pub fn timeline(
         ctx,
         &options.filter,
         &status.diagnostics,
-        result.sessions.len(),
+        result.sessions.is_empty(),
     );
     status.incomplete |= !diagnostics.is_empty();
     status.diagnostics.extend(diagnostics);
@@ -368,7 +372,7 @@ mod tests {
                 code: code.into(),
                 message: String::new(),
             };
-            siblings_hint(&ctx, &filter, &[diagnostic], 0).map(|hint| hint.code)
+            siblings_hint(&ctx, &filter, &[diagnostic], true).map(|hint| hint.code)
         };
         assert_eq!(with("source_unavailable"), Some("siblings_scope".into()));
         for code in [

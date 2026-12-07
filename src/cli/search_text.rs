@@ -1,4 +1,4 @@
-use slimetrail::{Sort, api::SearchSnippet, dto::SearchHitDtoWithSnippets};
+use slimetrail::{SearchTotal, Sort, api::SearchSnippet, dto::SearchHitDtoWithSnippets};
 use std::{
     fmt::{self, Write as _},
     io::{self, Write},
@@ -65,6 +65,16 @@ pub(super) fn footer(out: &mut dyn Write, count: usize, incomplete: bool) -> io:
         (_, false) => writeln!(out, "\nReturned sessions: {count}"),
         (_, true) => writeln!(out, "\nReturned sessions: {count} (search incomplete)"),
     }
+}
+
+pub(super) fn totals(out: &mut dyn Write, total: &SearchTotal, incomplete: bool) -> io::Result<()> {
+    let status = if incomplete {
+        " (search incomplete)"
+    } else {
+        ""
+    };
+    writeln!(out, "Matching sessions: {}{status}", total.sessions)?;
+    writeln!(out, "Matches: {}", total.matches)
 }
 
 pub(super) struct DisplayText<'a>(pub(super) &'a str);

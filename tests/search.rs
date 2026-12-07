@@ -426,6 +426,69 @@ fn exclusions_merge_the_indexed_prefix_with_the_live_tail_in_either_direction() 
     }
 }
 
+#[test]
+fn uncapped_totals_combine_complete_cold_and_indexed_sessions_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    let now = "2026-11-10T00:00:00Z";
+    let start = Some(now);
+    claude(
+        &ctx,
+        "indexed",
+        None,
+        None,
+        &[
+            event("user", "alpha", start),
+            json!({"type":"user","timestamp":now,"message":{"content":[{"type":"tool_result","content":"berry"}]}}),
+        ],
+    );
+    let append = claude(&ctx, "append", None, None, &[event("user", "alpha", start)]);
+    let mut opt = options("alpha");
+    opt.mode = SearchMode::Count;
+    opt.max_results = 1;
+    opt.patterns.more_patterns.push("berry".into());
+    opt.patterns.all_match = true;
+    opt.patterns.not_patterns.push("rollback".into());
+    opt.entry_filter.roles.insert("user".into());
+    refresh(&ctx, &opt.filter.agents, &RefreshOptions::FULL).unwrap();
+    let lock = fs::File::open(ctx.index_dir.join("writer.lock")).unwrap();
+    lock.lock().unwrap();
+    append_message(&append, "berry", "2026-11-10T00:01:00Z");
+    for (id, body) in [
+        ("cold-1", "alpha berry"),
+        ("cold-2", "alpha alpha berry"),
+        ("cold-3", "berry alpha"),
+        ("excluded", "alpha berry rollback"),
+    ] {
+        claude(&ctx, id, None, None, &[event("user", body, start)]);
+    }
+    claude(
+        &ctx,
+        "role-filtered",
+        None,
+        None,
+        &[
+            event("user", "alpha", start),
+            event("assistant", "berry", start),
+        ],
+    );
+    let result = search_each(&ctx, &opt, &RefreshOptions::QUERY, &mut |_| {
+        panic!("count mode must not emit a hit")
+    })
+    .unwrap()
+    .data
+    .unwrap();
+    assert_eq!(result.count, 0);
+    assert_eq!(
+        result.total,
+        Some(SearchTotal {
+            sessions: 5,
+            matches: 11,
+            by_kind: [("message".into(), 10), ("tool".into(), 1)].into(),
+        })
+    );
+}
+
 fn brute(text: &str, query: &str, sensitive: bool) -> u64 {
     count_matches(text, &[query], sensitive, false)
 }

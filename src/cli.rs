@@ -8,8 +8,8 @@ use serde::Serialize;
 use slimetrail::{
     Admission, Agent, Archived, BuildPolicy, CaseMode, Context, Coverage, Diagnostic, Entry,
     EntryFilter, EntryWindow, Envelope, Error, Filter, JobEstimate, Kind, Observer, QuerySet,
-    ReadMode, ReadOptions, ReadPage, RefreshOptions, Result, Scope, SearchOptions, Session,
-    SessionKey, Sort, TimelineOptions,
+    ReadMode, ReadOptions, ReadPage, RefreshOptions, Result, Scope, SearchMode, SearchOptions,
+    Session, SessionKey, Sort, TimelineOptions,
     api::{search_for_display, validate_search_limits},
     config,
     dto::{
@@ -140,6 +140,12 @@ struct SearchArgs {
         help = "Print only the ref of each returned session, capped by --max-results (text output)"
     )]
     refs_only: bool,
+    #[arg(
+        short,
+        long,
+        help = "Print uncapped totals for matching sessions and occurrences"
+    )]
+    count: bool,
     #[arg(
         long,
         value_parser = PossibleValuesParser::new(Sort::ALL.map(Sort::as_str)).try_map(|v| v.parse::<Sort>()),
@@ -880,6 +886,11 @@ fn run_search(
     input: &mut dyn BufRead,
     out: &mut dyn Write,
 ) -> Result<i32> {
+    if args.count && args.refs_only {
+        return Err(Error::InvalidArgument(
+            "--count cannot be combined with --refs-only".into(),
+        ));
+    }
     if args.refs_only && matches!(format, SearchFormat::Json) {
         return Err(Error::InvalidArgument(
             "--refs-only applies to text output; JSON results already include ref".into(),
@@ -887,7 +898,7 @@ fn run_search(
     }
     let entry_filter = args.entry_filter.resolve(&ctx.time_zone)?;
     if !args.patterns.file.is_empty() {
-        validate_search_limits(Some(args.max_results), &entry_filter)?;
+        validate_search_limits((!args.count).then_some(args.max_results), &entry_filter)?;
     }
     let (query, patterns) = search_queries(args, input)?;
     let options = SearchOptions {
@@ -896,6 +907,11 @@ fn run_search(
         with_locations: args.snippets.with_locations,
         query,
         patterns,
+        mode: if args.count {
+            SearchMode::Count
+        } else {
+            SearchMode::Ranked
+        },
         regex: args.syntax.regex,
         case_mode: args.case.mode(),
         whole_word: args.word_regexp,
@@ -920,6 +936,16 @@ fn run_search(
         }
         SearchFormat::Text { highlight } => highlight,
     };
+    if args.count {
+        let result = search(ctx, &options, &refreshing)?;
+        diagnostics(&result.diagnostics);
+        let total = result
+            .data
+            .and_then(|data| data.total)
+            .ok_or_else(|| Error::InvalidArgument("count search returned no totals".into()))?;
+        search_text::totals(out, &total, result.incomplete).map_err(output_error)?;
+        return Ok(i32::from(result.incomplete));
+    }
     let mut first = true;
     let mut closed = false;
     let result = search_for_display(ctx, &options, &refreshing, highlight, &mut |hit| {
@@ -1553,16 +1579,20 @@ mod tests {
                             .unwrap();
                     }
                 }
+                "count" => args.push("--count"),
                 "located" => {}
                 _ => panic!("unknown preview test mode"),
             }
             let run = invoke_with_terminal(dir.path(), &args, u64::MAX, "", true, &[]);
             assert_eq!(run.code, 0);
             assert!(!run.stdout.contains("Found "));
+            if mode == "count" {
+                assert_eq!(run.stdout, "Matching sessions: 1\nMatches: 1\n");
+            }
             return;
         }
         // A subprocess captures the real stderr renderer while the rig simulates a TTY.
-        for mode in ["located", "no-snippet", "json", "excluded"] {
+        for mode in ["located", "no-snippet", "json", "excluded", "count"] {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",

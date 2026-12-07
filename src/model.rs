@@ -420,6 +420,14 @@ impl QuerySet {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchMode {
+    #[default]
+    Ranked,
+    Count,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchOptions {
     pub filter: Filter,
@@ -430,6 +438,8 @@ pub struct SearchOptions {
     pub query: String,
     #[serde(default)]
     pub patterns: QuerySet,
+    #[serde(default)]
+    pub mode: SearchMode,
     pub regex: bool,
     pub case_mode: CaseMode,
     pub whole_word: bool,
@@ -509,6 +519,13 @@ pub struct TimelineResult {
 }
 pub type SearchResult = SearchResultWithSnippets<String>;
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchTotal {
+    pub sessions: u64,
+    pub matches: u64,
+    pub by_kind: BTreeMap<String, u64>,
+}
+
 #[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchResultWithSnippets<Snippet> {
@@ -523,6 +540,8 @@ pub struct SearchResultWithSnippets<Snippet> {
     pub not: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub all_match: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total: Option<SearchTotal>,
 }
 
 #[cfg(test)]

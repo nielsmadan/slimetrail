@@ -368,6 +368,10 @@ that group can be emitted. `search_each` streams hits to a callback that returns
 after `Break` the returned result holds exactly the hits delivered, including the one that broke,
 and `search` is `search_each` with a callback that always continues.
 
+Count mode shares the admission logic but aggregates complete live sessions immediately and
+adds each remaining candidate session once. It skips recent probes, ranking, snippets and hit
+streaming. No per-session hits are retained.
+
 Read pages stream entries but
 must count all the text in the rendered session or selected window to calculate `total_chars`.
 Timeline selects event metadata only, retaining in-window events and missing-timestamp counts without loading entry text. See
