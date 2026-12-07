@@ -299,7 +299,9 @@ A whole-word literal match is always a
 substring match, so the literal candidate set must stay a superset under any future candidate
 scheme. Unicode word-boundary assertions push the regex crate off its lazy DFA for non-ASCII text,
 so each document is first checked with the unwrapped regex and only matching documents run the
-wrapped one.
+wrapped one. For `--all-match`, presence is tracked separately from the counted spans, so an
+overlapping match still establishes presence. Both the positive and negative matchers see the same
+entry filters and coverage.
 
 Entry filters use the same normalized role, kind, automation flag and millisecond timestamp for
 live entries and indexed documents. They restrict verification before match tallies, snippets and
@@ -315,8 +317,10 @@ Search pins its reader before accessing cached source fingerprints and append ch
 reconciles the live session identities against that snapshot. Complete inventories remove missing
 sessions. Incomplete inventories retain unseen indexed sessions with a diagnostic. New or replaced
 sessions are parsed through the native readers. Verified appends retain indexed entries below the
-checkpoint, replace the native title, and rescan the remaining entries. All paths share coverage, matching, snippets and ranking. Complete live hits are reduced to the requested top N as sessions
-finish. Appended sessions retain counts and bounded snippets until their indexed prefix is merged.
+checkpoint, replace the native title, and rescan the remaining entries. All paths share matching
+and coverage. Admission uses the merged indexed prefix, live tail and current native
+title. Ranked search reduces complete live hits to the requested top N as sessions finish. Appended
+sessions retain counts and bounded snippets until their indexed prefix is merged.
 
 The CLI and Query-mode API resolve an exact ref against the selected native store. Read and entries
 reuse a current indexed session; changed records are staged privately and validated before the first
@@ -345,7 +349,13 @@ For newest-first ASCII literal searches with over 8,192 FTS candidates, search f
 capped at 512 search documents and 1 MiB of entry text. If these sessions fill the requested result
 window, the search can finish there. Otherwise the prefilter collects candidate document ids for the
 in-scope session keys (FTS rowids ∪ NUL documents, kind filter applied) without reading text;
-regexes and other unprefiltered queries scan every in-scope session instead. Each session is hydrated with visibility and kinds reapplied. Candidate ids are fetched by rowid seek;
+regexes and other unprefiltered queries scan every in-scope session instead. For `--not`, candidates
+also include possible negative documents in sessions with an indexed candidate or a live positive
+match. Negatives that cannot use FTS read those sessions in full. A bounded postings probe also
+switches to a full scan of the candidate sessions if the negative is common, there are few
+candidate sessions and each fits the direct-scan limits. An exact negative can stop indexed
+verification of that session. Each session is hydrated with
+visibility and kinds reapplied. Candidate ids are fetched by rowid seek;
 a scan walks the session index in entry order with no sort. The metadata predicate rejects entries
 before Rust decodes their text, although SQLite can still evaluate the existing payload projection.
 `--sort recent`, `least-recent` and `oldest` walk sessions by `updated_at`

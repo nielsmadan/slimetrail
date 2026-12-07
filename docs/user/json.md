@@ -136,6 +136,8 @@ user's query. Snippets can contain sensitive text.
 
 When searching for more than one distinct positive pattern, `query` is the first pattern and
 `patterns` lists all positive patterns in search order. `patterns` is omitted for a single pattern.
+With `--not`, `not` lists the distinct negative patterns. With `--all-match`, `all_match` is
+`true`. Each field is omitted when its flag is not used.
 
 With `--with-locations`, each hit also has a `snippet_locations` array parallel to `snippets`. Each
 value is the corresponding zero-based entry `index`, or null for a native-title snippet. Occurrences

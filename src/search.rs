@@ -1,15 +1,15 @@
 use crate::{
     CaseMode, Context, Coverage, Diagnostic, EntryFilter, Error, Kind, QuerySet, Result,
-    SearchHitWithSnippets, SearchOptions, SearchResultWithSnippets, Session, Sort,
+    SearchHitWithSnippets, SearchOptions, SearchResultWithSnippets, Session, SessionKey, Sort,
     api::{accepts, selected},
     index::{
-        IndexSession,
+        CandidateTerms, IndexSession, Live, Prefilter,
         coverage::{TOOL_RESULT_TAIL, mismatch},
     },
     read::python_whitespace,
 };
 use jiff::Timestamp;
-use regex::{Regex, RegexBuilder};
+use regex::{Regex, RegexBuilder, RegexSet};
 use regex_automata::meta::Regex as MultiRegex;
 use regex_syntax::ast::{self, Ast, ClassSetItem, parse::Parser};
 use std::{
@@ -45,15 +45,14 @@ impl Matcher {
 
 pub(crate) struct Pattern<'a> {
     terms: Vec<&'a str>,
+    negative_terms: Vec<&'a str>,
     matcher: Matcher,
     prefilter: Option<Matcher>,
+    presence: Option<RegexSet>,
+    exclusion: Option<MultiRegex>,
 }
 
 impl Pattern<'_> {
-    fn echoed_terms(&self) -> Option<Vec<String>> {
-        (self.terms.len() > 1).then(|| self.terms.iter().map(|term| (*term).to_owned()).collect())
-    }
-
     fn visit(&self, text: &str, emit: impl FnMut(Range<usize>)) {
         if self
             .prefilter
@@ -75,24 +74,33 @@ pub(crate) fn pattern(options: &SearchOptions) -> Result<Pattern<'_>> {
         std::iter::once(options.query.as_str())
             .chain(options.patterns.more_patterns.iter().map(String::as_str)),
     );
-    if terms.len() == 1 && !options.regex && options.query.is_empty() {
+    let negative_terms = unique(options.patterns.not_patterns.iter().map(String::as_str));
+    let count = terms.len() + negative_terms.len();
+    if count == 1 && !options.regex && options.query.is_empty() {
         return Err(Error::InvalidArgument(if options.patterns.explicit_input {
             "literal pattern 1 must not be empty".into()
         } else {
             "literal query must not be empty".into()
         }));
     }
-    QuerySet::validate_count(terms.len())?;
+    QuerySet::validate_count(count)?;
     validate_limits(Some(options.max_results), &options.entry_filter)?;
-    let (matcher, prefilter) = if terms.len() == 1 {
-        single_matcher(options)?
+    let (matcher, prefilter, presence) = if count == 1 {
+        let (matcher, prefilter) = single_matcher(options)?;
+        (matcher, prefilter, None)
     } else {
         multi_matcher(&terms, options)?
     };
+    let exclusion = (!negative_terms.is_empty())
+        .then(|| build_exclusion(&negative_terms, options, terms.len()))
+        .transpose()?;
     Ok(Pattern {
         terms,
+        negative_terms,
         matcher,
         prefilter,
+        presence,
+        exclusion,
     })
 }
 
@@ -190,18 +198,46 @@ fn whole_word(body: &str) -> String {
     format!(r"\b{{start-half}}(?:{body})\b{{end-half}}")
 }
 
-fn multi_matcher(terms: &[&str], options: &SearchOptions) -> Result<(Matcher, Option<Matcher>)> {
-    let expressions = terms
+fn expressions(terms: &[&str], options: &SearchOptions, offset: usize) -> Result<Vec<String>> {
+    terms
         .iter()
         .enumerate()
-        .map(|(index, query)| expression(options, query, index + 1))
-        .collect::<Result<Vec<_>>>()?;
+        .map(|(index, query)| expression(options, query, offset + index + 1))
+        .collect()
+}
+
+fn multi_matcher(
+    terms: &[&str],
+    options: &SearchOptions,
+) -> Result<(Matcher, Option<Matcher>, Option<RegexSet>)> {
+    let mut expressions = expressions(terms, options, 0)?;
     let plain = Matcher::Multiple(build_many(&expressions, 0)?);
-    if !options.whole_word {
-        return Ok((plain, None));
+    let (matcher, prefilter) = if options.whole_word {
+        expressions = expressions.iter().map(|body| whole_word(body)).collect();
+        (Matcher::Multiple(build_many(&expressions, 0)?), Some(plain))
+    } else {
+        (plain, None)
+    };
+    let presence = (options.patterns.all_match && terms.len() > 1)
+        .then(|| {
+            RegexSet::new(&expressions).map_err(|error| {
+                if matches!(error, regex::Error::CompiledTooBig(_)) {
+                    patterns_too_large()
+                } else {
+                    invalid_pattern(None)
+                }
+            })
+        })
+        .transpose()?;
+    Ok((matcher, prefilter, presence))
+}
+
+fn build_exclusion(terms: &[&str], options: &SearchOptions, offset: usize) -> Result<MultiRegex> {
+    let mut expressions = expressions(terms, options, offset)?;
+    if options.whole_word {
+        expressions = expressions.iter().map(|body| whole_word(body)).collect();
     }
-    let wrapped: Vec<_> = expressions.iter().map(|body| whole_word(body)).collect();
-    Ok((Matcher::Multiple(build_many(&wrapped, 0)?), Some(plain)))
+    build_many(&expressions, offset)
 }
 
 fn expression(options: &SearchOptions, query: &str, position: usize) -> Result<String> {
@@ -346,9 +382,20 @@ struct Tally {
     by_kind: BTreeMap<String, u64>,
     snippets: Vec<SearchSnippet>,
     first_match_at: Option<i64>,
+    present: BTreeSet<usize>,
+    excluded: bool,
 }
 
 impl Tally {
+    fn admitted(&self, pattern: &Pattern<'_>) -> bool {
+        self.matches > 0
+            && !self.excluded
+            && pattern
+                .presence
+                .as_ref()
+                .is_none_or(|set| self.present.len() == set.len())
+    }
+
     fn hit<Snippet: From<SearchSnippet>>(
         self,
         session: Session,
@@ -375,6 +422,8 @@ impl Tally {
         self.score += tail.score;
         self.matches += tail.matches;
         self.first_match_at = earliest(self.first_match_at, tail.first_match_at);
+        self.present.extend(tail.present);
+        self.excluded |= tail.excluded;
         for (kind, count) in tail.by_kind {
             *self.by_kind.entry(kind).or_default() += count;
         }
@@ -384,6 +433,13 @@ impl Tally {
                 .take(limit.saturating_sub(self.snippets.len())),
         );
     }
+}
+
+type Changes = BTreeMap<SessionKey, Live<Tally>>;
+
+struct CandidateKeys {
+    indexed: Vec<SessionKey>,
+    live: Vec<SessionKey>,
 }
 
 struct DocumentMatcher<'a> {
@@ -401,19 +457,22 @@ impl DocumentMatcher<'_> {
         timestamp: Option<i64>,
         entry_index: Option<u64>,
     ) {
+        if hit.excluded
+            || self
+                .pattern
+                .exclusion
+                .as_ref()
+                .is_some_and(|not| not.is_match(text))
+        {
+            hit.excluded = true;
+            return;
+        }
         let options = self.options;
-        let weight = match kind {
-            "title" => 5,
-            "message" => 3,
-            "meta" => 2,
-            _ => 1,
-        };
-        let before = hit.matches;
+        let mut matches = 0;
+        let snippet_limit = self.options.max_snippets;
         self.pattern.visit(text, |range| {
-            hit.matches += 1;
-            hit.score += weight;
-            *hit.by_kind.entry(kind.into()).or_default() += 1;
-            if hit.snippets.len() < options.max_snippets {
+            matches += 1;
+            if hit.snippets.len() < snippet_limit {
                 let label = if kind == "title" {
                     "title".into()
                 } else {
@@ -429,16 +488,35 @@ impl DocumentMatcher<'_> {
                 ));
             }
         });
-        if hit.matches > before {
-            hit.first_match_at = earliest(hit.first_match_at, timestamp);
+        if matches == 0 {
+            return;
         }
+        hit.matches += matches;
+        *hit.by_kind.entry(kind.into()).or_default() += matches;
+        if let Some(set) = &self.pattern.presence
+            && hit.present.len() < set.len()
+        {
+            hit.present.extend(set.matches(text).iter());
+        }
+        let weight = match kind {
+            "title" => 5,
+            "message" => 3,
+            "meta" => 2,
+            _ => 1,
+        };
+        hit.score += weight * matches;
+        hit.first_match_at = earliest(hit.first_match_at, timestamp);
     }
+    fn searchable_title<'s>(&self, session: &'s Session) -> Option<&'s str> {
+        (!self.options.entry_filter.is_active()
+            && session.title_origin == Some(crate::TitleOrigin::Native))
+        .then_some(session.title.as_deref())
+        .flatten()
+    }
+
     fn title(&self, session: &Session) -> Tally {
         let mut tally = Tally::default();
-        if !self.options.entry_filter.is_active()
-            && session.title_origin == Some(crate::TitleOrigin::Native)
-            && let Some(title) = &session.title
-        {
+        if let Some(title) = self.searchable_title(session) {
             self.accumulate(&mut tally, title, "title", "", None, None);
         }
         tally
@@ -470,22 +548,28 @@ impl DocumentMatcher<'_> {
             );
         }
     }
-    fn hydrate<S: From<SearchSnippet>>(
+    fn hydrate(
         &self,
         index: &IndexSession,
-        prefilter: &crate::index::Prefilter,
-        session: Session,
-        live: Option<crate::index::Live<Tally>>,
-    ) -> Result<SearchHitWithSnippets<S>> {
+        prefilter: &Prefilter,
+        session: &Session,
+        live: Option<Live<Tally>>,
+    ) -> Result<Option<Tally>> {
+        if live.as_ref().is_some_and(|change| change.tail.excluded) {
+            return Ok(None);
+        }
         let mut hit = if live.is_some() {
-            self.title(&session)
+            self.title(session)
         } else {
             Tally::default()
         };
+        if hit.excluded {
+            return Ok(None);
+        }
         if live.as_ref().is_none_or(|v| v.prefix > 0)
             && let Some(docs) = prefilter.documents(&session.key)
         {
-            index.session_documents(
+            index.session_documents_until(
                 &session.key,
                 docs,
                 &self.options.filter.kinds,
@@ -504,14 +588,116 @@ impl DocumentMatcher<'_> {
                             d.entry_index,
                         );
                     }
-                    Ok(())
+                    Ok(if hit.excluded {
+                        ControlFlow::Break(())
+                    } else {
+                        ControlFlow::Continue(())
+                    })
                 },
             )?;
         }
         if let Some(live) = live {
             hit.append(live.tail, self.options.max_snippets);
         }
-        Ok(hit.hit(session, self.options.with_locations))
+        Ok(hit.admitted(self.pattern).then_some(hit))
+    }
+
+    fn candidate_keys(&self, sessions: &[Session], changes: &Changes) -> CandidateKeys {
+        let live = if self.options.regex || self.pattern.negative_terms.is_empty() {
+            Vec::new()
+        } else {
+            sessions
+                .iter()
+                .filter(|session| {
+                    changes.get(&session.key).is_some_and(|live| {
+                        !live.tail.excluded
+                            && (live.tail.matches > 0
+                                || self
+                                    .searchable_title(session)
+                                    .is_some_and(|title| self.pattern.matcher.is_match(title)))
+                    })
+                })
+                .map(|session| session.key.clone())
+                .collect()
+        };
+        CandidateKeys {
+            indexed: sessions.iter().map(|session| session.key.clone()).collect(),
+            live,
+        }
+    }
+
+    fn with_candidates<T>(
+        &self,
+        index: &IndexSession,
+        keys: &CandidateKeys,
+        probe_recent: bool,
+        run: impl FnOnce(bool, &mut dyn FnMut() -> Result<Prefilter>) -> Result<T>,
+    ) -> Result<T> {
+        index.with_prefilter(
+            &CandidateTerms {
+                positive: if self.options.regex {
+                    &[]
+                } else {
+                    &self.pattern.terms
+                },
+                negative: &self.pattern.negative_terms,
+                live: &keys.live,
+            },
+            &keys.indexed,
+            &self.options.filter.kinds,
+            probe_recent,
+            run,
+        )
+    }
+
+    fn ranked<Snippet: From<SearchSnippet>>(
+        &self,
+        index: &IndexSession,
+        mut sessions: Vec<Session>,
+        mut changes: Changes,
+        finished: Vec<SearchHitWithSnippets<Snippet>>,
+        emit: &mut Emit<'_, Snippet>,
+    ) -> Result<Vec<SearchHitWithSnippets<Snippet>>> {
+        let options = self.options;
+        let keys = self.candidate_keys(&sessions, &changes);
+        let mut complete_hits: BTreeMap<_, _> = finished
+            .into_iter()
+            .map(|hit| (hit.session.key.clone(), hit))
+            .collect();
+        sessions.extend(complete_hits.values().map(|hit| hit.session.clone()));
+        self.with_candidates(
+            index,
+            &keys,
+            options.sort == Sort::Recent,
+            |common, build| {
+                let mut probes = if common {
+                    options.max_results.clamp(16, 128)
+                } else {
+                    0
+                };
+                let mut candidates = None;
+                let hydrate = |session: Session| {
+                    if let Some(hit) = complete_hits.remove(&session.key) {
+                        return Ok(Some(hit));
+                    }
+                    let live = changes.remove(&session.key);
+                    let prefilter = if probes > 0 && index.small_search_session(&session.key)? {
+                        probes -= 1;
+                        &Prefilter::All
+                    } else {
+                        probes = 0;
+                        match &candidates {
+                            Some(found) => found,
+                            None => candidates.insert(build()?),
+                        }
+                    };
+                    Ok(self
+                        .hydrate(index, prefilter, &session, live)?
+                        .map(|tally| tally.hit(session, options.with_locations)))
+                };
+                ordered(sessions, options.sort, options.max_results, hydrate, emit)
+            },
+        )
     }
 }
 
@@ -543,7 +729,7 @@ pub(crate) fn run<Snippet: From<SearchSnippet>>(
         pattern,
         highlight,
     };
-    let mut inventory = index.search_inventory(
+    let inventory = index.search_inventory(
         &agents,
         refreshed,
         |tail, entry| matcher.entry(tail, &entry, coverage),
@@ -556,10 +742,10 @@ pub(crate) fn run<Snippet: From<SearchSnippet>>(
             }
             let mut tally = matcher.title(&session);
             tally.append(live.tail, options.max_snippets);
-            if cold
-                && tally.matches > 0
-                && let Some(observer) = preview.take()
-            {
+            if !tally.admitted(pattern) {
+                return None;
+            }
+            if cold && let Some(observer) = preview.take() {
                 let snippet = tally
                     .snippets
                     .first()
@@ -575,48 +761,12 @@ pub(crate) fn run<Snippet: From<SearchSnippet>>(
             None
         },
     )?;
-    let mut sessions: Vec<_> = inventory
+    let sessions: Vec<_> = inventory
         .sessions
         .into_values()
         .filter(|s| accepts(ctx, &options.filter, s))
         .collect();
-    let keys: Vec<_> = sessions.iter().map(|s| s.key.clone()).collect();
-    let mut complete_hits: BTreeMap<_, _> = finished
-        .into_iter()
-        .map(|hit| (hit.session.key.clone(), hit))
-        .collect();
-    sessions.extend(complete_hits.values().map(|hit| hit.session.clone()));
-    let results = index.with_prefilter(
-        if options.regex { &[] } else { &pattern.terms },
-        &keys,
-        &options.filter.kinds,
-        options.sort == Sort::Recent,
-        |common, build_candidates| {
-            let mut probes = if common {
-                options.max_results.clamp(16, 128)
-            } else {
-                0
-            };
-            let mut candidates = None;
-            let hydrate = |session: Session| {
-                if let Some(hit) = complete_hits.remove(&session.key) {
-                    return Ok(hit);
-                }
-                let live = inventory.changes.remove(&session.key);
-                if probes > 0 && index.small_search_session(&session.key)? {
-                    probes -= 1;
-                    return matcher.hydrate(index, &crate::index::Prefilter::All, session, live);
-                }
-                probes = 0;
-                let candidates = match &candidates {
-                    Some(found) => found,
-                    None => candidates.insert(build_candidates()?),
-                };
-                matcher.hydrate(index, candidates, session, live)
-            };
-            ordered(sessions, options.sort, options.max_results, hydrate, emit)
-        },
-    )?;
+    let results = matcher.ranked(index, sessions, inventory.changes, finished, emit)?;
     Ok(SearchOutcome {
         result: SearchResultWithSnippets {
             query: options.query.clone(),
@@ -624,7 +774,21 @@ pub(crate) fn run<Snippet: From<SearchSnippet>>(
             sort: options.sort,
             count: results.len(),
             results,
-            patterns: pattern.echoed_terms(),
+            patterns: (pattern.terms.len() > 1).then(|| {
+                pattern
+                    .terms
+                    .iter()
+                    .map(|term| (*term).to_owned())
+                    .collect()
+            }),
+            not: (!pattern.negative_terms.is_empty()).then(|| {
+                pattern
+                    .negative_terms
+                    .iter()
+                    .map(|term| (*term).to_owned())
+                    .collect()
+            }),
+            all_match: options.patterns.all_match,
         },
         diagnostics: inventory.diagnostics,
         dirty_agents: inventory.dirty_agents,
@@ -635,7 +799,7 @@ fn ordered<Snippet>(
     sessions: Vec<Session>,
     sort: Sort,
     max_results: usize,
-    hydrate: impl FnMut(Session) -> Result<SearchHitWithSnippets<Snippet>>,
+    hydrate: impl FnMut(Session) -> Result<Option<SearchHitWithSnippets<Snippet>>>,
     emit: &mut Emit<'_, Snippet>,
 ) -> Result<Vec<SearchHitWithSnippets<Snippet>>> {
     match order(sort) {
@@ -650,12 +814,14 @@ fn ranked<Snippet>(
     sessions: Vec<Session>,
     sort: Sort,
     max_results: usize,
-    mut hydrate: impl FnMut(Session) -> Result<SearchHitWithSnippets<Snippet>>,
+    mut hydrate: impl FnMut(Session) -> Result<Option<SearchHitWithSnippets<Snippet>>>,
     emit: &mut Emit<'_, Snippet>,
 ) -> Result<Vec<SearchHitWithSnippets<Snippet>>> {
     let mut best = Vec::new();
     for session in sessions {
-        insert_ranked(&mut best, hydrate(session)?, order(sort), max_results);
+        if let Some(hit) = hydrate(session)? {
+            insert_ranked(&mut best, hit, order(sort), max_results);
+        }
     }
     let mut results = Vec::new();
     let _ = deliver(best, &mut results, emit)?;
@@ -667,7 +833,7 @@ fn time_ordered<Snippet>(
     time: SessionTime,
     direction: Direction,
     max_results: usize,
-    mut hydrate: impl FnMut(Session) -> Result<SearchHitWithSnippets<Snippet>>,
+    mut hydrate: impl FnMut(Session) -> Result<Option<SearchHitWithSnippets<Snippet>>>,
     emit: &mut Emit<'_, Snippet>,
 ) -> Result<Vec<SearchHitWithSnippets<Snippet>>> {
     sessions.sort_by(|left, right| {
@@ -686,12 +852,9 @@ fn time_ordered<Snippet>(
     {
         let group = session_time(&session, time);
         let remaining = max_results - results.len();
-        insert_ranked(
-            &mut tied,
-            hydrate(session)?,
-            Order::Streamed(time, direction),
-            remaining,
-        );
+        if let Some(hit) = hydrate(session)? {
+            insert_ranked(&mut tied, hit, Order::Streamed(time, direction), remaining);
+        }
         if sessions
             .peek()
             .is_none_or(|next| session_time(next, time) != group)
@@ -827,9 +990,6 @@ fn insert_ranked<Snippet>(
     order: Order,
     limit: usize,
 ) {
-    if hit.matches == 0 {
-        return;
-    }
     let position = ranked
         .binary_search_by(|other| compare(other, &hit, order))
         .unwrap_or_else(|i| i);
@@ -1051,7 +1211,7 @@ mod tests {
             |session| {
                 hydrated.push(session.key.id.clone());
                 let score = scores[session.key.id.as_str()];
-                Ok(crate::SearchHit {
+                Ok((score != 0).then_some(crate::SearchHit {
                     session,
                     score,
                     matches: score,
@@ -1059,7 +1219,7 @@ mod tests {
                     snippets: Vec::new(),
                     snippet_locations: None,
                     first_match_at: None,
-                })
+                }))
             },
             &mut |hit| {
                 emitted.push(hit.session.key.id.clone());
@@ -1119,7 +1279,7 @@ mod tests {
             10,
             |session| {
                 let (first_match_at, score) = first_match[session.key.id.as_str()];
-                Ok(crate::SearchHit {
+                Ok(Some(crate::SearchHit {
                     session,
                     score,
                     matches: score,
@@ -1127,7 +1287,7 @@ mod tests {
                     snippets: Vec::new(),
                     snippet_locations: None,
                     first_match_at,
-                })
+                }))
             },
             &mut |hit| {
                 emitted.push(hit.session.key.id.clone());

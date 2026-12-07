@@ -169,6 +169,18 @@ struct PatternArgs {
         help = "Read patterns one per line (repeatable, - for stdin)"
     )]
     file: Vec<PathBuf>,
+    #[arg(
+        long,
+        help = "Require every positive pattern to match somewhere in the session"
+    )]
+    all_match: bool,
+    #[arg(
+        long,
+        value_name = "PATTERN",
+        allow_hyphen_values = true,
+        help = "Exclude sessions matching this pattern"
+    )]
+    not: Vec<String>,
 }
 
 #[derive(Args)]
@@ -799,11 +811,20 @@ fn read_patterns(
 }
 
 fn search_queries(args: &SearchArgs, input: &mut dyn BufRead) -> Result<(String, QuerySet)> {
+    let mut seen_negative = BTreeSet::new();
+    let not_patterns: Vec<_> = args
+        .patterns
+        .not
+        .iter()
+        .filter(|value| seen_negative.insert(value.as_str()))
+        .cloned()
+        .collect();
+    QuerySet::validate_count(not_patterns.len() + 1)?;
     let mut positive = Vec::new();
     let mut seen = BTreeSet::new();
     let mut add = |value: &str| {
         if !seen.contains(value) {
-            QuerySet::validate_count(positive.len() + 1)?;
+            QuerySet::validate_count(positive.len() + 1 + not_patterns.len())?;
             seen.insert(value.to_owned());
             positive.push(value.to_owned());
         }
@@ -844,6 +865,8 @@ fn search_queries(args: &SearchArgs, input: &mut dyn BufRead) -> Result<(String,
         QuerySet {
             more_patterns: positive.collect(),
             explicit_input: !args.patterns.regexp.is_empty() || !args.patterns.file.is_empty(),
+            not_patterns,
+            all_match: args.patterns.all_match,
         },
     ))
 }
@@ -1518,6 +1541,18 @@ mod tests {
             match mode.as_str() {
                 "no-snippet" => args.push("--no-preview-snippet"),
                 "json" => args.push("--format=json"),
+                "excluded" => {
+                    args.extend(["--not", "private"]);
+                    codex_session(dir.path(), "kept", "eligible synthetic needle");
+                    for (id, seconds) in [("sample", 2), ("kept", 1)] {
+                        fs::File::open(dir.path().join(format!("codex/sessions/{id}.jsonl")))
+                            .unwrap()
+                            .set_modified(
+                                std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds),
+                            )
+                            .unwrap();
+                    }
+                }
                 "located" => {}
                 _ => panic!("unknown preview test mode"),
             }
@@ -1527,7 +1562,7 @@ mod tests {
             return;
         }
         // A subprocess captures the real stderr renderer while the rig simulates a TTY.
-        for mode in ["located", "no-snippet", "json"] {
+        for mode in ["located", "no-snippet", "json", "excluded"] {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",

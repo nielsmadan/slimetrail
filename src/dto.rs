@@ -49,6 +49,10 @@ pub struct SearchDataDtoWithSnippets<Snippet> {
     pub results: Vec<SearchHitDtoWithSnippets<Snippet>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub patterns: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub not: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub all_match: bool,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ReadDataDto {
@@ -327,6 +331,8 @@ impl<Snippet: Clone> TryFrom<&SearchResultWithSnippets<Snippet>>
                 .map(SearchHitDtoWithSnippets::try_from)
                 .collect::<Result<_>>()?,
             patterns: result.patterns.clone(),
+            not: result.not.clone(),
+            all_match: result.all_match,
         })
     }
 }

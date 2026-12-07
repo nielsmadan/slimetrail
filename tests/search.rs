@@ -216,6 +216,216 @@ fn indexed_multi_pattern_matches_equal_independent_scalar_matcher() {
     }
 }
 
+#[test]
+fn all_match_combines_separate_entries_and_overlapping_patterns() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    let start = Some("2026-11-10T00:00:00Z");
+    let prefix = claude(&ctx, "prefix", None, None, &[event("user", "alpha", start)]);
+    claude(
+        &ctx,
+        "both",
+        None,
+        None,
+        &[
+            event("user", "alpha", start),
+            event("assistant", "berry", start),
+        ],
+    );
+    claude(
+        &ctx,
+        "overlap",
+        None,
+        None,
+        &[event("user", "retry", start)],
+    );
+    let mut opt = options("alpha");
+    opt.patterns.more_patterns.push("berry".into());
+    opt.patterns.all_match = true;
+    for warm in [false, true] {
+        if warm {
+            refresh(&ctx, &opt.filter.agents, &RefreshOptions::FULL).unwrap();
+        }
+        assert_eq!(session_matches(&ctx, &opt), [("both".into(), 2)].into());
+    }
+    let mut overlap = options("retry");
+    overlap.patterns.more_patterns.push("try".into());
+    overlap.patterns.all_match = true;
+    assert_eq!(
+        session_matches(&ctx, &overlap),
+        [("overlap".into(), 1)].into()
+    );
+    let lock = fs::File::open(ctx.index_dir.join("writer.lock")).unwrap();
+    lock.lock().unwrap();
+    append_message(&prefix, "berry", "2026-11-10T00:01:00Z");
+    assert_eq!(
+        session_matches(&ctx, &opt),
+        [("both".into(), 2), ("prefix".into(), 2)].into()
+    );
+}
+
+#[test]
+fn whole_word_boundaries_apply_to_presence_and_exclusion() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    for (id, text) in [
+        ("partial-positive", "alpha xberry"),
+        ("partial-negative", "alpha berry denyish"),
+        ("excluded", "alpha berry deny"),
+    ] {
+        claude(&ctx, id, None, None, &[event("user", text, None)]);
+    }
+    let mut opt = options("alpha");
+    opt.whole_word = true;
+    opt.patterns.more_patterns.push("berry".into());
+    opt.patterns.not_patterns.push("deny".into());
+    opt.patterns.all_match = true;
+    for warm in [false, true] {
+        if warm {
+            refresh(&ctx, &opt.filter.agents, &RefreshOptions::FULL).unwrap();
+        }
+        assert_eq!(
+            session_matches(&ctx, &opt),
+            [("partial-negative".into(), 2)].into()
+        );
+    }
+}
+
+fn append_message(path: &std::path::Path, text: &str, time: &str) {
+    let mut transcript = fs::OpenOptions::new().append(true).open(path).unwrap();
+    writeln!(transcript, "{}", event("user", text, Some(time))).unwrap();
+}
+
+#[test]
+fn negatives_only_exclude_searchable_entries_and_native_titles() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    let now = "2026-11-10T00:01:00Z";
+    let later = Some(now);
+    let before = Some("2026-11-10T00:00:00Z");
+    let positive = event("user", "alpha", later);
+    for (id, title, tail) in [
+        ("clean", None, event("user", "other", later)),
+        ("title", Some("rollback"), event("user", "other", later)),
+        ("role", None, event("assistant", "rollback", later)),
+        ("date", None, event("user", "rollback", before)),
+        (
+            "kind",
+            None,
+            json!({"type":"user","timestamp":now,"message":{"content":[{"type":"tool_result","content":"rollback"}]}}),
+        ),
+    ] {
+        claude(&ctx, id, title, None, &[positive.clone(), tail]);
+    }
+    claude(
+        &ctx,
+        "negative-only",
+        None,
+        None,
+        &[event("user", "rollback", later)],
+    );
+    let mut opt = options("alpha");
+    opt.patterns.not_patterns.push("rollback".into());
+    for warm in [false, true] {
+        if warm {
+            refresh(&ctx, &opt.filter.agents, &RefreshOptions::FULL).unwrap();
+        }
+        for (entry_filter, kinds, expected) in [
+            (EntryFilter::default(), BTreeSet::new(), &["clean"][..]),
+            (
+                EntryFilter {
+                    roles: ["user".into()].into(),
+                    ..EntryFilter::default()
+                },
+                BTreeSet::new(),
+                &["clean", "role", "title"],
+            ),
+            (
+                EntryFilter {
+                    since: Some(ts(now)),
+                    ..EntryFilter::default()
+                },
+                BTreeSet::new(),
+                &["clean", "date", "title"],
+            ),
+            (
+                EntryFilter::default(),
+                [Kind::Message].into(),
+                &["clean", "kind"],
+            ),
+        ] {
+            opt.entry_filter = entry_filter;
+            opt.filter.kinds = kinds;
+            assert_eq!(
+                session_matches(&ctx, &opt),
+                expected.iter().map(|id| ((*id).to_owned(), 1)).collect()
+            );
+        }
+    }
+}
+
+#[test]
+fn exclusion_precedes_the_recent_limit_on_cold_and_indexed_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    let old = Some("2026-11-10T00:00:00Z");
+    let recent = Some("2026-11-10T00:01:00Z");
+    claude(
+        &ctx,
+        "keep",
+        None,
+        None,
+        &[event("user", "alpha alpha", old)],
+    );
+    claude(
+        &ctx,
+        "drop",
+        None,
+        None,
+        &[
+            event("user", "alpha", recent),
+            event("assistant", "rollback ci", recent),
+        ],
+    );
+    let mut opt = options("alpha");
+    opt.sort = Sort::Recent;
+    opt.max_results = 1;
+    for warm in [false, true] {
+        if warm {
+            refresh(&ctx, &opt.filter.agents, &RefreshOptions::FULL).unwrap();
+        }
+        for term in ["rollback", "ci"] {
+            opt.patterns.not_patterns = vec![term.into()];
+            assert_eq!(session_matches(&ctx, &opt), [("keep".into(), 2)].into());
+        }
+    }
+}
+
+#[test]
+fn exclusions_merge_the_indexed_prefix_with_the_live_tail_in_either_direction() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    let start = Some("2026-11-10T00:00:00Z");
+    let later = "2026-11-10T00:01:00Z";
+    let paths = [
+        ("indexed-exclusion", "rollback ci"),
+        ("live-exclusion", "alpha"),
+        ("eligible", "unrelated"),
+    ]
+    .map(|(id, text)| claude(&ctx, id, None, None, &[event("user", text, start)]));
+    let mut opt = options("alpha");
+    refresh(&ctx, &opt.filter.agents, &RefreshOptions::FULL).unwrap();
+    let lock = fs::File::open(ctx.index_dir.join("writer.lock")).unwrap();
+    lock.lock().unwrap();
+    for (path, text) in paths.iter().zip(["alpha", "rollback ci", "alpha"]) {
+        append_message(path, text, later);
+    }
+    for term in ["rollback", "ci"] {
+        opt.patterns.not_patterns = vec![term.into()];
+        assert_eq!(session_matches(&ctx, &opt), [("eligible".into(), 1)].into());
+    }
+}
+
 fn brute(text: &str, query: &str, sensitive: bool) -> u64 {
     count_matches(text, &[query], sensitive, false)
 }
@@ -828,6 +1038,17 @@ fn compact_searches_only_tool_result_tails_on_every_path() {
     assert_eq!(found(&full, "^early", true).0, 1);
     let (_, snippets) = found(&compact, "本", false);
     assert_eq!(snippets, ["[user/tool] 本 tail \0n…"]);
+    let mut opt = options("late-literal");
+    opt.patterns.not_patterns.push("early-literal".into());
+    for warm in [false, true] {
+        if warm {
+            for ctx in [&compact, &full] {
+                refresh(ctx, &opt.filter.agents, &RefreshOptions::FULL).unwrap();
+            }
+        }
+        assert_eq!(session_matches(&compact, &opt), [("long".into(), 1)].into());
+        assert_eq!(session_matches(&full, &opt), [].into());
+    }
     let mut stored = Vec::new();
     entries(
         &compact,
@@ -1068,6 +1289,7 @@ fn recent_common_literal_matches_direct_scan_and_candidate_fallback() {
     let repeat = event("assistant", "repeated needle", Some("2026-11-02T00:00:00Z"));
     let mut repeated = vec![repeat; 8_200];
     repeated.push(event("user", "large needle", Some("2026-11-02T00:00:00Z")));
+    repeated.push(event("assistant", "rollback", Some("2026-11-02T00:00:00Z")));
     claude(&ctx, "large", None, cwd, &repeated);
     claude(
         &ctx,
@@ -1087,7 +1309,7 @@ fn recent_common_literal_matches_direct_scan_and_candidate_fallback() {
         cwd,
         &[event(
             "assistant",
-            "recent needle",
+            "recent needle rollback",
             Some("2026-11-03T00:00:00Z"),
         )],
     );
@@ -1143,6 +1365,16 @@ fn recent_common_literal_matches_direct_scan_and_candidate_fallback() {
             );
         }
     }
+    opt.entry_filter.human_only = false;
+    opt.max_results = 2;
+    opt.patterns.not_patterns = vec!["rollback".into()];
+    assert_eq!(
+        entry_filtered_hits(&ctx, &opt)
+            .iter()
+            .map(|hit| (hit.session.key.id.as_str(), hit.matches))
+            .collect::<Vec<_>>(),
+        [("peer", 2), ("nul", 3)]
+    );
 }
 
 #[test]

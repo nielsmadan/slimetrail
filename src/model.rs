@@ -402,6 +402,10 @@ pub struct QuerySet {
     #[doc(hidden)]
     #[serde(skip)]
     pub explicit_input: bool,
+    #[serde(default)]
+    pub not_patterns: Vec<String>,
+    #[serde(default)]
+    pub all_match: bool,
 }
 
 impl QuerySet {
@@ -515,6 +519,10 @@ pub struct SearchResultWithSnippets<Snippet> {
     pub results: Vec<SearchHitWithSnippets<Snippet>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub patterns: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub all_match: bool,
 }
 
 #[cfg(test)]

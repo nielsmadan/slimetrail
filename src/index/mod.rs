@@ -12,7 +12,7 @@ mod store;
 pub(crate) use live::Live;
 pub use schema::{DATABASE, VERSION};
 pub use store::Document;
-pub(crate) use store::Prefilter;
+pub(crate) use store::{CandidateTerms, Prefilter};
 
 use crate::{
     Agent, Context, Coverage, Diagnostic, Envelope, IndexStats, Observer, RefreshEvent,

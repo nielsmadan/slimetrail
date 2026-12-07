@@ -11,7 +11,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params, types::ValueRef};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    ops::RangeInclusive,
+    ops::{ControlFlow, RangeInclusive},
     sync::LazyLock,
 };
 
@@ -113,6 +113,7 @@ static NUL_CANDIDATE_SQL: LazyLock<String> = LazyLock::new(|| {
 const COMMON_FTS_MATCHES: usize = 8192;
 const DIRECT_SCAN_DOCUMENTS: i64 = 512;
 const DIRECT_SCAN_BYTES: i64 = 1024 * 1024;
+const DIRECT_NEGATIVE_SESSIONS: usize = 16;
 
 static SESSION_SIZE_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
@@ -136,6 +137,14 @@ static SESSION_IDS_SQL: LazyLock<String> = LazyLock::new(|| {
 pub(crate) enum Prefilter {
     All,
     Candidates(BTreeMap<SessionKey, Vec<i64>>),
+    ScanCandidates(BTreeSet<SessionKey>),
+}
+
+#[derive(Default)]
+pub(crate) struct CandidateTerms<'a> {
+    pub(crate) positive: &'a [&'a str],
+    pub(crate) negative: &'a [&'a str],
+    pub(crate) live: &'a [SessionKey],
 }
 
 #[derive(Clone, Copy)]
@@ -149,6 +158,7 @@ impl Prefilter {
         match self {
             Self::All => Some(Documents::All),
             Self::Candidates(found) => found.get(key).map(|ids| Documents::Only(ids)),
+            Self::ScanCandidates(found) => found.contains(key).then_some(Documents::All),
         }
     }
 }
@@ -942,7 +952,10 @@ impl IndexSession {
         kinds: &BTreeSet<Kind>,
     ) -> Result<Prefilter> {
         self.with_prefilter(
-            candidate_literal.as_slice(),
+            &CandidateTerms {
+                positive: candidate_literal.as_slice(),
+                ..CandidateTerms::default()
+            },
             keys,
             kinds,
             false,
@@ -952,13 +965,13 @@ impl IndexSession {
 
     pub(crate) fn with_prefilter<T>(
         &self,
-        candidate_literals: &[&str],
+        terms: &CandidateTerms<'_>,
         keys: &[SessionKey],
         kinds: &BTreeSet<Kind>,
         probe_recent: bool,
         run: impl FnOnce(bool, &mut dyn FnMut() -> Result<Prefilter>) -> Result<T>,
     ) -> Result<T> {
-        let Some(phrase) = candidate_expression(candidate_literals) else {
+        let Some(phrase) = candidate_expression(terms.positive) else {
             return run(false, &mut || Ok(Prefilter::All));
         };
         if keys.is_empty() {
@@ -992,17 +1005,81 @@ impl IndexSession {
             while let Some(row) = rows.next()? {
                 collect_candidate(row, &mut found)?;
             }
-            Ok(Prefilter::Candidates(std::mem::take(&mut found)))
+            self.include_negative_candidates(std::mem::take(&mut found), terms, &kinds)
         })
     }
 
-    pub(crate) fn session_documents(
+    fn include_negative_candidates(
+        &self,
+        mut found: BTreeMap<SessionKey, Vec<i64>>,
+        terms: &CandidateTerms<'_>,
+        kinds: &str,
+    ) -> Result<Prefilter> {
+        if terms.negative.is_empty() {
+            return Ok(Prefilter::Candidates(found));
+        }
+        for key in terms.live {
+            found.entry(key.clone()).or_default();
+        }
+        if found.is_empty() {
+            return Ok(Prefilter::Candidates(found));
+        }
+        let Some(phrase) = candidate_expression(terms.negative) else {
+            return Ok(Prefilter::ScanCandidates(found.into_keys().collect()));
+        };
+        let probe = found.len() <= DIRECT_NEGATIVE_SESSIONS;
+        let keys = encode(&found.keys().collect::<Vec<_>>())?;
+        let mut statement = self.connection.prepare_cached(if probe {
+            &RECENT_FTS_CANDIDATE_SQL
+        } else {
+            &FTS_CANDIDATE_SQL
+        })?;
+        let mut rows = statement.query(params![self.namespace, keys, kinds, phrase])?;
+        let mut seen = 0;
+        while let Some(row) = rows.next()? {
+            seen += 1;
+            if probe && seen == COMMON_FTS_MATCHES + 1 && self.small_negative_scope(&found)? {
+                return Ok(Prefilter::ScanCandidates(found.into_keys().collect()));
+            }
+            collect_candidate(row, &mut found)?;
+        }
+        for ids in found.values_mut() {
+            ids.sort_unstable();
+            ids.dedup();
+        }
+        Ok(Prefilter::Candidates(found))
+    }
+
+    fn small_negative_scope(&self, found: &BTreeMap<SessionKey, Vec<i64>>) -> Result<bool> {
+        for key in found.keys() {
+            if !self.small_search_session(key)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn session_documents(
         &self,
         key: &SessionKey,
         documents: Documents<'_>,
         kinds: &BTreeSet<Kind>,
         entry_filter: &EntryFilter,
         emit: &mut dyn FnMut(Document) -> Result<()>,
+    ) -> Result<()> {
+        self.session_documents_until(key, documents, kinds, entry_filter, &mut |doc| {
+            emit(doc)?;
+            Ok(ControlFlow::Continue(()))
+        })
+    }
+
+    pub(crate) fn session_documents_until(
+        &self,
+        key: &SessionKey,
+        documents: Documents<'_>,
+        kinds: &BTreeSet<Kind>,
+        entry_filter: &EntryFilter,
+        emit: &mut dyn FnMut(Document) -> Result<ControlFlow<()>>,
     ) -> Result<()> {
         self.ready(key.agent)?;
         let agent = key.agent.to_string();
@@ -1048,14 +1125,18 @@ impl IndexSession {
                 ));
             }
             text.drain(..start);
-            emit(Document {
+            if emit(Document {
                 role: role.map(str::to_owned),
                 session: key.clone(),
                 entry_index,
                 kind: kind.to_owned(),
                 text,
                 timestamp,
-            })?;
+            })?
+            .is_break()
+            {
+                break;
+            }
         }
         Ok(())
     }
@@ -1257,6 +1338,27 @@ mod tests {
         };
         assert_eq!(chosen.keys().collect::<Vec<_>>(), [&keys[0]]);
         assert!(matches!(candidates(&index, "ne", &keys), Prefilter::All));
+    }
+
+    #[test]
+    fn a_rare_negative_does_not_expand_a_small_candidate_session() {
+        let (_dir, index, keys) = fixture(10);
+        let prefilter = index
+            .with_prefilter(
+                &CandidateTerms {
+                    positive: &["needle"],
+                    negative: &["missing"],
+                    ..CandidateTerms::default()
+                },
+                &keys[..1],
+                &BTreeSet::new(),
+                false,
+                |_, build| build(),
+            )
+            .unwrap();
+        assert!(
+            matches!(prefilter.documents(&keys[0]), Some(Documents::Only(ids)) if ids.len() == 1)
+        );
     }
 
     fn session_fixture() -> (tempfile::TempDir, IndexSession, Vec<SessionKey>, String) {

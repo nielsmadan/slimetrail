@@ -2,6 +2,7 @@
 
 - [Match text](#match-text)
 - [Search for several patterns](#search-for-several-patterns)
+- [Require or exclude patterns](#require-or-exclude-patterns)
 - [Match whole words](#match-whole-words)
 - [Narrow the sessions searched](#narrow-the-sessions-searched)
 - [Filter matching entries](#filter-matching-entries)
@@ -74,6 +75,26 @@ case independently for each pattern. When more than one distinct pattern is give
 produce a zero-width match, even a boundary assertion such as `\b`. Up to 256 distinct patterns
 are accepted after removing exact duplicates. Large sets of case-insensitive patterns can make
 searches slower.
+
+## Require or exclude patterns
+
+`--all-match` requires every positive pattern somewhere in the same session. They need not
+be in the same entry. `--not PATTERN` excludes a session if that pattern occurs anywhere in
+its searchable text. Repeat `--not` to exclude on any of several patterns. Use at least one
+positive pattern. The 256-pattern limit covers positive and negative patterns together, with
+duplicates removed within each group.
+
+```sh
+slimetrail search -e 'timeout' -e 'retry' --all-match --not 'rollback'
+```
+
+Entry filters and compact coverage apply to negatives too. A negative in an entry ruled out by
+`--role`, `--kind` or the time bounds does not exclude the session. A negative in a native title
+can exclude it when no entry filter is active. If the search is incomplete, unreadable text
+might contain a negative that would have excluded a result.
+
+Scores, counts and snippets come from positive matches only. Two overlapping positives can
+both satisfy `--all-match` while counting as one match.
 
 ## Match whole words
 

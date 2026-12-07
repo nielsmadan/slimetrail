@@ -308,6 +308,79 @@ fn pattern_file_errors_keep_the_operand_and_escape_stderr() {
 }
 
 #[test]
+fn invalid_search_bounds_are_reported_before_opening_pattern_files() {
+    let fixture = Fixture::new();
+    let absent = fixture.root().join("absent.patterns");
+    for (args, expected) in [
+        (&["--max-results=0"][..], "max_results must be positive"),
+        (
+            &[
+                "--since=2026-10-25T00:00:00Z",
+                "--until=2026-10-24T00:00:00Z",
+            ],
+            "since must precede until",
+        ),
+    ] {
+        let args = [&["-f", absent.to_str().unwrap()][..], args].concat();
+        assert_eq!(
+            fixture.search(&args, 2)["diagnostics"][0]["message"],
+            format!("invalid argument: {expected}")
+        );
+    }
+}
+
+#[test]
+fn session_boolean_flags_echo_their_patterns_and_keep_case_independent() {
+    let fixture = Fixture::new();
+    fixture.write("TIMEOUT retry rollback -x");
+    let args = [
+        "-e",
+        "timeout",
+        "-e",
+        "retry",
+        "--all-match",
+        "--not",
+        "Rollback",
+    ];
+    let result = fixture.search(&args, 0);
+    assert_eq!(result["data"]["all_match"], true);
+    assert_eq!(result["data"]["not"], json!(["Rollback"]));
+    assert_eq!(result["data"]["results"][0]["matches"], 2);
+    assert_eq!(
+        fixture.search(&[&args[..], &["--not", "-x"]].concat(), 0)["data"]["results"],
+        json!([])
+    );
+    let invalid = fixture.search(&["-E", "timeout", "--not", "x*"], 2);
+    assert!(
+        invalid["diagnostics"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("pattern 2 can match empty text")
+    );
+}
+
+#[test]
+fn combined_pattern_budget_deduplicates_before_opening_inputs() {
+    let fixture = Fixture::new();
+    fixture.write("needle");
+    let absent = fixture.root().join("absent.patterns");
+    let terms: Vec<_> = (0..255).map(|id| format!("other{id}")).collect();
+    let mut args: Vec<_> = ["-e", "needle"]
+        .into_iter()
+        .chain(terms.iter().flat_map(|term| ["--not", term.as_str()]))
+        .chain(["--not", terms[0].as_str()])
+        .collect();
+    let result = fixture.search(&args, 0);
+    assert_eq!(result["data"]["not"], json!(terms));
+    assert_eq!(result["data"]["results"][0]["matches"], 1);
+    args.extend(["-e", "extra", "-f", absent.to_str().unwrap()]);
+    assert_eq!(
+        fixture.search(&args, 2)["diagnostics"][0]["message"],
+        "invalid argument: at most 256 distinct search patterns are supported"
+    );
+}
+
+#[test]
 fn search_complete_empty_partial_and_fatal_envelopes() {
     let fixture = Fixture::new();
     fixture.write("Unicode café 🐌 and a.b");
