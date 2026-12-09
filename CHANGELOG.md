@@ -3,6 +3,22 @@
 All notable user-facing changes to Slimetrail. While the project is on `0.x`, breaking changes may
 land in a minor release and are called out explicitly.
 
+## 0.3.0 - 2026-12-09
+
+### Features
+
+- Add session filters and time-based search sorts
+- Bring back opencode support
+- Pinpoint search matches in transcripts
+- Search for multiple patterns
+- Filter search by session patterns
+- Report uncapped search totals
+- Control search snippet highlighting
+
+### Fixes
+
+- Treat an index file that is mid-unlink as absent (#10)
+
 ## [0.2.0] - 2026-12-01
 
 ### Features
