@@ -3,6 +3,10 @@
 All notable user-facing changes to Slimetrail. While the project is on `0.x`, breaking changes may
 land in a minor release and are called out explicitly.
 
+## 0.3.1 - 2026-12-10
+
+No user-facing changes.
+
 ## 0.3.0 - 2026-12-09
 
 ### Features
