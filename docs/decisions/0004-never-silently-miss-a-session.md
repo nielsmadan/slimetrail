@@ -38,3 +38,5 @@ Rejected alternatives:
   a labelled stress case, not a tuning target.
 - Superseded in part by [0006](0006-search-reconciles-live-sources.md), which moved search from
   synchronous refresh to live source reconciliation with a background index update.
+- Narrowed for single-session reads by [0007](0007-tail-reads-without-the-index.md): `tail`'s
+  completeness covers the transcripts it reads.

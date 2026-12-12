@@ -1,8 +1,8 @@
 mod scan;
 mod titles;
 
-use super::value::tool_text;
 pub use super::value::{diagnostic, fingerprint, flatten, string};
+use super::{under_subagents, value::tool_text};
 use crate::{
     Agent, CachedSource, Context, Diagnostic, Discovery, DiscoveryCache, Entry, Error, Kind,
     ParsedSession, RawSession, Result, Searchable, Session, SessionKey, SourceState, Timestamp,
@@ -124,9 +124,8 @@ fn header_record(agent: Agent, path: &Path, header: &mut Header, record: &Value)
     match agent {
         Agent::Claude => {
             if let Some(id) = string(record, "sessionId") {
-                if path
-                    .parent()
-                    .is_some_and(|p| p.file_name().is_some_and(|n| n == "subagents"))
+                if claude_child(path)
+                    || (string(record, "agentId").is_some() && under_subagents(path))
                 {
                     header.id = string(record, "agentId")
                         .or_else(|| path.file_stem().map(|s| s.to_string_lossy().into_owned()));
@@ -175,9 +174,7 @@ fn header_record(agent: Agent, path: &Path, header: &mut Header, record: &Value)
             header.cwd = string(record, "cwd").map(PathBuf::from);
             header.automated = record["isSubagent"].as_bool().unwrap_or(false)
                 || record["automated"].as_bool().unwrap_or(false)
-                || path
-                    .components()
-                    .any(|part| part.as_os_str() == "subagents");
+                || under_subagents(path);
             return false;
         }
         _ => {}
@@ -185,16 +182,17 @@ fn header_record(agent: Agent, path: &Path, header: &mut Header, record: &Value)
     true
 }
 
+fn claude_child(path: &Path) -> bool {
+    path.parent()
+        .is_some_and(|p| p.file_name().is_some_and(|n| n == "subagents"))
+}
+
 fn header(agent: Agent, path: &Path, file: &File) -> Result<Header> {
     let mut header = Header::default();
     scan_file(path, file, false, &mut |_, record| {
         Ok(header_record(agent, path, &mut header, record))
     })?;
-    if agent == Agent::Claude
-        && path
-            .parent()
-            .is_some_and(|p| p.file_name().is_some_and(|n| n == "subagents"))
-    {
+    if agent == Agent::Claude && claude_child(path) {
         header.automated = true;
         header.parent = header.parent.or_else(|| {
             path.parent()?
@@ -411,14 +409,46 @@ impl FileReader {
     }
 
     pub fn discover(&self, ctx: &Context, previous: &DiscoveryCache) -> Result<Discovery> {
-        let root = match self.agent {
-            Agent::Claude => &ctx.roots.claude_projects,
-            Agent::Codex => &ctx.roots.codex_sessions,
-            Agent::Droid => &ctx.roots.droid_sessions,
-            Agent::Pi => &ctx.roots.pi_sessions,
-            _ => return Err(Error::InvalidArgument("not a JSONL agent".into())),
-        };
-        let (files, mut diagnostics) = self.enumerate(root);
+        let (files, diagnostics) = self.enumerate(self.root(ctx)?);
+        Ok(self.discover_in(files, diagnostics, previous))
+    }
+
+    pub fn locate(&self, ctx: &Context, key: &SessionKey) -> Result<Discovery> {
+        let previous = DiscoveryCache::default();
+        let (files, diagnostics) = self.enumerate(self.root(ctx)?);
+        let named = files
+            .iter()
+            .filter(|path| {
+                path.file_name()
+                    .is_some_and(|name| name.to_string_lossy().contains(key.id.as_str()))
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        if !named.is_empty() {
+            let found = self.discover_in(named, diagnostics.clone(), &previous);
+            if found.sessions.iter().any(|raw| raw.key == *key) {
+                return Ok(found);
+            }
+        }
+        Ok(self.discover_in(files, diagnostics, &previous))
+    }
+
+    fn root<'a>(&self, ctx: &'a Context) -> Result<&'a Path> {
+        match self.agent {
+            Agent::Claude => Ok(&ctx.roots.claude_projects),
+            Agent::Codex => Ok(&ctx.roots.codex_sessions),
+            Agent::Droid => Ok(&ctx.roots.droid_sessions),
+            Agent::Pi => Ok(&ctx.roots.pi_sessions),
+            _ => Err(Error::InvalidArgument("not a JSONL agent".into())),
+        }
+    }
+
+    fn discover_in(
+        &self,
+        files: Vec<PathBuf>,
+        mut diagnostics: Vec<Diagnostic>,
+        previous: &DiscoveryCache,
+    ) -> Discovery {
         let marks = self.names.as_ref().map(Names::marks);
         let mut chosen: BTreeMap<String, Candidate> = BTreeMap::new();
         for path in files {
@@ -440,7 +470,7 @@ impl FileReader {
         } else {
             BTreeSet::new()
         };
-        Ok(Discovery {
+        Discovery {
             sessions: chosen
                 .into_values()
                 .map(|candidate| candidate.raw)
@@ -448,7 +478,7 @@ impl FileReader {
             diagnostics,
             advisories: marks.map(|marks| marks.advisories).unwrap_or_default(),
             complete_agents,
-        })
+        }
     }
 
     fn others(&self, raw: &RawSession) -> Result<String> {

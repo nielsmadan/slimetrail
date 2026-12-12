@@ -776,7 +776,9 @@ fn help_selection_scope_and_environment_are_honored() {
     let help = fixture.run(&["--help"]);
     assert!(help.status.success());
     let text = String::from_utf8(help.stdout).unwrap();
-    for command in ["search", "read", "timeline", "index", "sessions", "entries"] {
+    for command in [
+        "search", "read", "timeline", "index", "sessions", "entries", "tail",
+    ] {
         let row = text
             .lines()
             .find(|line| line.trim_start().starts_with(&format!("{command} ")))

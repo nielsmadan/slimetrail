@@ -334,9 +334,9 @@ fn private_file(path: &Path, contents: &str) {
 }
 
 const OLDER: [&str; 3] = [
-    "index-v5.sqlite3",
-    "index-v5.sqlite3-wal",
-    "index-v5.sqlite3-shm",
+    "index-v6.sqlite3",
+    "index-v6.sqlite3-wal",
+    "index-v6.sqlite3-shm",
 ];
 
 fn older_present(ctx: &Context) -> Vec<bool> {
@@ -347,7 +347,7 @@ fn older_present(ctx: &Context) -> Vec<bool> {
 }
 
 #[test]
-fn v5_index_is_kept_until_v6_publishes_a_session() {
+fn v6_index_is_kept_until_v7_publishes_a_session() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = context(dir.path());
     let transcript = claude(&ctx, "one", "first text");

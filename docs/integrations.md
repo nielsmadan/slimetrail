@@ -19,6 +19,12 @@ relative to the named repositories. Recheck each consumer before migrating it.
 | time-reconstruct | loadout: `skills/time-reconstruct/scripts/reconstruct.py` | Session spans, obtained by importing the check-agent-logs script |
 | circus | ringleader's `rl --json` interface | Indirect session consumption through ringleader |
 
+An app that only needs recent context, such as the last turns of the session that made a request,
+can bundle the slimetrail binary and call `slimetrail tail <ref> --format json`. That command never
+creates the index; see [read the last entries](user/sessions.md#read-the-last-entries). The caller
+still has to establish which session to read: a ref guessed from a working directory can name the
+wrong conversation.
+
 Ringleader retains its registry, classification, token/cost accounting and all native-store
 mutations: rename, hide, archive, delete, companion-file moves, workspace relocation/rebinding,
 launch and fork. Slimetrail does not implement those capability protocols. GitHub binary releases

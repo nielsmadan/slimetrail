@@ -1,6 +1,6 @@
 use crate::{
     Agent, Context, Diagnostic, Error, Result, Session, Span, TimelineOptions, TimelineResult,
-    TimelineSession, Timestamp, api::accepts, index::IndexSession,
+    TimelineSession, Timestamp, api::accepts, index::IndexSession, sources::under_subagents,
 };
 use jiff::{Timestamp as Instant, tz::TimeZone};
 use std::{collections::BTreeMap, path::Path};
@@ -80,10 +80,7 @@ fn excluded_child(session: &Session) -> bool {
     matches!(
         session.key.agent,
         Agent::Claude | Agent::Cursor | Agent::Devin | Agent::Opencode
-    ) && (session.parent.is_some()
-        || Path::new(&session.source)
-            .components()
-            .any(|p| p.as_os_str() == "subagents"))
+    ) && (session.parent.is_some() || under_subagents(Path::new(&session.source)))
 }
 
 fn activity_spans(mut events: Vec<(Timestamp, bool)>, idle_ms: u64) -> Vec<Span> {

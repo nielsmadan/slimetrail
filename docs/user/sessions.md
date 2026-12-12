@@ -3,11 +3,13 @@
 - [Read a transcript](#read-a-transcript)
 - [Read an entry window](#read-an-entry-window)
 - [Stream entries](#stream-entries)
+- [Read the last entries](#read-the-last-entries)
 - [List sessions](#list-sessions)
 - [Summarize activity](#summarize-activity)
 
 Every session has a `ref` of the form `agent:id`, such as `codex:019a…`. Search results and
-`sessions` print it; `read` and `entries` take it. Devin subagent sessions use `devin:ID/AGENT`.
+`sessions` print it; `read`, `entries` and `tail` take it. Devin subagent sessions use
+`devin:ID/AGENT`.
 
 ## Read a transcript
 
@@ -74,6 +76,36 @@ slimetrail entries codex:SESSION_ID --format json
 text. It writes the entries first and the session metadata and completeness fields last, so a
 consumer must read to the end of the document and check the exit code. See [JSON
 output](json.md#entry).
+
+## Read the last entries
+
+```sh
+slimetrail tail codex:SESSION_ID
+slimetrail tail claude:SESSION_ID -n 20 --kind message,tool --format json
+```
+
+`tail` returns the last `-n` entries of one session (default 10), oldest first, in the same shape as
+`entries`. Each entry keeps its `index` from the whole session, so it can be passed to `read
+--around-entry`. `--kind` keeps only entries of those kinds before counting; text output prints
+each entry's text.
+
+`tail` never opens or creates the index, so it suits an app that bundles slimetrail just to show
+recent context: it reads the session from the agent's store on every call. It ignores `--index-dir`
+and every filter flag except `--kind`, and `--agent`, when given, must include the session's agent.
+For Claude, Codex, Droid and Pi it writes nothing. For Cursor, Devin and OpenCode it writes private
+copies of the databases it reads, in a per-user `slimetrail-tail-UID` directory under `TMPDIR` (or
+the system temporary directory). Each call removes its own copies, and the next call removes any
+left by a killed one. To find the session, `tail` checks only transcripts whose file name contains
+the session id, including archived copies; a live transcript still wins over an archived one. For
+Claude, Codex, Droid and Pi, when none of them is the session, `tail` reads the header of every
+transcript in the store, which can take seconds on a large Codex store; Cursor names every
+transcript after its session, so it never needs that. Devin and OpenCode look up the session in
+their database. A copy of a session saved under a file name without its id is not considered when a
+transcript named after the id exists.
+
+Because only those transcripts are read, a damaged transcript elsewhere in the store does not make
+the result incomplete. An unreadable store or a source that keeps changing while it is read returns
+`session: null` with exit 1; an id the complete store does not contain exits 2.
 
 ## List sessions
 

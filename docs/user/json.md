@@ -69,9 +69,11 @@ JSON output never prompts. `slimetrail index` is never limited; it waits up to a
 refresh, and that wait timing out is a fatal exit 2. Opening an index also fails with exit 2 if it
 cannot take the shared lifecycle lock within 5 s.
 
-For an exact `read` or `entries` ref that does not exist, a complete inventory produces a fatal
-not-found error. If the inventory is partial, `read` returns `data: null` and `entries` returns
-empty entries with `session: null`, both incomplete. A ref that was indexed earlier can still be
+For an exact `read`, `entries` or `tail` ref that does not exist, a complete inventory produces a
+fatal not-found error. If the inventory is partial, `read` returns `data: null`, and `entries` and
+`tail` return empty entries with `session: null`, all incomplete. `tail` takes its inventory only
+from the transcripts it reads to find the session; see [read the last
+entries](sessions.md#read-the-last-entries). A ref that was indexed earlier can still be
 returned while discovery is incomplete; if discovery finds a replacement at the same path, the old
 entries are excluded. On an incomplete window read, a missing, hidden or unrenderable target
 returns `data: null` with exit 1. A renderable target can return a partial page; unrenderable
@@ -122,6 +124,7 @@ Source freshness, which drives `--days`, is not a session field and differs from
 | `search` | `{query, agents: [Agent], sort: "score"\|"recent"\|"least-recent"\|"oldest"\|"first-match", count, results: [SearchHit]}` |
 | `read` | Session fields plus `{mode, body, offset, next_offset, total_chars, returned_chars, truncated}` |
 | `entries` | `{entries: [Entry], session: Session\|null}` |
+| `tail` | `{entries: [Entry], session: Session\|null}`; the last entries, oldest first, written once the read finishes |
 | `timeline` | `{sessions: [TimelineSession], daily_active_minutes: {"YYYY-MM-DD": number}}` |
 | `index` | `{discovered, reused, reparsed, removed, failed, elapsed_ms}`; `elapsed_ms` includes any coverage rebuild |
 

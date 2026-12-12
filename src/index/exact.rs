@@ -1,8 +1,8 @@
 use super::{IndexSession, lock, refresh, store};
 use crate::{
-    Context, Diagnostic, DiscoveryCache, Entry, Envelope, Error, RawSession, Result, Session,
-    SessionKey,
-    sources::{PrefixCheck, Resume, Source},
+    Context, Diagnostic, Discovery, DiscoveryCache, Entry, Envelope, Error, RawSession, Result,
+    Session, SessionKey,
+    sources::{ParsedSession, PrefixCheck, Resume, Source},
 };
 use std::{
     fs::File,
@@ -14,13 +14,13 @@ struct Staged {
     session: Session,
     diagnostics: Vec<Diagnostic>,
     prefix: u64,
-    tail: File,
+    entries: File,
 }
 
-struct ExactSource {
-    raw: Option<RawSession>,
+pub(super) struct ExactSource {
+    pub(super) raw: Option<RawSession>,
     indexed: Option<Session>,
-    diagnostics: Vec<Diagnostic>,
+    pub(super) diagnostics: Vec<Diagnostic>,
 }
 
 impl IndexSession {
@@ -31,9 +31,7 @@ impl IndexSession {
         emit: &mut dyn FnMut(Entry) -> Result<()>,
     ) -> Result<Envelope<Session>> {
         self.pin()?;
-        let reader = crate::sources::registry_in(&self.context, &self.staging.path)
-            .into_iter()
-            .find(|reader| reader.agent() == key.agent)
+        let reader = crate::sources::source_at(&self.context, Some(&self.staging.path), key.agent)
             .ok_or_else(|| Error::InvalidArgument("unknown session agent".into()))?;
         let cached = store::cache(&self.connection, &self.namespace, key.agent)?;
         let previous = &cached.discovery;
@@ -119,8 +117,8 @@ impl IndexSession {
                 })?;
             }
         }
-        let tail = serde_json::Deserializer::from_reader(BufReader::new(staged.tail));
-        for entry in tail.into_iter::<Entry>() {
+        let staged_entries = serde_json::Deserializer::from_reader(BufReader::new(staged.entries));
+        for entry in staged_entries.into_iter::<Entry>() {
             emit(entry?)?;
         }
         refresh::extend_diagnostics(&mut diagnostics, staged.diagnostics);
@@ -133,24 +131,17 @@ impl IndexSession {
         raw: &RawSession,
         bounds: Option<&RangeInclusive<u64>>,
     ) -> Result<Option<Staged>> {
-        let transcript = reader.transcript(raw);
-        let before = transcript.and_then(refresh::stat);
-        if transcript.is_some() && before.is_none() {
-            return Ok(None);
-        }
         // Keep entries private until parsing and the stability check both succeed.
         let file = tempfile::tempfile_in(&self.staging.path)
             .map_err(|error| lock::io(&self.staging.path, error))?;
-        let mut tail = BufWriter::new(file);
+        let mut writer = BufWriter::new(file);
         let prefix = raw.resume.as_ref().map_or(0, |resume| resume.state.entries);
-        let mut expected = prefix;
         let mut stage_failed = false;
-        let parsed = reader.parse(raw, &mut |entry| {
-            refresh::advance_entry(&mut expected, entry.index)?;
+        let parsed = parse_verified(reader, raw, prefix, &mut |entry| {
             if bounds.is_some_and(|bounds| !bounds.contains(&entry.index)) {
                 return Ok(());
             }
-            let write = serde_json::to_writer(&mut tail, &entry);
+            let write = serde_json::to_writer(&mut writer, &entry);
             stage_failed |= write.is_err();
             write.map_err(Error::from)
         });
@@ -159,37 +150,53 @@ impl IndexSession {
                 Error::InvalidArgument("source swallowed an entry staging failure".into())
             }));
         }
-        let Ok(mut parsed) = parsed else {
+        let Ok(Some(parsed)) = parsed else {
             return Ok(None);
         };
-        if parsed.session.key != raw.key
-            || parsed.session.source != raw.source
-            || transcript.zip(before).is_some_and(|(path, before)| {
-                !refresh::stable(&before, refresh::stat(path).as_ref())
-            })
-        {
-            return Ok(None);
-        }
-        if !parsed.complete && parsed.diagnostics.is_empty() {
-            parsed.diagnostics.push(refresh::diagnostic(
-                raw.key.agent,
-                Some(raw.source.clone()),
-                "partial_source",
-                "Source parsing was incomplete",
-            ));
-        }
-        let mut tail = tail
+        let mut entries = writer
             .into_inner()
             .map_err(|error| lock::io(&self.staging.path, error.into_error()))?;
-        tail.rewind()
+        entries
+            .rewind()
             .map_err(|error| lock::io(&self.staging.path, error))?;
         Ok(Some(Staged {
             session: parsed.session,
             diagnostics: parsed.diagnostics,
             prefix,
-            tail,
+            entries,
         }))
     }
+}
+
+pub(super) fn parse_verified(
+    reader: &dyn Source,
+    raw: &RawSession,
+    first: u64,
+    visit: &mut dyn FnMut(Entry) -> Result<()>,
+) -> Result<Option<ParsedSession>> {
+    let transcript = reader.transcript(raw);
+    let before = transcript.and_then(refresh::stat);
+    if transcript.is_some() && before.is_none() {
+        return Ok(None);
+    }
+    let mut expected = first;
+    let parsed = reader.parse(raw, &mut |entry| {
+        refresh::advance_entry(&mut expected, entry.index)?;
+        visit(entry)
+    });
+    let mut parsed = parsed?;
+    if parsed.session.key != raw.key
+        || parsed.session.source != raw.source
+        || transcript
+            .zip(before)
+            .is_some_and(|(path, before)| !refresh::stable(&before, refresh::stat(path).as_ref()))
+    {
+        return Ok(None);
+    }
+    if !parsed.complete && parsed.diagnostics.is_empty() {
+        parsed.diagnostics.push(partial(raw));
+    }
+    Ok(Some(parsed))
 }
 
 fn discover(
@@ -199,7 +206,15 @@ fn discover(
     previous: &DiscoveryCache,
     indexed: Option<Session>,
 ) -> ExactSource {
-    let Ok(discovery) = reader.discover(context, previous) else {
+    select(reader.discover(context, previous), key, indexed)
+}
+
+pub(super) fn select(
+    found: Result<Discovery>,
+    key: &SessionKey,
+    indexed: Option<Session>,
+) -> ExactSource {
+    let Ok(discovery) = found else {
         return ExactSource {
             raw: None,
             indexed,
@@ -249,16 +264,25 @@ fn discover(
     }
 }
 
-fn envelope(session: Option<Session>, diagnostics: Vec<Diagnostic>) -> Result<Envelope<Session>> {
-    if session.is_none() && diagnostics.is_empty() {
+pub(super) fn envelope<T>(data: Option<T>, diagnostics: Vec<Diagnostic>) -> Result<Envelope<T>> {
+    if data.is_none() && diagnostics.is_empty() {
         return Err(Error::InvalidArgument("session not found".into()));
     }
     Ok(Envelope {
         version: 1,
         incomplete: !diagnostics.is_empty(),
         diagnostics,
-        data: session,
+        data,
     })
+}
+
+fn partial(raw: &RawSession) -> Diagnostic {
+    refresh::diagnostic(
+        raw.key.agent,
+        Some(raw.source.clone()),
+        "partial_source",
+        "Source parsing was incomplete",
+    )
 }
 
 #[cfg(test)]
@@ -291,8 +315,8 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(staged.diagnostics[0].code, "malformed_records");
-        let tail = serde_json::Deserializer::from_reader(BufReader::new(staged.tail));
-        let entries = tail
+        let staged_entries = serde_json::Deserializer::from_reader(BufReader::new(staged.entries));
+        let entries = staged_entries
             .into_iter::<Entry>()
             .collect::<serde_json::Result<Vec<_>>>()
             .unwrap();

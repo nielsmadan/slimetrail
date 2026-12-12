@@ -2,7 +2,9 @@ use super::{
     Source,
     jsonl::{self, FileReader},
 };
-use crate::{Agent, Context, Discovery, DiscoveryCache, Entry, ParsedSession, RawSession, Result};
+use crate::{
+    Agent, Context, Discovery, DiscoveryCache, Entry, ParsedSession, RawSession, Result, SessionKey,
+};
 use std::path::Path;
 
 pub struct Claude(FileReader);
@@ -19,6 +21,9 @@ impl Source for Claude {
     }
     fn discover(&self, ctx: &Context, previous: &DiscoveryCache) -> Result<Discovery> {
         self.0.discover(ctx, previous)
+    }
+    fn locate(&self, ctx: &Context, key: &SessionKey) -> Result<Discovery> {
+        self.0.locate(ctx, key)
     }
     fn parse(
         &self,

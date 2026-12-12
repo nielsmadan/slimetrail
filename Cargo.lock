@@ -585,6 +585,7 @@ dependencies = [
  "regex-automata",
  "regex-syntax",
  "rusqlite",
+ "rustix",
  "ruzstd",
  "serde",
  "serde_json",

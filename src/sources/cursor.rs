@@ -73,6 +73,194 @@ impl Cursor {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Keep the ordered parsing states together"
+    )]
+    fn discover_where(
+        &self,
+        ctx: &Context,
+        previous: &DiscoveryCache,
+        keep: &dyn Fn(&Path) -> bool,
+    ) -> Discovery {
+        let mut diagnostics = Vec::new();
+        let mut files = Vec::new();
+        if walk(&ctx.roots.cursor_projects, &mut files).is_err() {
+            diagnostics.push(diagnostic(
+                Agent::Cursor,
+                &ctx.roots.cursor_projects,
+                "source_unavailable",
+                "Cursor transcripts could not be enumerated",
+            ));
+        }
+        let mut chats = Vec::new();
+        if walk(&ctx.roots.cursor_chats, &mut chats).is_err() {
+            diagnostics.push(diagnostic(
+                Agent::Cursor,
+                &ctx.roots.cursor_chats,
+                "metadata_unavailable",
+                "Cursor chat metadata could not be enumerated",
+            ));
+        }
+        let metadata: BTreeMap<_, _> = chats
+            .into_iter()
+            .filter(|p| p.file_name().is_some_and(|n| n == "meta.json"))
+            .filter_map(|p| {
+                Some((
+                    p.parent()?.file_name()?.to_string_lossy().into_owned(),
+                    p.clone(),
+                ))
+            })
+            .collect();
+        let mut archived = Vec::new();
+        if let Some(archive) = &self.archive
+            && !fs::symlink_metadata(archive)
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        {
+            if walk(archive, &mut archived).is_err() {
+                diagnostics.push(diagnostic(
+                    Agent::Cursor,
+                    archive,
+                    "source_unavailable",
+                    "Archive could not be enumerated",
+                ));
+            }
+            archived.retain(|p| {
+                p.extension().is_some_and(|e| e == "jsonl")
+                    && keep(p)
+                    && archived_transcript(p, previous)
+            });
+        }
+        let mut snapshots = BTreeMap::<PathBuf, (Fingerprint, Arc<PrivateSnapshot>)>::new();
+        let mut sessions = BTreeMap::<String, (bool, i128, RawSession)>::new();
+        let live = files
+            .into_iter()
+            .filter(|p| p.components().any(|c| c.as_os_str() == "agent-transcripts"));
+        for path in live.chain(archived).filter(|path| keep(path)) {
+            let archived = self.archived(&path);
+            if path.extension().is_some_and(|e| e == "txt") {
+                diagnostics.push(diagnostic(
+                    Agent::Cursor,
+                    &path,
+                    "unsupported_transcript",
+                    "Legacy Cursor text transcripts are unsupported",
+                ));
+                continue;
+            }
+            if path.extension().is_none_or(|e| e != "jsonl") {
+                continue;
+            }
+            let id = path
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            let (chat_root, own, owner) = match &self.archive {
+                Some(archive) if archived => {
+                    let own = path.with_extension("").join("meta.json");
+                    (archive, own.clone(), own)
+                }
+                _ => {
+                    let own = metadata
+                        .get(&id)
+                        .cloned()
+                        .unwrap_or_else(|| ctx.roots.cursor_chats.join(&id).join("meta.json"));
+                    let owner = parent(&path)
+                        .and_then(|id| metadata.get(&id).cloned())
+                        .unwrap_or_else(|| own.clone());
+                    (&ctx.roots.cursor_chats, own, owner)
+                }
+            };
+            let database = own.with_file_name("store.db");
+            let dependencies = CursorDependencies {
+                transcript: &path,
+                own_metadata: &own,
+                parent_metadata: &owner,
+                database: &database,
+            }
+            .paths();
+            let source = path.to_string_lossy().into_owned();
+            let result: Result<(i128, RawSession)> = (|| {
+                for companion in [&own, &owner] {
+                    validate_companion(chat_root, companion)?;
+                }
+                let signature = fingerprint(&dependencies)?;
+                let cached = previous
+                    .by_source
+                    .get(&source)
+                    .filter(|c| c.key.agent == Agent::Cursor && c.fingerprint == signature);
+                let snapshot = if database.exists() && cached.is_none() {
+                    Some(snapshot_for(
+                        &database,
+                        &mut snapshots,
+                        self.staging.as_deref(),
+                    )?)
+                } else {
+                    None
+                };
+                if fingerprint(&dependencies)? != signature {
+                    return Err(Error::InvalidArgument(
+                        "Cursor dependencies changed during discovery".into(),
+                    ));
+                }
+                let meta = fs::metadata(&path).map_err(|source| Error::Io {
+                    path: path.clone(),
+                    source,
+                })?;
+                Ok((
+                    i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec()),
+                    RawSession {
+                        key: SessionKey {
+                            agent: Agent::Cursor,
+                            id: id.clone(),
+                        },
+                        source,
+                        dependencies,
+                        fingerprint: signature,
+                        snapshot,
+                        resume: None,
+                    },
+                ))
+            })();
+            match result {
+                Ok((time, raw)) => {
+                    if !owner.exists() {
+                        diagnostics.push(diagnostic(
+                            Agent::Cursor,
+                            &path,
+                            "metadata_unavailable",
+                            "Cursor companion metadata is missing",
+                        ));
+                    }
+                    let rank = (!archived, time);
+                    if sessions.get(&id).is_none_or(|(old_live, old_time, old)| {
+                        rank > (*old_live, *old_time)
+                            || rank == (*old_live, *old_time) && raw.source < old.source
+                    }) {
+                        sessions.insert(id, (!archived, time, raw));
+                    }
+                }
+                Err(_) => diagnostics.push(diagnostic(
+                    Agent::Cursor,
+                    &path,
+                    "source_unavailable",
+                    "Cursor dependencies could not be read consistently",
+                )),
+            }
+        }
+        let complete_agents = if diagnostics.is_empty() {
+            BTreeSet::from([Agent::Cursor])
+        } else {
+            BTreeSet::new()
+        };
+        Discovery {
+            sessions: sessions.into_values().map(|(_, _, raw)| raw).collect(),
+            diagnostics,
+            complete_agents,
+            ..Discovery::default()
+        }
+    }
+
     fn archived(&self, path: &Path) -> bool {
         self.archive.as_ref().is_some_and(|a| path.starts_with(a))
     }
@@ -340,185 +528,17 @@ impl Source for Cursor {
         Agent::Cursor
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Keep the ordered parsing states together"
-    )]
     fn discover(&self, ctx: &Context, previous: &DiscoveryCache) -> Result<Discovery> {
-        let mut diagnostics = Vec::new();
-        let mut files = Vec::new();
-        if walk(&ctx.roots.cursor_projects, &mut files).is_err() {
-            diagnostics.push(diagnostic(
-                Agent::Cursor,
-                &ctx.roots.cursor_projects,
-                "source_unavailable",
-                "Cursor transcripts could not be enumerated",
-            ));
-        }
-        let mut chats = Vec::new();
-        if walk(&ctx.roots.cursor_chats, &mut chats).is_err() {
-            diagnostics.push(diagnostic(
-                Agent::Cursor,
-                &ctx.roots.cursor_chats,
-                "metadata_unavailable",
-                "Cursor chat metadata could not be enumerated",
-            ));
-        }
-        let metadata: BTreeMap<_, _> = chats
-            .into_iter()
-            .filter(|p| p.file_name().is_some_and(|n| n == "meta.json"))
-            .filter_map(|p| {
-                Some((
-                    p.parent()?.file_name()?.to_string_lossy().into_owned(),
-                    p.clone(),
-                ))
-            })
-            .collect();
-        let mut archived = Vec::new();
-        if let Some(archive) = &self.archive
-            && !fs::symlink_metadata(archive)
-                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-        {
-            if walk(archive, &mut archived).is_err() {
-                diagnostics.push(diagnostic(
-                    Agent::Cursor,
-                    archive,
-                    "source_unavailable",
-                    "Archive could not be enumerated",
-                ));
-            }
-            archived.retain(|p| {
-                p.extension().is_some_and(|e| e == "jsonl") && archived_transcript(p, previous)
-            });
-        }
-        let mut snapshots = BTreeMap::<PathBuf, (Fingerprint, Arc<PrivateSnapshot>)>::new();
-        let mut sessions = BTreeMap::<String, (bool, i128, RawSession)>::new();
-        let live = files
-            .into_iter()
-            .filter(|p| p.components().any(|c| c.as_os_str() == "agent-transcripts"));
-        for path in live.chain(archived) {
-            let archived = self.archived(&path);
-            if path.extension().is_some_and(|e| e == "txt") {
-                diagnostics.push(diagnostic(
-                    Agent::Cursor,
-                    &path,
-                    "unsupported_transcript",
-                    "Legacy Cursor text transcripts are unsupported",
-                ));
-                continue;
-            }
-            if path.extension().is_none_or(|e| e != "jsonl") {
-                continue;
-            }
-            let id = path
-                .file_stem()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned();
-            let (chat_root, own, owner) = match &self.archive {
-                Some(archive) if archived => {
-                    let own = path.with_extension("").join("meta.json");
-                    (archive, own.clone(), own)
-                }
-                _ => {
-                    let own = metadata
-                        .get(&id)
-                        .cloned()
-                        .unwrap_or_else(|| ctx.roots.cursor_chats.join(&id).join("meta.json"));
-                    let owner = parent(&path)
-                        .and_then(|id| metadata.get(&id).cloned())
-                        .unwrap_or_else(|| own.clone());
-                    (&ctx.roots.cursor_chats, own, owner)
-                }
-            };
-            let database = own.with_file_name("store.db");
-            let dependencies = CursorDependencies {
-                transcript: &path,
-                own_metadata: &own,
-                parent_metadata: &owner,
-                database: &database,
-            }
-            .paths();
-            let source = path.to_string_lossy().into_owned();
-            let result: Result<(i128, RawSession)> = (|| {
-                for companion in [&own, &owner] {
-                    validate_companion(chat_root, companion)?;
-                }
-                let signature = fingerprint(&dependencies)?;
-                let cached = previous
-                    .by_source
-                    .get(&source)
-                    .filter(|c| c.key.agent == Agent::Cursor && c.fingerprint == signature);
-                let snapshot = if database.exists() && cached.is_none() {
-                    Some(snapshot_for(
-                        &database,
-                        &mut snapshots,
-                        self.staging.as_deref(),
-                    )?)
-                } else {
-                    None
-                };
-                if fingerprint(&dependencies)? != signature {
-                    return Err(Error::InvalidArgument(
-                        "Cursor dependencies changed during discovery".into(),
-                    ));
-                }
-                let meta = fs::metadata(&path).map_err(|source| Error::Io {
-                    path: path.clone(),
-                    source,
-                })?;
-                Ok((
-                    i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec()),
-                    RawSession {
-                        key: SessionKey {
-                            agent: Agent::Cursor,
-                            id: id.clone(),
-                        },
-                        source,
-                        dependencies,
-                        fingerprint: signature,
-                        snapshot,
-                        resume: None,
-                    },
-                ))
-            })();
-            match result {
-                Ok((time, raw)) => {
-                    if !owner.exists() {
-                        diagnostics.push(diagnostic(
-                            Agent::Cursor,
-                            &path,
-                            "metadata_unavailable",
-                            "Cursor companion metadata is missing",
-                        ));
-                    }
-                    let rank = (!archived, time);
-                    if sessions.get(&id).is_none_or(|(old_live, old_time, old)| {
-                        rank > (*old_live, *old_time)
-                            || rank == (*old_live, *old_time) && raw.source < old.source
-                    }) {
-                        sessions.insert(id, (!archived, time, raw));
-                    }
-                }
-                Err(_) => diagnostics.push(diagnostic(
-                    Agent::Cursor,
-                    &path,
-                    "source_unavailable",
-                    "Cursor dependencies could not be read consistently",
-                )),
-            }
-        }
-        let complete_agents = if diagnostics.is_empty() {
-            BTreeSet::from([Agent::Cursor])
-        } else {
-            BTreeSet::new()
-        };
-        Ok(Discovery {
-            sessions: sessions.into_values().map(|(_, _, raw)| raw).collect(),
-            diagnostics,
-            complete_agents,
-            ..Discovery::default()
-        })
+        Ok(self.discover_where(ctx, previous, &|_| true))
+    }
+
+    fn locate(&self, ctx: &Context, key: &SessionKey) -> Result<Discovery> {
+        Ok(
+            self.discover_where(ctx, &DiscoveryCache::default(), &|path| {
+                path.file_stem()
+                    .is_some_and(|stem| stem.to_string_lossy() == key.id)
+            }),
+        )
     }
 
     #[expect(

@@ -217,6 +217,77 @@ fn claude_child_identity_parent_and_automation_are_retained() {
 }
 
 #[test]
+fn locate_reads_only_files_named_after_the_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    for id in ["main", "other"] {
+        write(
+            &ctx.roots
+                .claude_projects
+                .join(format!("project/{id}.jsonl")),
+            &format!("{{\"type\":\"user\",\"sessionId\":\"{id}\",\"message\":\"Hi\"}}\n"),
+        );
+    }
+    let source = source_for(&ctx, Agent::Claude).unwrap();
+    let key = SessionKey {
+        agent: Agent::Claude,
+        id: "main".into(),
+    };
+
+    let found = source.locate(&ctx, &key).unwrap();
+
+    let ids: Vec<_> = found
+        .sessions
+        .iter()
+        .map(|raw| raw.key.id.as_str())
+        .collect();
+    assert_eq!(ids, ["main"]);
+}
+
+#[test]
+fn claude_workflow_agents_are_children_of_their_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    write(
+        &ctx.roots.claude_projects.join("project/parent.jsonl"),
+        "{\"type\":\"user\",\"sessionId\":\"parent\",\"message\":\"Main\"}\n",
+    );
+    write(
+        &ctx.roots
+            .claude_projects
+            .join("project/parent/subagents/workflows/wf_1/agent-worker.jsonl"),
+        "{\"type\":\"user\",\"sessionId\":\"parent\",\"agentId\":\"worker\",\"message\":\"Step\"}\n",
+    );
+    let source = source_for(&ctx, Agent::Claude).unwrap();
+    let d = discover(source.as_ref(), &ctx);
+    let sessions: Vec<_> = d
+        .sessions
+        .iter()
+        .map(|raw| {
+            let (p, e) = parse(source.as_ref(), raw);
+            (
+                p.session.key.id,
+                p.session.parent.map(|parent| parent.id),
+                e[0].text.clone(),
+                e[0].automated,
+            )
+        })
+        .collect();
+    assert_eq!(
+        sessions,
+        [
+            ("parent".to_string(), None, "Main".to_string(), false),
+            (
+                "worker".to_string(),
+                Some("parent".to_string()),
+                "Step".to_string(),
+                true
+            ),
+        ]
+    );
+}
+
+#[test]
 fn archive_duplicates_prefer_live_then_newest_then_path() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = context(dir.path());

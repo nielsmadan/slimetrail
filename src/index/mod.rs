@@ -8,11 +8,13 @@ mod schema;
 #[doc(hidden)]
 pub mod search_refresh;
 mod store;
+mod tail;
 
 pub(crate) use live::Live;
 pub use schema::{DATABASE, VERSION};
 pub use store::Document;
 pub(crate) use store::{CandidateTerms, Prefilter};
+pub(crate) use tail::tail;
 
 use crate::{
     Agent, Context, Coverage, Diagnostic, Envelope, IndexStats, Observer, RefreshEvent,

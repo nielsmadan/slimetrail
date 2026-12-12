@@ -1,7 +1,8 @@
 use crate::{
     Agent, Archived, Context, Diagnostic, Entry, Envelope, Error, Filter, IndexStats, ReadOptions,
     ReadPage, RefreshOptions, Result, Scope, SearchHit, SearchHitWithSnippets, SearchOptions,
-    SearchResult, SearchResultWithSnippets, Session, SessionKey, TimelineOptions, TimelineResult,
+    SearchResult, SearchResultWithSnippets, Session, SessionKey, TailOptions, TailResult,
+    TimelineOptions, TimelineResult,
     index::{
         COVERAGE_REBUILD_PENDING, IndexSession, REFRESH_IN_PROGRESS, Refreshed,
         estimate::INDEX_REQUIRED,
@@ -78,6 +79,14 @@ fn entries_in(
         index.visit_entries_in(key, bounds, emit)?;
     }
     Ok(with_data(status, session))
+}
+
+pub fn tail(
+    ctx: &Context,
+    key: &SessionKey,
+    options: &TailOptions,
+) -> Result<Envelope<TailResult>> {
+    crate::index::tail(ctx, key, options)
 }
 
 /// Query mode reads live changes and ignores the refresh build and writer-wait limits. Full mode refreshes synchronously.

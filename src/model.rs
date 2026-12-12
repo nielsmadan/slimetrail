@@ -201,6 +201,8 @@ pub struct Context {
     pub coverage: Coverage,
     #[serde(default)]
     pub coverage_explicit: bool,
+    #[serde(default)]
+    pub scratch_dir: Option<PathBuf>,
 }
 impl Context {
     pub fn new(
@@ -218,6 +220,7 @@ impl Context {
             time_zone,
             coverage: Coverage::default(),
             coverage_explicit: false,
+            scratch_dir: None,
         }
     }
     #[must_use]
@@ -225,6 +228,13 @@ impl Context {
         Self {
             coverage,
             coverage_explicit: explicit,
+            ..self
+        }
+    }
+    #[must_use]
+    pub fn with_scratch_dir(self, scratch_dir: PathBuf) -> Self {
+        Self {
+            scratch_dir: Some(scratch_dir),
             ..self
         }
     }
@@ -492,6 +502,16 @@ pub struct ReadPage {
     pub total_chars: usize,
     pub returned_chars: usize,
     pub truncated: bool,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TailOptions {
+    pub max_entries: usize,
+    pub kinds: BTreeSet<Kind>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TailResult {
+    pub session: Session,
+    pub entries: Vec<Entry>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TimelineOptions {

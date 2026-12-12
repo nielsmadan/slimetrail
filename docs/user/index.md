@@ -14,8 +14,8 @@ normalized sessions, which it can always rebuild from the stores.
 ## Where the index lives
 
 The index directory is `$XDG_DATA_HOME/slimetrail`, falling back to `~/.local/share/slimetrail`;
-`--index-dir PATH` overrides it. The current index file is `index-v6.sqlite3`, kept in WAL mode with
-`index-v6.sqlite3-wal` and `index-v6.sqlite3-shm` beside it.
+`--index-dir PATH` overrides it. The current index file is `index-v7.sqlite3`, kept in WAL mode with
+`index-v7.sqlite3-wal` and `index-v7.sqlite3-shm` beside it.
 
 The index contains transcript text, so treat it as sensitive. Its directory must be mode 0700 and
 its files mode 0600. Slimetrail refuses an existing destination with looser permissions, a symlinked
@@ -116,10 +116,11 @@ scratch, subject to the same limits.
 
 ## Upgrades and disk space
 
-Version 6 rebuilds the index because adding the OpenCode store changes the store roots. Search can
-scan the stores while the v6 index builds. An older index stays on disk until v6 holds at least one
-published session and a later run can take the exclusive lifecycle lock to remove it, so for a
-while both can take space. Newer index versions are never removed.
+Version 7 rebuilds the index because Claude Code workflow agents are now read as child sessions
+instead of as their parent session. Search can scan the stores while the v7 index builds. An older
+index stays on disk until v7 holds at least one published session and a later run can take the
+exclusive lifecycle lock to remove it, so for a while both can take space. Newer index versions are
+never removed.
 
 The index holds the original entry text plus search postings. On one large history it was 0.09–1.45
 × the size of each agent's sessions in compact coverage and 0.09–3.15 × in full; check free space

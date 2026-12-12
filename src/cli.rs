@@ -9,14 +9,14 @@ use slimetrail::{
     Admission, Agent, Archived, BuildPolicy, CaseMode, Context, Coverage, Diagnostic, Entry,
     EntryFilter, EntryWindow, Envelope, Error, Filter, JobEstimate, Kind, Observer, QuerySet,
     ReadMode, ReadOptions, ReadPage, RefreshOptions, Result, Scope, SearchMode, SearchOptions,
-    Session, SessionKey, Sort, TimelineOptions,
+    Session, SessionKey, Sort, TailOptions, TailResult, TimelineOptions,
     api::{search_for_display, validate_search_limits},
     config,
     dto::{
         EntryDto, ReadDataDto, SearchDataDto, SearchHitDtoWithSnippets, SessionDto,
         SessionsDataDto, TimelineDataDto,
     },
-    entries, read, refresh, resolve_roots, search, sessions, timeline,
+    entries, read, refresh, resolve_roots, search, sessions, tail, timeline,
 };
 use std::{
     borrow::Cow,
@@ -386,6 +386,19 @@ enum Command {
     Sessions,
     #[command(about = "Stream entries from a session")]
     Entries { session: SessionKey },
+    #[command(about = "Show a session's last entries")]
+    Tail {
+        session: SessionKey,
+        #[arg(
+            short = 'n',
+            long = "entries",
+            value_name = "N",
+            default_value_t = 10,
+            value_parser = positive_usize,
+            help = "Maximum number of entries to return"
+        )]
+        max_entries: usize,
+    },
 }
 
 fn positive_usize(value: &str) -> std::result::Result<usize, String> {
@@ -646,6 +659,38 @@ fn execute(
                 entries(&ctx, session, &refreshing, emit)
             })
         }
+        Command::Tail {
+            session,
+            max_entries,
+        } => {
+            validate_key(session, &filter.agents)?;
+            let options = TailOptions {
+                max_entries: *max_entries,
+                kinds: filter.kinds,
+            };
+            write_entries(out, is_json, |emit| {
+                let Envelope {
+                    version,
+                    incomplete,
+                    diagnostics,
+                    data,
+                } = tail(&ctx, session, &options)?;
+                let session = data
+                    .map(|TailResult { session, entries }| {
+                        entries
+                            .into_iter()
+                            .try_for_each(&mut *emit)
+                            .map(|()| session)
+                    })
+                    .transpose()?;
+                Ok(Envelope {
+                    version,
+                    incomplete,
+                    diagnostics,
+                    data: session,
+                })
+            })
+        }
     }
 }
 
@@ -694,7 +739,16 @@ fn context(
         Timestamp::now().as_millisecond(),
         time_zone,
     )
-    .with_coverage(config.coverage, config.explicit))
+    .with_coverage(config.coverage, config.explicit)
+    .with_scratch_dir(
+        env.get("TMPDIR")
+            .filter(|s| !s.is_empty())
+            .map_or_else(std::env::temp_dir, PathBuf::from)
+            .join(format!(
+                "slimetrail-tail-{}",
+                rustix::process::geteuid().as_raw()
+            )),
+    ))
 }
 
 fn refresh_options(

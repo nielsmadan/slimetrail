@@ -91,7 +91,7 @@ working directory and highlighted snippets. `-l` prints only the refs, one per l
 
 ## Read, list and summarize
 
-Use a returned `ref` (`agent:id`) to read the session or stream its entries:
+Use a returned `ref` (`agent:id`) to read the session, stream its entries or show its last ones:
 
 ```sh
 ref=$(slimetrail search -l 'flaky test' --scope all | head -n 1)
@@ -99,6 +99,7 @@ slimetrail read "$ref" --mode log
 slimetrail read codex:SESSION_ID --around-entry 42
 slimetrail read codex:SESSION_ID --max-chars 4000 --offset 4000 --format json
 slimetrail entries codex:SESSION_ID --format json
+slimetrail tail claude:SESSION_ID -n 20 --format json
 slimetrail sessions --scope all
 slimetrail timeline --days 7 --time-zone Europe/Berlin
 ```
@@ -106,8 +107,9 @@ slimetrail timeline --days 7 --time-zone Europe/Berlin
 Without a window, `read` shows messages by default. `--mode full` adds metadata and reasoning, and
 `--mode log` adds tool calls and output. To jump to a search match labelled `[entry 42]`, pass its
 ref and `--around-entry 42`. The window includes up to two neighbors on either side and uses log
-mode by default. `timeline` groups activity into spans and daily active minutes. See [reading and
-listing sessions](docs/user/sessions.md).
+mode by default. `tail` returns a session's last entries without opening or creating the index.
+`timeline` groups activity into spans and daily active minutes. See [reading and listing
+sessions](docs/user/sessions.md).
 
 ## The index
 

@@ -2,6 +2,7 @@
 
 - [Decisions](#decisions)
 - [Refresh and query lifecycle](#refresh-and-query-lifecycle)
+- [Reading without the index](#reading-without-the-index)
 - [Append mode](#append-mode)
 - [Generations and visibility](#generations-and-visibility)
 - [Index storage and search](#index-storage-and-search)
@@ -33,8 +34,9 @@ The choices behind this design are recorded as decisions: [a Rust CLI with a ver
 contract](decisions/0002-rust-cli-with-versioned-json.md), [a disposable incremental
 index](decisions/0003-disposable-incremental-index.md), [never silently missing a
 session](decisions/0004-never-silently-miss-a-session.md), [private database
-snapshots](decisions/0005-never-open-agent-databases-through-sqlite.md) and [live source
-reconciliation in search](decisions/0006-search-reconciles-live-sources.md).
+snapshots](decisions/0005-never-open-agent-databases-through-sqlite.md), [live source
+reconciliation in search](decisions/0006-search-reconciles-live-sources.md) and [reading a
+session's last entries without the index](decisions/0007-tail-reads-without-the-index.md).
 
 ## Refresh and query lifecycle
 
@@ -166,6 +168,26 @@ discovery-time fingerprint, so the next refresh picks up the rest. Stable malfor
 publish their good entries with persistent diagnostics. Failed old rows are retained for recovery
 but excluded from current query results.
 
+## Reading without the index
+
+`slimetrail tail` (`api::tail`, in `src/index/tail.rs`) never opens an `IndexSession`, so it creates
+no index directory or lock ([0007](decisions/0007-tail-reads-without-the-index.md)). It shares
+`select` and `parse_verified` with exact reads in `src/index/exact.rs`: the same duplicate and
+completeness diagnostics, transcript stat check, identity check and contiguous entry indexes. It
+asks the reader to `Source::locate` the session. The default is a full `discover` with an empty
+cache. The JSONL readers walk the same roots and archives once but read only the headers of files
+whose name contains the id; if none of them is the session, they read every header. Cursor keeps
+only the transcript named after the id, since its id is the file stem. Inventory completeness
+therefore covers only the files read, and duplicate resolution (live, then newer, then path) runs
+among them. The session is parsed from its start, since entry indexes are positions in the whole
+session, keeping only the last N entries of the selected kinds in memory. An unstable parse is
+retried once; a second one returns `source_unavailable` without data. Only Cursor, Devin and
+OpenCode get staging: a `proc-*` directory with an `owner.lock`, like an index session's, under
+`Context::scratch_dir`, which the CLI sets to `slimetrail-tail-<euid>` under `TMPDIR`. Each such
+call sweeps the directories of dead processes there, so database copies from a killed `tail` are
+removed by the next one. The sweep removes any dead `proc-*` directory it finds, so the scratch
+directory must belong to slimetrail alone.
+
 ## Append mode
 
 Append mode applies to uncompressed Claude, Codex, Droid and Pi transcripts, whose shared JSONL
@@ -222,7 +244,7 @@ Source modules receive cache metadata and never open the index.
 
 ## Index storage and search
 
-The current file is `index-v6.sqlite3`, created with `auto_vacuum=INCREMENTAL` before any table and
+The current file is `index-v7.sqlite3`, created with `auto_vacuum=INCREMENTAL` before any table and
 kept in WAL mode, so the `-wal` and `-shm` sidecars sit beside it. Every connection uses
 `synchronous=NORMAL` (corruption-safe in WAL, and the index is disposable), `foreign_keys=ON`,
 `secure_delete=FAST`, a 64 MiB `journal_size_limit` and a 30 s busy timeout. `secure_delete=FAST`
@@ -230,13 +252,14 @@ zeroes deleted content on the b-tree pages it occupied when that costs no extra 
 refresh that writes ends with `PRAGMA incremental_vacuum`, which removes free pages from the file,
 so deleted transcript text does not linger in the database file's free pages. Schema, parser and
 search normalization changes can require a new index version. The index version is independent of
-JSON protocol version 1. Version 6 rebuilds the cache because the OpenCode roots change every
-namespace. A coverage rebuild decodes persisted session metadata to recreate title documents.
+JSON protocol version 1. Version 7 rebuilds the cache because Claude Code workflow agents change
+from duplicates of their parent session into child sessions. A coverage rebuild decodes persisted
+session metadata to recreate title documents.
 
 Within a version, `PRAGMA application_id` marks the table layout. An index with the current version
 and an older layout is deleted at open and rebuilt once the process acquires the exclusive lifecycle
 lock. Commands fail with exit 2 if that layout is still present when they try to read it. The
-non-versioned `lifecycle.lock` covers all versions. Slimetrail keeps an older index until v6 holds a
+non-versioned `lifecycle.lock` covers all versions. Slimetrail keeps an older index until v7 holds a
 visible published session and a later open acquires the exclusive lock. Pruning removes only exact
 recognized older index filenames, with sidecars removed before their database. Newer versions are
 preserved.
@@ -390,14 +413,15 @@ path's and the retained handles' identities and timestamps with the captured one
 replacement made before or during the copy. Length mismatches, replacements or churn reject the
 attempt; it retries once. Source SHM contents are never copied.
 
-Accepted copies live in fresh 0700 directories under the session's own staging directory, with 0600
-files. `fs::copy` carries the source's mode across, so each copy is set to 0600 immediately; the
-0700 directory protects it in between. SQLite opens only the private copy read-write for WAL
-recovery, then enables `query_only`; its locks and sidecars stay private. Shared snapshot handles
-let all changed sessions from one backing database use the same accepted copy. A snapshot disappears
-when the last discovery or session holding it is dropped: right after the build gate for agents not
-ingested next (see refresh above), otherwise after the agent's ingest. Startup removes only
-abandoned staging in that index's staging directory (see above), never global temporary directories.
+Accepted copies live in fresh 0700 directories under the session's own staging directory (for
+`tail`, its scratch directory), with 0600 files. `fs::copy` carries the source's mode across, so
+each copy is set to 0600 immediately; the 0700 directory protects it in between. SQLite opens only
+the private copy read-write for WAL recovery, then enables `query_only`; its locks and sidecars stay
+private. Shared snapshot handles let all changed sessions from one backing database use the same
+accepted copy. A snapshot disappears when the last discovery or session holding it is dropped: right
+after the build gate for agents not ingested next (see refresh above), otherwise after the agent's
+ingest. Startup removes only abandoned staging in that index's staging directory (see above), and
+`tail` only in its own `slimetrail-tail-<euid>` directory, never other temporary directories.
 
 Clean rollback-mode databases are supported; a nonempty rollback journal is rejected rather than
 attempting potentially unsafe recovery, including recovery involving original master-journal paths.
@@ -433,9 +457,11 @@ part rows it reads. `slimetrail index` recomputes that hash for sessions it woul
 
 The index contains private session data and possibly secrets. Index directories must be 0700 and
 files, locks and journals 0600. Existing insecure, symlink or multiply linked index files are
-rejected. Canonicalized paths reject source/index overlap in either direction. Discovery avoids
-recursive symlink traversal into unrelated stores. Core diagnostics omit entry text, but ordinary
-query output intentionally includes transcript data and identifiers.
+rejected. `tail`'s scratch directory holds database copies under the same 0700 and 0600 rules; it
+sits under `TMPDIR`, which on Linux may be a shared `/tmp` outside an encrypted home. Canonicalized
+paths reject source/index overlap in either direction. Discovery avoids recursive symlink traversal
+into unrelated stores. Core diagnostics omit entry text, but ordinary query output intentionally
+includes transcript data and identifiers.
 
 Tests use synthetic fixtures. The opt-in real benchmark uses a separate private repo-local index,
 emits only aggregate metrics, discards search stdout, sanitizes stderr and removes its entire owned

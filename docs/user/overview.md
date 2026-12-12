@@ -7,6 +7,6 @@ guide for the details:
 | --- | --- |
 | Install slimetrail, pick agents, and point it at nonstandard session stores | [Getting started](getting-started.md) |
 | Write a query, narrow the results, and read the output | [Searching](searching.md) |
-| Read a transcript, stream its entries, list sessions, or summarize time spent | [Reading and listing sessions](sessions.md) |
+| Read a transcript, stream all its entries or just the last few, list sessions, or summarize time spent | [Reading and listing sessions](sessions.md) |
 | Build the index, choose search coverage, and understand refreshes | [The index and configuration](index.md) |
 | Parse results from a script and handle partial coverage | [JSON output](json.md) |

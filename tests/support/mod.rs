@@ -163,6 +163,7 @@ impl ContextBuilder {
             "UTC".into(),
         )
         .with_coverage(self.coverage, false)
+        .with_scratch_dir(self.base.join("scratch"))
     }
 }
 

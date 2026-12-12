@@ -12,7 +12,7 @@ pub(crate) mod value;
 
 pub use state::*;
 
-use crate::{Agent, Context, Entry, Result};
+use crate::{Agent, Context, Entry, Result, SessionKey};
 use std::path::Path;
 
 pub(crate) fn derive_title(
@@ -34,9 +34,17 @@ pub(crate) fn derive_title(
     }
 }
 
+pub(crate) fn under_subagents(path: &Path) -> bool {
+    path.components()
+        .any(|part| part.as_os_str() == "subagents")
+}
+
 pub trait Source {
     fn agent(&self) -> Agent;
     fn discover(&self, ctx: &Context, previous: &DiscoveryCache) -> Result<Discovery>;
+    fn locate(&self, ctx: &Context, _key: &SessionKey) -> Result<Discovery> {
+        self.discover(ctx, &DiscoveryCache::default())
+    }
     fn parse(
         &self,
         raw: &RawSession,
@@ -55,7 +63,22 @@ pub fn registry(ctx: &Context) -> Vec<Box<dyn Source>> {
 }
 
 pub fn source_for(ctx: &Context, agent: Agent) -> Option<Box<dyn Source>> {
-    registry(ctx)
+    source_at(ctx, None, agent)
+}
+
+pub(crate) const fn reads_databases(agent: Agent) -> bool {
+    match agent {
+        Agent::Cursor | Agent::Devin | Agent::Opencode => true,
+        Agent::Claude | Agent::Codex | Agent::Droid | Agent::Pi => false,
+    }
+}
+
+pub(crate) fn source_at(
+    ctx: &Context,
+    staging: Option<&Path>,
+    agent: Agent,
+) -> Option<Box<dyn Source>> {
+    registry_at(ctx, staging)
         .into_iter()
         .find(|source| source.agent() == agent)
 }
