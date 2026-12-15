@@ -25,8 +25,16 @@ jobs:
             echo "Configure the required CI check ruleset before enabling auto-merge." >&2
             exit 1
           fi
+          if gh pr diff "$PR_URL" --name-only | grep -q '^\.github/workflows/'; then
+            echo "This update changes .github/workflows/, so it waits for a manual review."
+            exit 0
+          fi
+          if [ -n "$BOT_TOKEN" ]; then
+            GH_TOKEN="$BOT_TOKEN" gh pr review --approve "$PR_URL"
+          fi
           gh pr merge --auto --squash "$PR_URL"
         env:
           PR_URL: ${{ github.event.pull_request.html_url }}
           BASE_REF: ${{ github.event.pull_request.base.ref }}
+          BOT_TOKEN: ${{ secrets.QUANTUMCRAFTBOT_TOKEN }}
           GH_TOKEN: ${{ secrets.QUANTUMCRAFTBOT_TOKEN || github.token }}
