@@ -8,7 +8,7 @@ use crate::{
     ParsedSession, RawSession, Result, Searchable, Session, SessionKey, SourceState, Timestamp,
     TitleOrigin,
 };
-use scan::{appendable, leading, open_regular, recent, scan_file};
+use scan::{appendable, leading, recent, scan_file};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -20,6 +20,7 @@ use std::{
 use titles::Names;
 
 pub use scan::{Tally, records};
+pub(crate) use scan::{open_regular, positioned_records};
 pub use titles::drifted;
 #[cfg(test)]
 pub(crate) use titles::{FAILING_TITLE_READS, hashed};
@@ -403,6 +404,7 @@ impl FileReader {
                 source,
                 dependencies,
                 snapshot: None,
+                antigravity_metadata: None,
                 resume: None,
             },
         }))

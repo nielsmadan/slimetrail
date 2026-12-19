@@ -44,6 +44,32 @@ pub(crate) fn search_options(query: &str, filter: Filter) -> SearchOptions {
     }
 }
 
+pub(crate) fn antigravity_summary(ctx: &Context) -> Connection {
+    let root = &ctx.roots.antigravity_data;
+    fs::create_dir_all(root.join("conversations")).unwrap();
+    let store = Connection::open(root.join("conversation_summaries.db")).unwrap();
+    store
+        .execute_batch(include_str!("../fixtures/antigravity-summary-schema.sql"))
+        .unwrap();
+    store
+}
+
+pub(crate) fn antigravity_legacy(ctx: &Context, store: &Connection, id: &str, text: &str) {
+    let root = &ctx.roots.antigravity_data;
+    fs::write(
+        root.join("conversations").join(format!("{id}.pb")),
+        "synthetic legacy data",
+    )
+    .unwrap();
+    let logs = root.join("brain").join(id).join(".system_generated/logs");
+    fs::create_dir_all(&logs).unwrap();
+    fs::write(logs.join("transcript_full.jsonl"), json!({
+        "step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE",
+        "created_at":"2026-08-10T10:00:00Z","content":format!("<USER_REQUEST>{text}</USER_REQUEST>")
+    }).to_string() + "\n").unwrap();
+    store.execute("INSERT INTO conversation_summaries(conversation_id,title,step_count,last_modified_time,workspace_uris) VALUES(?, 'Antigravity title', 1, '2026-08-10 10:00:00+00:00', '[\"file:///fixture/project\"]')",[id]).unwrap();
+}
+
 pub(crate) fn opencode_store(ctx: &Context) -> Connection {
     let path = &ctx.roots.opencode_db;
     fs::create_dir_all(path.parent().unwrap()).unwrap();

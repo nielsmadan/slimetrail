@@ -9,6 +9,7 @@ pub type Timestamp = i64;
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize, PartialOrd, Ord, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum Agent {
+    Antigravity,
     Claude,
     Codex,
     Cursor,
@@ -118,6 +119,7 @@ impl Default for RefreshOptions<'_> {
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Roots {
+    pub antigravity_data: PathBuf,
     pub claude_projects: PathBuf,
     pub codex_sessions: PathBuf,
     pub codex_archived_sessions: PathBuf,
@@ -156,6 +158,7 @@ impl SourceRoot {
 impl Roots {
     pub(crate) fn source_roots(&self) -> Vec<SourceRoot> {
         let Self {
+            antigravity_data,
             claude_projects,
             codex_sessions,
             codex_archived_sessions,
@@ -170,6 +173,7 @@ impl Roots {
             archive,
         } = self.clone();
         let mut roots = vec![
+            SourceRoot::Directory(antigravity_data),
             SourceRoot::Directory(claude_projects),
             SourceRoot::Directory(codex_sessions),
             SourceRoot::Directory(codex_archived_sessions),

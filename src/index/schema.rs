@@ -8,8 +8,8 @@ use std::{
     time::Duration,
 };
 
-pub const VERSION: u32 = 7;
-pub const DATABASE: &str = "index-v7.sqlite3";
+pub const VERSION: u32 = 8;
+pub const DATABASE: &str = "index-v8.sqlite3";
 const LAYOUT: i32 = 2;
 const SIDECARS: [&str; 3] = ["-wal", "-shm", "-journal"];
 

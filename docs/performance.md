@@ -63,6 +63,9 @@ even when all sessions can be reused. The benchmark's warm OpenCode inventory st
 `slimetrail index`, so it includes content verification as well as per-session change-key
 aggregation. Cursor snapshots a chat database when a dependent chat needs refreshing and shares
 the snapshot within the refresh. Unchanged dependencies allow Cursor to skip snapshotting.
+Antigravity reads its shared summary database and workspace metadata once during discovery.
+Only changed conversations need individual database snapshots and transcript scans. The reader
+keeps transcript offsets in memory and loads records as their native steps are processed.
 
 A changed plain Claude, Codex, Droid or Pi transcript that only grew parses just its new tail. A
 query refresh first hashes at most 3 MiB of the already-indexed prefix (its first 1 MiB chunk and
@@ -106,7 +109,8 @@ output](user/json.md#partial-results)
 The default rates and ratios in `src/index/estimate.rs` come from the [2026-11-24 per-agent
 run](tests/search-performance/runs/2026-11-24-per-agent-real.md) and, for OpenCode, the [2026-12-02
 OpenCode 2.x run](tests/search-performance/runs/2026-12-02-opencode-per-agent-real.md), both on one
-Apple M1 Max. Rates range from 4,500 bytes/ms (Codex, full) to 238,000 bytes/ms
+Apple M1 Max. Antigravity initially uses Codex's conservative rates and index ratios. Rates range
+from 4,500 bytes/ms (Codex and Antigravity, full) to 238,000 bytes/ms
 (Cursor). After each agent's refresh, the index adds the bytes its successful source ingests parsed
 (excluding hashed prefixes, but the whole transcript when a rejected append resume fell back to a
 full parse) and the summed wall time of those ingests (parse and write, less the estimated prefix

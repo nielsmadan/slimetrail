@@ -20,6 +20,8 @@ pub fn resolve_roots(home: &Path, env: &BTreeMap<String, String>) -> Result<Root
         .unwrap_or_else(|| home.join(".cursor"));
     let opencode_data = xdg_data.join("opencode");
     Ok(Roots {
+        antigravity_data: value("ANTIGRAVITY_DATA_DIR")
+            .unwrap_or_else(|| home.join(".gemini/antigravity-cli")),
         claude_projects: value("SESSION_TRACKER_PROJECTS_DIR").unwrap_or_else(|| {
             value("CLAUDE_CONFIG_DIR")
                 .unwrap_or_else(|| home.join(".claude"))

@@ -1,3 +1,4 @@
+pub mod antigravity;
 pub mod claude;
 pub mod codex;
 pub mod cursor;
@@ -68,7 +69,7 @@ pub fn source_for(ctx: &Context, agent: Agent) -> Option<Box<dyn Source>> {
 
 pub(crate) const fn reads_databases(agent: Agent) -> bool {
     match agent {
-        Agent::Cursor | Agent::Devin | Agent::Opencode => true,
+        Agent::Antigravity | Agent::Cursor | Agent::Devin | Agent::Opencode => true,
         Agent::Claude | Agent::Codex | Agent::Droid | Agent::Pi => false,
     }
 }
@@ -88,6 +89,10 @@ pub(crate) fn registry_in(ctx: &Context, staging: &Path) -> Vec<Box<dyn Source>>
 }
 
 fn registry_at(ctx: &Context, staging: Option<&Path>) -> Vec<Box<dyn Source>> {
+    let antigravity = staging.map_or_else(
+        || antigravity::Antigravity::new(ctx),
+        |path| antigravity::Antigravity::with_staging(ctx, path),
+    );
     let cursor = staging.map_or_else(
         || cursor::Cursor::new(ctx),
         |path| cursor::Cursor::with_staging(ctx, path),
@@ -98,6 +103,7 @@ fn registry_at(ctx: &Context, staging: Option<&Path>) -> Vec<Box<dyn Source>> {
         opencode::Opencode::with_staging,
     );
     vec![
+        Box::new(antigravity),
         Box::new(claude::Claude::new(ctx)),
         Box::new(codex::Codex::new(ctx)),
         Box::new(cursor),

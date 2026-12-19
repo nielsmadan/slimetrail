@@ -118,6 +118,15 @@ unselected store does not abort healthy queries. Every source/session/entry/docu
 includes namespace and owning source, so identical IDs from different roots cannot mix. Namespace
 garbage collection is deferred; removing the index remains a full reset.
 
+Antigravity discovers explicit conversation IDs from a private summary database snapshot and
+the native conversation and transcript directories. It resolves workspace, parent, title, archive
+status and expected step count once per discovery, carrying immutable per-conversation metadata in
+each `RawSession`. The fingerprint covers the conversation database and its SQLite sidecars, the
+two transcript exports and annotation, plus a hash of the resolved metadata and per-session
+metadata diagnostics in `title_mark`. Changes to unrelated summary rows leave healthy sessions
+reusable. Optional history and cache failures are discovery advisories, so deletion reconciliation
+can proceed and repairing those files clears the advisory on the next discovery.
+
 Refresh covers the selected agents before cwd/date/kind filtering. It discovers all of them first
 and estimates each agent's pending work (see [build estimates](performance.md#build-estimates)); the
 gate (`estimate::gate`) then decides from those estimates alone. Under a build limit with per-agent
@@ -160,7 +169,9 @@ after the parse, and is stable only if its device and inode are unchanged and it
 the same size, mtime and ctime. A same-size in-place rewrite, a truncation, a replacement or a
 removal is a change, as is a parse whose identity differs from discovery's when `Source::drifted`
 reports that the source's dependencies changed since discovery; otherwise such a parse fails.
-Cursor's transcript is checked even though its database is snapshotted. A change retries once, at
+Cursor's transcript is checked even though its database is snapshotted. Antigravity also checks
+its per-conversation fingerprint before and after parsing, covering both exports, the database
+sidecars and annotation. A change retries once, at
 the same source path or else at the rediscovered source of the same identity (so a Codex rollout
 decompressed mid-refresh is reread from its plain file); repeated churn rolls back and marks
 coverage incomplete. A transcript appended during its parse is stored as stable with the
@@ -181,12 +192,12 @@ only the transcript named after the id, since its id is the file stem. Inventory
 therefore covers only the files read, and duplicate resolution (live, then newer, then path) runs
 among them. The session is parsed from its start, since entry indexes are positions in the whole
 session, keeping only the last N entries of the selected kinds in memory. An unstable parse is
-retried once; a second one returns `source_unavailable` without data. Only Cursor, Devin and
-OpenCode get staging: a `proc-*` directory with an `owner.lock`, like an index session's, under
+retried once; a second one returns `source_unavailable` without data. Antigravity, Cursor, Devin and
+OpenCode get staging, a `proc-*` directory with an `owner.lock`, like an index session's, under
 `Context::scratch_dir`, which the CLI sets to `slimetrail-tail-<euid>` under `TMPDIR`. Each such
 call sweeps the directories of dead processes there, so database copies from a killed `tail` are
 removed by the next one. The sweep removes any dead `proc-*` directory it finds, so the scratch
-directory must belong to slimetrail alone.
+directory must belong to slimetrail alone and pass the same canonical source-overlap check as an index.
 
 ## Append mode
 
@@ -244,7 +255,7 @@ Source modules receive cache metadata and never open the index.
 
 ## Index storage and search
 
-The current file is `index-v7.sqlite3`, created with `auto_vacuum=INCREMENTAL` before any table and
+The current file is `index-v8.sqlite3`, created with `auto_vacuum=INCREMENTAL` before any table and
 kept in WAL mode, so the `-wal` and `-shm` sidecars sit beside it. Every connection uses
 `synchronous=NORMAL` (corruption-safe in WAL, and the index is disposable), `foreign_keys=ON`,
 `secure_delete=FAST`, a 64 MiB `journal_size_limit` and a 30 s busy timeout. `secure_delete=FAST`
@@ -252,14 +263,14 @@ zeroes deleted content on the b-tree pages it occupied when that costs no extra 
 refresh that writes ends with `PRAGMA incremental_vacuum`, which removes free pages from the file,
 so deleted transcript text does not linger in the database file's free pages. Schema, parser and
 search normalization changes can require a new index version. The index version is independent of
-JSON protocol version 1. Version 7 rebuilds the cache because Claude Code workflow agents change
-from duplicates of their parent session into child sessions. A coverage rebuild decodes persisted
+JSON protocol version 1. Version 8 rebuilds the cache because adding the Antigravity CLI store root
+changes every root namespace. A coverage rebuild decodes persisted
 session metadata to recreate title documents.
 
 Within a version, `PRAGMA application_id` marks the table layout. An index with the current version
 and an older layout is deleted at open and rebuilt once the process acquires the exclusive lifecycle
 lock. Commands fail with exit 2 if that layout is still present when they try to read it. The
-non-versioned `lifecycle.lock` covers all versions. Slimetrail keeps an older index until v7 holds a
+non-versioned `lifecycle.lock` covers all versions. Slimetrail keeps an older index until v8 holds a
 visible published session and a later open acquires the exclusive lock. Pruning removes only exact
 recognized older index filenames, with sidecars removed before their database. Newer versions are
 preserved.
@@ -429,6 +440,15 @@ This is metadata-validated quiescence, not an atomic OS snapshot or protection a
 metadata forgery. A continuously changing source can remain unavailable.
 
 ## Database change keys
+
+Antigravity opens each changed conversation database from its own private snapshot and streams
+its `steps` rows in index order. Native rows establish membership, status and text. The reader
+indexes JSONL record offsets in both exports and loads candidate records for the current step as
+needed. Matching uses the native identity, timestamps at exported precision and relevant text.
+Supplemental text needs a matching precise timestamp or agreement between the full and compact
+exports. Rewind versions with conflicting content are diagnosed when their association cannot be
+established. Changed conversations reparse in full. Legacy `.pb` conversations use available
+exports and the summary step count to check coverage. See the [native store reference](reference/antigravity-cli.md).
 
 Devin and OpenCode snapshot their databases and enumerate their sessions even on an otherwise
 unchanged refresh, then reuse unchanged entries. Cached sessions alone cannot prove that the

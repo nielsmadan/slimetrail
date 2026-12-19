@@ -7,6 +7,7 @@ started](../user/getting-started.md#where-slimetrail-finds-sessions).
 
 | Agent | Store | Reference |
 | --- | --- | --- |
+| Antigravity CLI | Per-conversation SQLite with protobuf steps, JSONL exports, and shared summary database | [antigravity-cli.md](antigravity-cli.md) |
 | Claude Code | Project JSONL transcripts | [claude-code.md](claude-code.md) |
 | Codex | Rollout JSONL, plain or zstd-compressed, plus a title index | [codex.md](codex.md) |
 | Cursor | JSONL agent transcripts plus per-chat `meta.json` and `store.db` | [cursor.md](cursor.md) |
@@ -23,8 +24,9 @@ started](../user/getting-started.md#where-slimetrail-finds-sessions).
   `tests/fixtures/query/generate.py`), plus independent tests of indexing, roots, failures and
   queries. This covers the fixture formats, not every historical agent release. No real transcript
   is a fixture.
-- **Probes.** Expected entries for Devin and OpenCode were hand-written from probe sessions of
-  Devin CLI 3000.14 and OpenCode 2.4.2/2.4.3 (`tests/readers_devin.rs`, `tests/readers_opencode.rs`).
+- **Probes.** Expected entries for Antigravity CLI, Devin and OpenCode were hand-written from probe sessions of
+  Antigravity CLI 1.6.1, Devin CLI 3000.14 and OpenCode 2.4.2/2.4.3 (`tests/readers_antigravity.rs`,
+  `tests/readers_devin.rs`, `tests/readers_opencode.rs`).
 - **Platforms.** Local validation is on macOS; the initial implementation also passed Linux and
   macOS [CI](https://github.com/nielsmadan/slimetrail/actions/runs/44023048762). There is no Windows
   support claim.
@@ -61,6 +63,7 @@ call and its result is searched in full.
 
 | Agent | Tool result |
 | --- | --- |
+| Antigravity CLI | A separate model tool-result step, with mixed command and output entries searched in full |
 | Claude Code | A content entry made only of `tool_result` blocks, or a string `toolUseResult` |
 | Codex | `function_call_output` or `custom_tool_call_output` |
 | Cursor | An entry made only of tool-result blocks |

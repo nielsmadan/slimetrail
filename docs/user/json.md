@@ -60,6 +60,7 @@ treat missing data from a partial result as proof that something does not exist.
 | `coverage_rebuild_pending` | A coverage change was interrupted. `sessions` and `timeline` report it with exit 1 until `slimetrail index` completes the rebuild; retrying does not clear it. | Search scans the stores instead and reports it as informational. |
 | `unsupported_legacy_store` | The selected OpenCode store uses the 1.x format. | Start OpenCode 2 to migrate the store. |
 | `migration_pending` | The OpenCode move to the 2.x schema is unfinished. | OpenCode 2.x rows remain available; start OpenCode 2 to complete migration. |
+| `unsupported_transcript` | Available records cannot establish complete transcript coverage, including opaque Antigravity CLI histories and unverifiable export supplements. | Returns the text the reader can establish, with exit 1. |
 | `source_unavailable`, `malformed_metadata`, … | A selected store, or a file in it, could not be read or parsed. | Names the agent and source when known. An unreadable or malformed Codex title index is reported once per agent. |
 
 When nothing selected has data to answer from, `data` is the command's empty shape: `{"count": 0,
@@ -103,7 +104,7 @@ directly rather than in a nested `session` member.
 
 | Field | Type / meaning |
 | --- | --- |
-| `agent` | `claude`, `codex`, `cursor`, `devin`, `droid`, `opencode` or `pi` |
+| `agent` | `antigravity`, `claude`, `codex`, `cursor`, `devin`, `droid`, `opencode` or `pi` |
 | `id`, `ref` | Strings; `ref` is the exact `agent:id` |
 | `source` | Source path or provenance; database sources may include a session locator |
 | `title`, `cwd`, `branch` | String or null |

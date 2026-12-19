@@ -13,14 +13,15 @@
 
 Search every coding agent's session history from one command.
 
-Claude Code, Codex, Cursor, Devin, Droid, OpenCode and Pi each keep their transcripts in their
-own place and format. `slimetrail` reads all seven stores without changing them, keeps a private
+Antigravity CLI, Claude Code, Codex, Cursor, Devin, Droid, OpenCode and Pi each keep their transcripts
+in their own place and format. `slimetrail` reads all eight stores without changing them, keeps a private
 incremental SQLite index of what it read, and gives you one way to search, read, list and time those
 sessions. Text output is for people; `--format json` is a versioned contract for scripts and other
 tools.
 
 ```sh
 slimetrail search 'connection refused' --scope all
+slimetrail search 'connection refused' --agent antigravity --scope all
 slimetrail search -e 'timeout' -e 'retry' --scope all
 slimetrail search -e 'timeout' -e 'retry' --all-match --not 'rollback'
 ```

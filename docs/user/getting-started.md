@@ -39,16 +39,17 @@ prefix's `bin`. `just uninstall` removes it, with the same `CARGO_INSTALL_ROOT` 
 
 ## Choose agents
 
-Slimetrail reads Claude Code, Codex, Cursor, Devin, Droid, OpenCode and Pi. `--agent` selects which
+Slimetrail reads Antigravity CLI, Claude Code, Codex, Cursor, Devin, Droid, OpenCode and Pi. `--agent` selects which
 stores a command uses, as a comma-separated list or by repeating the flag:
 
 ```sh
 slimetrail search 'flaky' --agent claude,codex
+slimetrail search 'flaky' --agent antigravity --scope all
 slimetrail search 'flaky' --agent current   # the agent named by AGENT_HARNESS
 ```
 
-`--agent all` selects all seven stores. That is the default unless an explicit session reference
-narrows the selection. `current` reads `AGENT_HARNESS` and accepts any of the seven names in any
+`--agent all` selects all eight stores. That is the default unless an explicit session reference
+narrows the selection. `current` reads `AGENT_HARNESS` and accepts any of the eight names in any
 case; an unknown value fails before anything is written to the index or config. Agent selection is
 independent of `--scope`: `--agent all` does not widen the directories searched.
 
@@ -67,6 +68,7 @@ values are used as paths, not expanded like shell strings.
 
 | Store | Root precedence |
 | --- | --- |
+| Antigravity CLI | `ANTIGRAVITY_DATA_DIR` → `~/.gemini/antigravity-cli` |
 | Claude projects | `SESSION_TRACKER_PROJECTS_DIR` → `CLAUDE_CONFIG_DIR/projects` → `~/.claude/projects` |
 | Codex sessions | `CODEX_SESSIONS_DIR` → `CODEX_HOME/sessions` → `~/.codex/sessions` |
 | Codex native archive | `CODEX_HOME/archived_sessions` → `~/.codex/archived_sessions` |
@@ -79,6 +81,12 @@ values are used as paths, not expanded like shell strings.
 | OpenCode legacy detection | `(XDG_DATA_HOME or ~/.local/share)/opencode/storage` |
 | Pi | `PI_SESSIONS_DIR` → `PI_CODING_AGENT_SESSION_DIR` → `PI_CODING_AGENT_DIR/sessions` → `~/.pi/agent/sessions` |
 | Ringleader archive (optional) | `(XDG_DATA_HOME or ~/.local/share)/ringleader/archive` |
+
+Antigravity CLI (`agy`) stores its active conversations in SQLite and exports JSONL transcripts.
+Slimetrail combines them to recover forked history and account for rewinds. Older opaque `.pb`
+conversations can be read from their available exports. Missing or unverifiable transcript coverage
+returns exit 1. `ANTIGRAVITY_DATA_DIR` is a Slimetrail root override for the CLI store.
+See [Antigravity CLI](../reference/antigravity-cli.md) for the formats and coverage boundaries.
 
 The [ringleader](https://github.com/nielsmadan/ringleader) archive can hold transcripts from several
 agents in one folder. Slimetrail reads each recognized Claude, Codex, Cursor, Droid or Pi transcript

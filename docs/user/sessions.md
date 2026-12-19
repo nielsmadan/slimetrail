@@ -92,16 +92,17 @@ each entry's text.
 `tail` never opens or creates the index, so it suits an app that bundles slimetrail just to show
 recent context: it reads the session from the agent's store on every call. It ignores `--index-dir`
 and every filter flag except `--kind`, and `--agent`, when given, must include the session's agent.
-For Claude, Codex, Droid and Pi it writes nothing. For Cursor, Devin and OpenCode it writes private
-copies of the databases it reads, in a per-user `slimetrail-tail-UID` directory under `TMPDIR` (or
+For Claude, Codex, Droid and Pi it writes nothing. For Antigravity, Cursor, Devin and OpenCode it
+writes private copies of the databases it reads, in a per-user `slimetrail-tail-UID` directory under `TMPDIR` (or
 the system temporary directory). Each call removes its own copies, and the next call removes any
 left by a killed one. To find the session, `tail` checks only transcripts whose file name contains
 the session id, including archived copies; a live transcript still wins over an archived one. For
 Claude, Codex, Droid and Pi, when none of them is the session, `tail` reads the header of every
 transcript in the store, which can take seconds on a large Codex store; Cursor names every
 transcript after its session, so it never needs that. Devin and OpenCode look up the session in
-their database. A copy of a session saved under a file name without its id is not considered when a
-transcript named after the id exists.
+their database. Antigravity looks up the requested conversation and its parent metadata, then reads
+the corresponding native database and transcript exports. A copy of a session saved under a file
+name without its id is not considered when a transcript named after the id exists.
 
 Because only those transcripts are read, a damaged transcript elsewhere in the store does not make
 the result incomplete. An unreadable store or a source that keeps changing while it is read returns
@@ -148,7 +149,8 @@ is excluded even if its records overlap the window. An explicit window in the pa
 relative to today. Entries without a usable timestamp are skipped, with one counted note per source,
 and make the timeline incomplete. `--kind` does not remove timeline events.
 
-Subagent sessions of Claude Code and Cursor (with a parent session or under a `subagents` path),
-Devin subagent sessions and OpenCode child sessions are left out of the timeline, even when named
+Antigravity child sessions (with a recorded parent), subagent sessions of Claude Code and Cursor
+(with a parent session or under a `subagents` path), Devin subagent sessions and OpenCode child
+sessions are left out of the timeline, even when named
 with `--session`; search still includes them. Other agents' child sessions are included. The
 timeline takes the same session filters as search.

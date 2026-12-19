@@ -389,6 +389,7 @@ pub(crate) fn raw_sessions(
                 dependencies: dependencies.into(),
                 fingerprint: fingerprint.clone(),
                 snapshot: (!reusable).then(|| Arc::clone(snapshot)),
+                antigravity_metadata: None,
                 resume: None,
             }
         })

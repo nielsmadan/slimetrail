@@ -139,7 +139,11 @@ fn ingest_once(
         return Ok(Outcome::Changed);
     }
     let Ok(parsed) = parsed else {
-        return Ok(Outcome::Failed);
+        return Ok(if source.drifted(raw) {
+            Outcome::Changed
+        } else {
+            Outcome::Failed
+        });
     };
     if parsed.session.key != raw.key || parsed.session.source != raw.source {
         return Ok(if source.drifted(raw) {
@@ -2045,6 +2049,7 @@ mod tests {
                 title_mark: None,
             },
             snapshot: None,
+            antigravity_metadata: None,
             resume: None,
         }
     }

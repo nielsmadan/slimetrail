@@ -32,8 +32,9 @@ fn snapshot_staging(ctx: &Context) -> Result<lock::Staging> {
             "a scratch directory is needed to read sessions stored in a database".into(),
         )
     })?;
-    let staging = lock::Staging::create(root)?;
-    lock::sweep(root, &staging.path)?;
+    let root = lock::validate_destination(ctx, root, "scratch")?;
+    let staging = lock::Staging::create(&root)?;
+    lock::sweep(&root, &staging.path)?;
     Ok(staging)
 }
 

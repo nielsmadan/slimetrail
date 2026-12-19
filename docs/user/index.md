@@ -14,8 +14,8 @@ normalized sessions, which it can always rebuild from the stores.
 ## Where the index lives
 
 The index directory is `$XDG_DATA_HOME/slimetrail`, falling back to `~/.local/share/slimetrail`;
-`--index-dir PATH` overrides it. The current index file is `index-v7.sqlite3`, kept in WAL mode with
-`index-v7.sqlite3-wal` and `index-v7.sqlite3-shm` beside it.
+`--index-dir PATH` overrides it. The current index file is `index-v8.sqlite3`, kept in WAL mode with
+`index-v8.sqlite3-wal` and `index-v8.sqlite3-shm` beside it.
 
 The index contains transcript text, so treat it as sensitive. Its directory must be mode 0700 and
 its files mode 0600. Slimetrail refuses an existing destination with looser permissions, a symlinked
@@ -116,9 +116,9 @@ scratch, subject to the same limits.
 
 ## Upgrades and disk space
 
-Version 7 rebuilds the index because Claude Code workflow agents are now read as child sessions
-instead of as their parent session. Search can scan the stores while the v7 index builds. An older
-index stays on disk until v7 holds at least one published session and a later run can take the
+Version 8 rebuilds the index because adding the Antigravity CLI store root changes the namespace
+for each set of roots. Search can scan the stores while the v8 index builds. An older
+index stays on disk until v8 holds at least one published session and a later run can take the
 exclusive lifecycle lock to remove it, so for a while both can take space. Newer index versions are
 never removed.
 

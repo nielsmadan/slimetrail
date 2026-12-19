@@ -1,0 +1,11 @@
+[
+  {"source_id":"step:0:0","role":"user","kind":"message","subtype":null,"tool_name":null,"automated":false,"text":"inherited prompt"},
+  {"source_id":"step:1:0","role":"assistant","kind":"message","subtype":null,"tool_name":null,"automated":false,"text":"inherited answer"},
+  {"source_id":"step:2:0","role":"user","kind":"message","subtype":null,"tool_name":null,"automated":false,"text":"replacement prompt"},
+  {"source_id":"step:2:1","role":"system","kind":"meta","subtype":"user_context","tool_name":null,"automated":true,"text":"<ADDITIONAL_METADATA>generated context</ADDITIONAL_METADATA>"},
+  {"source_id":"step:3:0","role":"assistant","kind":"meta","subtype":"reasoning","tool_name":null,"automated":false,"text":"consider files"},
+  {"source_id":"step:3:1","role":"assistant","kind":"message","subtype":null,"tool_name":null,"automated":false,"text":"current reply"},
+  {"source_id":"step:3:2","role":"assistant","kind":"tool","subtype":"tool_call","tool_name":"run_command","automated":false,"text":"run_command\n{\"command\": \"ls\"}"},
+  {"source_id":"step:4:0","role":"tool","kind":"tool","subtype":"tool_result","tool_name":"run_command","automated":false,"text":"interrupted result"},
+  {"source_id":"step:5:0","role":"meta","kind":"meta","subtype":"compaction","tool_name":null,"automated":true,"text":"compacted summary"}
+]

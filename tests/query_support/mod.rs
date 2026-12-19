@@ -69,6 +69,8 @@ pub(crate) fn event(role: &str, text: &str, time: Option<&str>) -> Value {
     json!({"type":role,"timestamp":time,"message":{"content":text}})
 }
 pub(crate) fn supported_stores(ctx: &Context) {
+    let antigravity = crate::support::antigravity_summary(ctx);
+    crate::support::antigravity_legacy(ctx, &antigravity, "main", "needle antigravity café 🦀");
     for (agent, root) in [
         (Agent::Claude, &ctx.roots.claude_projects),
         (Agent::Codex, &ctx.roots.codex_sessions),

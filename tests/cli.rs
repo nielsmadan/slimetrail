@@ -32,6 +32,12 @@ impl Fixture {
         support::opencode_session(&store, "main", "opencode needle");
     }
 
+    fn write_claude(&self, text: &str) {
+        let projects = self.root().join(".claude/projects/app");
+        fs::create_dir_all(&projects).unwrap();
+        fs::write(projects.join("claude.jsonl"), json!({"type":"user","sessionId":"claude-sample","uuid":"u1","cwd":self.root().join("work/app"),"message":{"content":text}}).to_string() + "\n").unwrap();
+    }
+
     fn write(&self, text: &str) {
         self.write_at(&self.root().join("work/app"), text);
     }
@@ -887,7 +893,7 @@ fn agent_current_rejects_a_missing_or_unknown_harness() {
             .as_str()
             .unwrap()
             .contains(
-                "AGENT_HARNESS must name one of claude, codex, cursor, devin, droid, opencode, pi"
+                "AGENT_HARNESS must name one of antigravity, claude, codex, cursor, devin, droid, opencode, pi"
             )
     );
 
@@ -917,12 +923,7 @@ fn agent_current_rejects_a_missing_or_unknown_harness() {
 fn agent_selectors_are_additive_and_all_takes_precedence() {
     let fixture = Fixture::new();
     fixture.write("needle");
-    let projects = fixture.root().join(".claude/projects/app");
-    fs::create_dir_all(&projects).unwrap();
-    fs::write(
-        projects.join("claude.jsonl"),
-        json!({"type":"user","sessionId":"claude-sample","uuid":"u1","cwd":fixture.root().join("work/app"),"message":{"content":"needle"}}).to_string() + "\n",
-    ).unwrap();
+    fixture.write_claude("needle");
     let output = fixture
         .command()
         .env("AGENT_HARNESS", "CoDeX")
@@ -969,7 +970,14 @@ fn agent_selectors_are_additive_and_all_takes_precedence() {
     assert_eq!(
         all["data"]["agents"],
         json!([
-            "claude", "codex", "cursor", "devin", "droid", "opencode", "pi",
+            "antigravity",
+            "claude",
+            "codex",
+            "cursor",
+            "devin",
+            "droid",
+            "opencode",
+            "pi",
         ])
     );
     assert_eq!(all["data"]["count"], 2);
@@ -1000,6 +1008,13 @@ fn agent_selectors_are_additive_and_all_takes_precedence() {
     let selected: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(selected["data"]["agents"], all["data"]["agents"]);
     assert_eq!(selected["data"]["count"], 2);
+}
+
+#[test]
+fn agent_selectors_accept_comma_separated_names() {
+    let fixture = Fixture::new();
+    fixture.write("needle");
+    fixture.write_claude("needle");
     let listed = fixture.json(
         &[
             "search",
@@ -1151,6 +1166,48 @@ fn opencode_selectors_current_and_exact_refs_are_accepted() {
             + envelope["data"]["reparsed"].as_u64().unwrap(),
         1
     );
+}
+
+#[test]
+fn antigravity_selectors_and_root_override_reach_every_read_path() {
+    let fixture = Fixture::new();
+    let mut ctx = support::context(fixture.root());
+    ctx.roots.antigravity_data = fixture.root().join("agy-store");
+    let store = support::antigravity_summary(&ctx);
+    support::antigravity_legacy(&ctx, &store, "main", "Antigravity needle");
+    let run = |args: &[&str]| {
+        let output = fixture
+            .command()
+            .env("ANTIGRAVITY_DATA_DIR", &ctx.roots.antigravity_data)
+            .env("AGENT_HARNESS", "Antigravity")
+            .args(["--format", "json"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let tail = run(&["tail", "antigravity:main"]);
+    assert_eq!(tail["data"]["entries"][0]["text"], "Antigravity needle");
+    assert!(!fixture.root().join("index").exists());
+    let list = run(&["sessions", "--agent=current", "--scope=all"]);
+    assert_eq!(list["data"]["sessions"][0]["ref"], "antigravity:main");
+    let read = run(&["read", "antigravity:main"]);
+    assert!(
+        read["data"]["body"]
+            .as_str()
+            .unwrap()
+            .contains("Antigravity needle")
+    );
+    let entries = run(&["entries", "antigravity:main"]);
+    assert_eq!(entries["data"]["entries"][0]["text"], "Antigravity needle");
+    let search = run(&["search", "needle", "--agent=antigravity", "--scope=all"]);
+    assert_eq!(search["data"]["results"][0]["ref"], "antigravity:main");
 }
 
 #[test]
@@ -2177,13 +2234,7 @@ fn non_interactive_over_limit_listing_queries_return_index_required_shapes() {
 #[test]
 fn search_includes_scope_hint_when_unindexed_sources_match_outside_requested_scope() {
     let fixture = Fixture::new();
-    let projects = fixture.root().join(".claude/projects/app");
-    fs::create_dir_all(&projects).unwrap();
-    fs::write(
-        projects.join("claude.jsonl"),
-        json!({"type":"user","sessionId":"claude-sample","uuid":"u1","cwd":fixture.root().join("work/app"),"message":{"content":"needle"}}).to_string() + "\n",
-    )
-    .unwrap();
+    fixture.write_claude("needle");
     fixture.json(&["index", "--agent=claude"], 0);
     fixture.write("Gated needle");
     let output = fixture
@@ -2239,12 +2290,7 @@ fn index_command_builds_regardless_of_the_estimate() {
 #[test]
 fn index_required_names_the_index_coverage_when_config_differs() {
     let fixture = Fixture::new();
-    let projects = fixture.root().join(".claude/projects/app");
-    fs::create_dir_all(&projects).unwrap();
-    fs::write(
-        projects.join("claude.jsonl"),
-        json!({"type":"user","sessionId":"claude-sample","uuid":"u1","cwd":fixture.root().join("work/app"),"message":{"content":"needle"}}).to_string() + "\n",
-    ).unwrap();
+    fixture.write_claude("needle");
     fixture.json(&["--agent=claude", "index"], 0);
     fixture.write("Gated needle");
     let config = fixture.root().join("config.toml");
@@ -2537,13 +2583,7 @@ fn search_worker_publishes_overlapping_requests_and_separate_roots_after_the_wri
     let value: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(value["data"]["count"], 1);
 
-    let projects = fixture.root().join(".claude/projects/app");
-    fs::create_dir_all(&projects).unwrap();
-    fs::write(
-        projects.join("claude.jsonl"),
-        json!({"type":"user","sessionId":"claude-sample","uuid":"u1","cwd":fixture.root().join("work/app"),"message":{"content":"persisted claude match"}}).to_string() + "\n",
-    )
-    .unwrap();
+    fixture.write_claude("persisted claude match");
     let overlapping = fixture.json(
         &[
             "--agent=codex,claude",

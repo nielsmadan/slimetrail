@@ -784,6 +784,7 @@ fn clone_raw(raw: &RawSession) -> RawSession {
         dependencies: raw.dependencies.clone(),
         fingerprint: raw.fingerprint.clone(),
         snapshot: raw.snapshot.clone(),
+        antigravity_metadata: raw.antigravity_metadata.clone(),
         resume: raw.resume.clone(),
     }
 }

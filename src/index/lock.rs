@@ -112,20 +112,28 @@ pub(super) fn directory(path: &Path) -> Result<()> {
 }
 
 pub(super) fn validate(ctx: &Context) -> Result<PathBuf> {
+    validate_destination(ctx, &ctx.index_dir, "index")
+}
+
+pub(super) fn validate_destination(
+    ctx: &Context,
+    destination: &Path,
+    label: &str,
+) -> Result<PathBuf> {
     if !ctx.cwd.is_absolute() {
         return Err(Error::InvalidArgument(
             "Context.cwd must be absolute".into(),
         ));
     }
-    let lexical = if ctx.index_dir.is_absolute() {
-        ctx.index_dir.clone()
+    let lexical = if destination.is_absolute() {
+        destination.to_path_buf()
     } else {
-        ctx.cwd.join(&ctx.index_dir)
+        ctx.cwd.join(destination)
     };
     if fs::symlink_metadata(&lexical).is_ok_and(|m| m.file_type().is_symlink()) {
-        return Err(Error::InvalidArgument(
-            "index directory cannot be a symlink".into(),
-        ));
+        return Err(Error::InvalidArgument(format!(
+            "{label} directory cannot be a symlink"
+        )));
     }
     let index = canonical(&lexical, &ctx.cwd)?;
     for root in ctx.roots.source_roots() {
@@ -140,9 +148,9 @@ pub(super) fn validate(ctx: &Context) -> Result<PathBuf> {
         for path in paths {
             let root = source_identity(&path, &ctx.cwd)?;
             if index.starts_with(&root) || root.starts_with(&index) {
-                return Err(Error::InvalidArgument(
-                    "index directory overlaps a native source root".into(),
-                ));
+                return Err(Error::InvalidArgument(format!(
+                    "{label} directory overlaps a native source root"
+                )));
             }
         }
     }

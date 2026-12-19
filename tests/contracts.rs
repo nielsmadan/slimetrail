@@ -11,6 +11,10 @@ fn synthetic_roots_never_depend_on_process_environment() {
     let temp = tempfile::tempdir().unwrap();
     let roots = support::roots_at(temp.path());
     assert_eq!(
+        roots.antigravity_data,
+        temp.path().join(".gemini/antigravity-cli")
+    );
+    assert_eq!(
         roots.codex_archived_sessions,
         temp.path().join("codex/archived_sessions")
     );
@@ -36,6 +40,7 @@ fn synthetic_roots_never_depend_on_process_environment() {
 #[test]
 fn explicit_roots_win_and_archives_keep_agent_home() {
     let names = [
+        "ANTIGRAVITY_DATA_DIR",
         "SESSION_TRACKER_PROJECTS_DIR",
         "CLAUDE_CONFIG_DIR",
         "CODEX_SESSIONS_DIR",
@@ -57,6 +62,7 @@ fn explicit_roots_win_and_archives_keep_agent_home() {
         .collect();
     let roots = resolve_roots(std::path::Path::new("/fixture/home"), &env).unwrap();
     for (actual, expected) in [
+        (roots.antigravity_data, "/fixture/ANTIGRAVITY_DATA_DIR"),
         (
             roots.claude_projects,
             "/fixture/SESSION_TRACKER_PROJECTS_DIR",
@@ -135,15 +141,7 @@ fn stable_wire_envelope_matches_golden() {
 
 #[test]
 fn enums_and_exact_references_round_trip() {
-    for agent in [
-        Agent::Claude,
-        Agent::Codex,
-        Agent::Cursor,
-        Agent::Devin,
-        Agent::Droid,
-        Agent::Opencode,
-        Agent::Pi,
-    ] {
+    for agent in Agent::ALL {
         let key: SessionKey = format!("{agent}:synthetic:child").parse().unwrap();
         assert_eq!(key.reference(), format!("{agent}:synthetic:child"));
         assert_eq!(serde_json::to_value(agent).unwrap(), agent.to_string());

@@ -16,14 +16,16 @@ timeout 900 python3 scripts/benchmark.py
 ```
 
 The default generator creates 50 sessions per agent and 200 message entries per session across
-seven supported formats (Claude, Codex, Cursor, Devin, Droid, OpenCode, Pi) in an owned temporary
+eight supported formats (Antigravity, Claude, Codex, Cursor, Devin, Droid, OpenCode, Pi) in an owned temporary
 directory below `.local/`. Every tenth message contains `needle`, the next contains `café`, and the
 rest contain ASCII filler. Each session also carries reasoning, tool calls and tool results in the
 agent's own record shape. Tool-result lengths follow a seeded, deterministic mix (60% under 1 KB,
-30% 1–16 KB, 10% 16–256 KB). Cursor has companion JSON metadata. Devin uses a synthetic
+30% 1–16 KB, 10% 16–256 KB). Antigravity has a summary database, per-conversation SQLite steps with
+protobuf payloads, and full and compact JSONL exports. Cursor has companion JSON metadata. Devin
+uses a synthetic
 `cli/sessions.db` (WAL) with `sessions`, `message_nodes` and `subagent_heads`; OpenCode uses a
 synthetic 2.x `opencode.db` (WAL) with `session_v2`, `session_message`, `session_part` and `kv`.
-Cursor, Devin, Droid, OpenCode and Pi have native titles. The repetitive message text and preset
+Antigravity, Cursor, Devin, Droid, OpenCode and Pi have native titles. The repetitive message text and preset
 tool-result size mix exercise format handling and text volume.
 
 By default the driver records one cold index, one index warmup and five warm indexes. For each of
@@ -60,7 +62,7 @@ Real sources require explicit opt-in:
 timeout 900 python3 scripts/benchmark.py --real
 ```
 
-This captures the existing environment's root overrides and selects all seven agents by default. To
+This captures the existing environment's root overrides and selects all eight agents by default. To
 measure only Pi and Devin, use `--real --agents pi devin`. The default per-command deadline is 180
 seconds, and the total driver budget is 840 seconds. Larger runs may override `--timeout` and
 `--total-timeout`. Set the outer `timeout` above the total budget to leave time for cleanup. The
@@ -124,7 +126,7 @@ removal of OpenCode. The six agents in the 2026-11-16 v2 all-agent runs included
 predated Devin support.
 
 - V3 measured each of seven real stores under compact and full coverage. These measurements supplied
-  the first-build estimate defaults for all agents except OpenCode. [2026-11-24 real per-agent
+  the first-build estimate defaults for the six other agents supported at the time. [2026-11-24 real per-agent
   cold builds](runs/2026-11-24-per-agent-real.md)
 - V3 generated 350 sessions across seven agents, with reasoning, tool calls and tool results under
   both coverages. [2026-11-24 synthetic per-agent

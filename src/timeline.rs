@@ -77,6 +77,9 @@ pub(crate) fn run(
 }
 
 fn excluded_child(session: &Session) -> bool {
+    if session.key.agent == Agent::Antigravity {
+        return session.parent.is_some();
+    }
     matches!(
         session.key.agent,
         Agent::Claude | Agent::Cursor | Agent::Devin | Agent::Opencode

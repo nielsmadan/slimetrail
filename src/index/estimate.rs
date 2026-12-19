@@ -25,7 +25,7 @@ const fn rate(bytes_per_ms: u64, index_ratio: f64) -> Rate {
 const fn calibration(agent: Agent, coverage: Coverage) -> Rate {
     let (compact, full) = match agent {
         Agent::Claude => (rate(31_000, 0.64), rate(14_000, 0.99)),
-        Agent::Codex => (rate(17_000, 1.45), rate(4_500, 3.15)),
+        Agent::Antigravity | Agent::Codex => (rate(17_000, 1.45), rate(4_500, 3.15)),
         Agent::Cursor => (rate(238_000, 0.09), rate(238_000, 0.09)),
         Agent::Devin => (rate(31_000, 0.16), rate(28_000, 0.24)),
         Agent::Droid => (rate(34_000, 1.11), rate(7_200, 2.40)),
@@ -536,6 +536,7 @@ mod tests {
                 title_mark: None,
             },
             snapshot: None,
+            antigravity_metadata: None,
         }
     }
 

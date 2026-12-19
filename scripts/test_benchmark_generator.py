@@ -1,4 +1,5 @@
 import contextlib
+import json
 import random
 import sqlite3
 import tempfile
@@ -92,6 +93,109 @@ class DevinStoreTests(unittest.TestCase):
                 )
             for marker in ("thinking", "tool_calls", "tool_call_id"):
                 self.assertIn(marker, text)
+
+
+class AntigravityStoreTests(unittest.TestCase):
+    def test_native_step_inventory_and_transcript_shapes_agree(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "agy"
+            benchmark.write_antigravity(root, 2, 100)
+            with contextlib.closing(
+                sqlite3.connect(root / "conversation_summaries.db")
+            ) as summaries:
+                ids = summaries.execute(
+                    "SELECT conversation_id,step_count FROM conversation_summaries ORDER BY conversation_id"
+                ).fetchall()
+            self.assertEqual(len(ids), 2)
+            truncated = 0
+            for identity, count in ids:
+                path = (
+                    root
+                    / "brain"
+                    / identity
+                    / ".system_generated/logs/transcript_full.jsonl"
+                )
+                records = [json.loads(line) for line in path.read_text().splitlines()]
+                with contextlib.closing(
+                    sqlite3.connect(root / "conversations" / f"{identity}.db")
+                ) as database:
+                    rows = database.execute(
+                        "SELECT idx,step_type,step_payload FROM steps ORDER BY idx"
+                    ).fetchall()
+                self.assertEqual(count, len(records))
+                self.assertEqual(
+                    [index for index, _, _ in rows],
+                    [record["step_index"] for record in records],
+                )
+                self.assertEqual({kind for _, kind, _ in rows}, {14, 15, 132})
+                self.assertTrue(any(record.get("thinking") for record in records))
+                self.assertTrue(any(record.get("tool_calls") for record in records))
+                compact = [
+                    json.loads(line)
+                    for line in path.with_name("transcript.jsonl")
+                    .read_text()
+                    .splitlines()
+                ]
+                for (_, kind, native), full_record, compact_record in zip(
+                    rows, records, compact, strict=True
+                ):
+                    if kind == 14:
+                        prompt = (
+                            full_record["content"]
+                            .removeprefix("<USER_REQUEST>")
+                            .removesuffix("</USER_REQUEST>")
+                        )
+                        body = benchmark.proto_bytes(
+                            19, benchmark.proto_bytes(2, prompt)
+                        )
+                    elif kind == 132:
+                        body = benchmark.proto_bytes(
+                            140,
+                            benchmark.proto_bytes(
+                                2, benchmark.proto_bytes(1, full_record["content"])
+                            ),
+                        )
+                    elif "thinking" in full_record:
+                        body = benchmark.proto_bytes(
+                            20, benchmark.proto_bytes(3, full_record["thinking"])
+                        )
+                    else:
+                        call = full_record["tool_calls"][0]
+                        body = benchmark.proto_bytes(
+                            20,
+                            benchmark.proto_bytes(
+                                7,
+                                benchmark.proto_bytes(2, call["name"])
+                                + benchmark.proto_bytes(3, json.dumps(call["args"])),
+                            ),
+                        )
+                    self.assertIn(body, native)
+                    if "truncated_fields" in compact_record:
+                        truncated += 1
+                        content = full_record["content"]
+                        marker = (
+                            f"\n<truncated {len(content[2048:-2048].encode())} bytes>\n"
+                        )
+                        self.assertEqual(
+                            compact_record["content"],
+                            content[:2048] + marker + content[-2048:],
+                        )
+                        self.assertEqual(
+                            compact_record["truncated_fields"], ["content"]
+                        )
+            self.assertGreater(truncated, 0)
+
+    def test_antigravity_root_override(self):
+        self.assertEqual(
+            benchmark.roots({"HOME": "/home/fixture"})["antigravity"][0],
+            Path("/home/fixture/.gemini/antigravity-cli/conversations"),
+        )
+        self.assertEqual(
+            benchmark.roots(
+                {"HOME": "/home/fixture", "ANTIGRAVITY_DATA_DIR": "/data/agy"}
+            )["antigravity"][0],
+            Path("/data/agy/conversations"),
+        )
 
 
 class OpencodeStoreTests(unittest.TestCase):

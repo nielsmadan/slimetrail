@@ -218,6 +218,7 @@ impl Cursor {
                         dependencies,
                         fingerprint: signature,
                         snapshot,
+                        antigravity_metadata: None,
                         resume: None,
                     },
                 ))

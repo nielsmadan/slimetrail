@@ -121,7 +121,7 @@ fn scan(
     reader: &mut dyn BufRead,
     path: &Path,
     state: &mut Scan,
-    visit: &mut dyn FnMut(u64, &Value, bool) -> Result<bool>,
+    visit: &mut dyn FnMut(u64, &Value, bool, u64) -> Result<bool>,
 ) -> Result<()> {
     let mut bytes = Vec::new();
     loop {
@@ -134,6 +134,7 @@ fn scan(
             break;
         }
         let line = state.lines + 1;
+        let offset = state.consumed;
         let terminated = bytes.last() == Some(&b'\n');
         if terminated {
             state.lines = line;
@@ -147,7 +148,7 @@ fn scan(
         }
         match serde_json::from_slice::<Value>(&bytes) {
             Ok(value) if value.is_object() => {
-                if !visit(line, &value, terminated)? {
+                if !visit(line, &value, terminated, offset)? {
                     break;
                 }
             }
@@ -159,7 +160,7 @@ fn scan(
     Ok(())
 }
 
-pub(super) fn open_regular(path: &Path) -> Result<File> {
+pub(crate) fn open_regular(path: &Path) -> Result<File> {
     let metadata = fs::symlink_metadata(path).map_err(|e| io(path, e))?;
     if !metadata.is_file() {
         return Err(Error::InvalidArgument(
@@ -194,7 +195,7 @@ pub(super) fn scan_file(
         &mut *decoded(path, file)?,
         path,
         &mut state,
-        &mut |line, record, _| visit(line, record),
+        &mut |line, record, _, _| visit(line, record),
     )?;
     Ok(state.tally())
 }
@@ -207,6 +208,27 @@ pub fn records(
     let file = open_regular(path)?;
     let metadata = file.metadata().map_err(|e| io(path, e))?;
     scan_file(path, &file, recent(&metadata, now_ms), visit)
+}
+
+pub(crate) fn positioned_records(
+    path: &Path,
+    file: &File,
+    now_ms: Timestamp,
+    visit: &mut dyn FnMut(u64, &Value) -> Result<bool>,
+) -> Result<Tally> {
+    let metadata = file.metadata().map_err(|error| io(path, error))?;
+    let mut reader = BufReader::new(file);
+    reader
+        .seek(SeekFrom::Start(0))
+        .map_err(|error| io(path, error))?;
+    let mut state = Scan::new(recent(&metadata, now_ms));
+    scan(
+        &mut reader,
+        path,
+        &mut state,
+        &mut |_, record, _, offset| visit(offset, record),
+    )?;
+    Ok(state.tally())
 }
 
 pub(super) fn leading(path: &Path, visit: &mut dyn FnMut(&Value) -> bool) -> Result<()> {
@@ -239,7 +261,12 @@ pub(super) fn appendable(
         .seek(SeekFrom::Start(scanned.consumed))
         .map_err(|e| io(path, e))?;
     scanned.hasher = Some(chunks);
-    scan(&mut reader, path, &mut scanned, visit)?;
+    scan(
+        &mut reader,
+        path,
+        &mut scanned,
+        &mut |line, record, terminated, _| visit(line, record, terminated),
+    )?;
     Ok(scanned)
 }
 

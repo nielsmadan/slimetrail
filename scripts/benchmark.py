@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import argparse
 import contextlib
+import datetime
 import hashlib
 import json
 import os
@@ -17,7 +18,16 @@ from collections import Counter
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-AGENTS = ("claude", "codex", "cursor", "devin", "droid", "opencode", "pi")
+AGENTS = (
+    "antigravity",
+    "claude",
+    "codex",
+    "cursor",
+    "devin",
+    "droid",
+    "opencode",
+    "pi",
+)
 RESERVE = 2 * 1024**3
 DIAGNOSTICS = {
     "source_unavailable",
@@ -58,7 +68,19 @@ def roots(env):
     codex = value("CODEX_HOME", home / ".codex")
     data = value("XDG_DATA_HOME", home / ".local/share")
     sessions = value("CODEX_SESSIONS_DIR", codex / "sessions")
+    antigravity = value("ANTIGRAVITY_DATA_DIR", home / ".gemini/antigravity-cli")
     return {
+        "antigravity": [
+            antigravity / name
+            for name in (
+                "conversations",
+                "brain",
+                "conversation_summaries.db",
+                "annotations",
+                "history.jsonl",
+                "cache/last_conversations.json",
+            )
+        ],
         "claude": [
             value(
                 "SESSION_TRACKER_PROJECTS_DIR",
@@ -444,13 +466,127 @@ def write_opencode(database, sessions, entries):
         connection.commit()
 
 
+def proto_varint(value):
+    result = bytearray()
+    while value >= 128:
+        result.append((value & 127) | 128)
+        value >>= 7
+    result.append(value)
+    return bytes(result)
+
+
+def proto_number(field, value):
+    return proto_varint(field << 3) + proto_varint(value)
+
+
+def proto_bytes(field, value):
+    if isinstance(value, str):
+        value = value.encode()
+    return proto_varint(field << 3 | 2) + proto_varint(len(value)) + value
+
+
+def antigravity_record(event, index):
+    record = {"step_index": index, "status": "DONE", "created_at": TIMESTAMP}
+    kind = event["kind"]
+    metadata = proto_bytes(
+        1, proto_number(1, int(datetime.datetime.fromisoformat(TIMESTAMP).timestamp()))
+    )
+    if kind == "user":
+        code = 14
+        record.update(
+            type="USER_INPUT",
+            source="USER_EXPLICIT",
+            content=f"<USER_REQUEST>{event['text']}</USER_REQUEST>",
+        )
+        body = proto_bytes(19, proto_bytes(2, event["text"]))
+    elif kind == "reasoning":
+        code = 15
+        record.update(type="PLANNER_RESPONSE", source="MODEL", thinking=event["text"])
+        body = proto_bytes(20, proto_bytes(3, event["text"]))
+    elif kind == "call":
+        code = 15
+        record.update(
+            type="PLANNER_RESPONSE",
+            source="MODEL",
+            tool_calls=[{"name": "run_command", "args": event["input"]}],
+        )
+        call = proto_bytes(2, "run_command") + proto_bytes(
+            3, json.dumps(event["input"])
+        )
+        body = proto_bytes(20, proto_bytes(7, call))
+    else:
+        code = 132
+        record.update(type="GENERIC", source="MODEL", content=event["text"])
+        metadata += proto_bytes(4, proto_bytes(2, "run_command"))
+        body = proto_bytes(140, proto_bytes(2, proto_bytes(1, event["text"])))
+    payload_ = (
+        proto_number(1, code) + proto_number(4, 3) + proto_bytes(5, metadata) + body
+    )
+    return record, (index, code, 3, metadata, payload_)
+
+
+def write_antigravity(root, sessions, entries):
+    conversations = root / "conversations"
+    conversations.mkdir(parents=True, exist_ok=True)
+    summary_schema = (
+        ROOT / "tests/fixtures/antigravity-summary-schema.sql"
+    ).read_text()
+    step_schema = (ROOT / "tests/fixtures/antigravity-steps-schema.sql").read_text()
+    with contextlib.closing(
+        sqlite3.connect(root / "conversation_summaries.db")
+    ) as summaries:
+        summaries.executescript(summary_schema)
+        for number in range(sessions):
+            identity = f"bench-{number:05}"
+            logs = root / "brain" / identity / ".system_generated/logs"
+            logs.mkdir(parents=True, exist_ok=True)
+            with (
+                contextlib.closing(
+                    sqlite3.connect(conversations / f"{identity}.db")
+                ) as database,
+                (logs / "transcript_full.jsonl").open("w") as full,
+                (logs / "transcript.jsonl").open("w") as compact,
+            ):
+                database.executescript(step_schema)
+                count = 0
+                for index, event in enumerate(events("antigravity", number, entries)):
+                    record, row = antigravity_record(event, index)
+                    database.execute(
+                        "INSERT INTO steps(idx,step_type,status,metadata,step_payload,step_format) VALUES(?,?,?,?,?,0)",
+                        row,
+                    )
+                    full.write(json.dumps(record) + "\n")
+                    if len(record.get("content", "")) > 4096:
+                        content = record["content"]
+                        omitted = len(content[2048:-2048].encode())
+                        record = dict(
+                            record,
+                            content=f"{content[:2048]}\n<truncated {omitted} bytes>\n{content[-2048:]}",
+                            truncated_fields=["content"],
+                        )
+                    compact.write(json.dumps(record) + "\n")
+                    count += 1
+                database.commit()
+            summaries.execute(
+                "INSERT INTO conversation_summaries(conversation_id,title,step_count,last_modified_time,workspace_uris) VALUES(?,?,?,?,?)",
+                (
+                    identity,
+                    "Benchmark",
+                    count,
+                    TIMESTAMP,
+                    json.dumps(["file:///fixture/project"]),
+                ),
+            )
+        summaries.commit()
+
+
 def synthetic(base, sessions, entries):
     home = base / "home"
     env = {"PATH": os.environ.get("PATH", ""), "HOME": str(home), "TZ": "UTC"}
     stores = roots(env)
     changed = None
     for agent in AGENTS:
-        if agent in ("devin", "opencode"):
+        if agent in ("antigravity", "devin", "opencode"):
             continue
         for number in range(sessions):
             identity = f"bench-{number:05}"
@@ -503,6 +639,7 @@ def synthetic(base, sessions, entries):
                     stream.write(json.dumps(jsonl_record(agent, event)) + "\n")
             if agent == "claude" and number == 0:
                 changed = path
+    write_antigravity(stores["antigravity"][0].parent, sessions, entries)
     write_devin(stores["devin"][0], sessions, entries)
     write_opencode(stores["opencode"][0], sessions, entries)
     return env, changed

@@ -24,6 +24,7 @@ pub struct RawSession {
     pub dependencies: Vec<PathBuf>,
     pub fingerprint: Fingerprint,
     pub snapshot: Option<Arc<PrivateSnapshot>>,
+    pub antigravity_metadata: Option<super::antigravity::ConversationMetadata>,
     pub resume: Option<Resume>,
 }
 impl RawSession {
@@ -34,6 +35,7 @@ impl RawSession {
             dependencies: self.dependencies.clone(),
             fingerprint: self.fingerprint.clone(),
             snapshot: self.snapshot.clone(),
+            antigravity_metadata: self.antigravity_metadata.clone(),
             resume: None,
         }
     }
