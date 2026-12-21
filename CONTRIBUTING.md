@@ -35,12 +35,13 @@ explicit `just install`.
 
 The pre-commit hook checks changed Rust and Python files and scans staged changes for secrets;
 pre-push runs `just check-all` through `curtains run`, so pushing needs `curtains` on `PATH` and
-`just release` skips the check when the push already passed it. Betterleaks uses its embedded rules,
-with validation and analysis disabled. Scan output is suppressed to avoid exposing findings; a nonzero
-exit reports a finding or scanner failure. The staged scan reads index blobs, the worktree scan reads
-tracked and unignored files, and the history scan includes non-note refs and merge patches, including
-in linked worktrees. Filesystem scans skip symlinks; the worktree scan excludes private `.local` indexes.
-Betterleaks skips Git blobs larger than its default 64 MiB limit and does not scan Git notes by default.
+`just release` skips the check when the push already passed it. Betterleaks uses its embedded rules
+without the default path prefilter, with validation and analysis disabled. Scan output is suppressed
+to avoid exposing findings. Exit 1 indicates a finding; exit 2 indicates a failure or incomplete scan.
+Warnings also fail the check, including when a Git blob exceeds the default 64 MiB limit. The staged
+scan reads index blobs; the worktree scan reads tracked and unignored files; the history scan includes
+refs, merges, Git notes, commit messages and tag messages, including in linked worktrees. Filesystem
+scans skip symlinks; the worktree scan excludes private `.local` indexes.
 
 ## Code and tests
 

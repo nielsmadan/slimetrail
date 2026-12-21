@@ -1,8 +1,10 @@
 import argparse
 import os
+import re
 import shutil
 import subprocess
 import tempfile
+import tomllib
 from pathlib import Path
 
 
@@ -11,17 +13,47 @@ def scan(root, mode):
         key: value
         for key, value in os.environ.items()
         if not key.startswith(("BETTERLEAKS_", "GITLEAKS_"))
+        and key not in ("GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES")
     }
     with tempfile.TemporaryDirectory(prefix="slimetrail-secrets-") as directory:
         temporary = Path(directory)
-        flags = ["--no-allow-signatures", "--redact", "--silent", "--no-color"]
+        resolved = subprocess.run(
+            ["betterleaks", "config", "show", "toml"],
+            env=environment,
+            cwd=temporary,
+            timeout=30,
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        ).stdout.decode("utf-8")
+        expected = tomllib.loads(resolved)
+        if "prefilter" not in expected:
+            raise ValueError("missing embedded prefilter")
+        del expected["prefilter"]
+        config, count = re.subn(
+            r"(?ms)^prefilter = '''\n.*?^'''\n", "", resolved, count=1
+        )
+        if count != 1 or tomllib.loads(config) != expected:
+            raise ValueError("cannot safely remove embedded prefilter")
+        config_path = temporary / "config.toml"
+        config_path.write_text(config)
+        flags = [
+            "--config",
+            str(config_path),
+            "--no-allow-signatures",
+            "--redact",
+            "--silent",
+            "--no-color",
+            "--log-level=warn",
+            "--exit-code=23",
+        ]
         if mode == "history":
             command = [
                 "betterleaks",
                 "git",
                 str(root),
-                "--allow-external-objects",
-                "--include=merges",
+                *(["--allow-external-objects"] if (root / ".git").is_file() else []),
+                "--include=merges,notes,commit-messages,tag-messages",
                 *flags,
             ]
         else:
@@ -29,7 +61,11 @@ def scan(root, mode):
             source.mkdir()
             if mode == "staged":
                 entries = subprocess.check_output(
-                    ["git", "ls-files", "--stage", "-z"], cwd=root, timeout=30
+                    ["git", "ls-files", "--stage", "-z"],
+                    cwd=root,
+                    env=environment,
+                    timeout=30,
+                    stderr=subprocess.DEVNULL,
                 )
                 for entry in filter(None, entries.split(b"\0")):
                     metadata, name = entry.split(b"\t", 1)
@@ -44,7 +80,9 @@ def scan(root, mode):
                         subprocess.check_output(
                             ["git", "cat-file", "blob", os.fsdecode(blob)],
                             cwd=root,
+                            env=environment,
                             timeout=30,
+                            stderr=subprocess.DEVNULL,
                         )
                     )
             else:
@@ -58,7 +96,9 @@ def scan(root, mode):
                         "-z",
                     ],
                     cwd=root,
+                    env=environment,
                     timeout=30,
+                    stderr=subprocess.DEVNULL,
                 )
                 for name in set(filter(None, names.split(b"\0"))):
                     relative = Path(os.fsdecode(name))
@@ -81,15 +121,23 @@ def scan(root, mode):
             timeout=240,
             check=False,
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
         )
-        if result.returncode:
-            print(f"secret scan failed (exit {result.returncode}); output suppressed")
-        return result.returncode
+        if result.returncode == 23:
+            print("secret scan detected a finding; output suppressed")
+            return 1
+        if result.returncode or result.stderr:
+            print("secret scan incomplete or failed; output suppressed")
+            return 2
+        return 0
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("mode", choices=["worktree", "staged", "history"])
     args = parser.parse_args()
-    raise SystemExit(scan(Path(__file__).resolve().parents[1], args.mode))
+    try:
+        raise SystemExit(scan(Path(__file__).resolve().parents[1], args.mode))
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        print("secret scan incomplete or failed; output suppressed")
+        raise SystemExit(2) from None
