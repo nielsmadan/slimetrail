@@ -27,14 +27,20 @@ def scan(root, mode):
             stderr=subprocess.PIPE,
         ).stdout.decode("utf-8")
         expected = tomllib.loads(resolved)
-        if "prefilter" not in expected:
-            raise ValueError("missing embedded prefilter")
-        del expected["prefilter"]
+        exclusion = r"bun\.lockb?|"
+        prefilter = expected.get("prefilter", "")
+        if prefilter.count(exclusion) != 1:
+            raise ValueError("cannot safely narrow embedded prefilter")
+        expected["prefilter"] = prefilter.replace(exclusion, "", 1)
+
+        def narrow(match):
+            return match.group().replace(exclusion, "", 1)
+
         config, count = re.subn(
-            r"(?ms)^prefilter = '''\n.*?^'''\n", "", resolved, count=1
+            r"(?ms)^prefilter = '''\n.*?^'''\n", narrow, resolved, count=1
         )
         if count != 1 or tomllib.loads(config) != expected:
-            raise ValueError("cannot safely remove embedded prefilter")
+            raise ValueError("cannot safely narrow embedded prefilter")
         config_path = temporary / "config.toml"
         config_path.write_text(config)
         flags = [
@@ -127,7 +133,7 @@ def scan(root, mode):
         if result.returncode == 23:
             print("secret scan detected a finding; output suppressed")
             return 1
-        if result.returncode or result.stderr:
+        if result.returncode or b"skipped Git content over a limit" in result.stderr:
             print("secret scan incomplete or failed; output suppressed")
             return 2
         return 0

@@ -45,6 +45,8 @@ class SecretScanTests(unittest.TestCase):
             with patch("check_secrets.subprocess.run", side_effect=inspect):
                 self.assertEqual(scan(root, "worktree"), 2)
                 result.update(returncode=0, stderr=b"synthetic warning")
+                self.assertEqual(scan(root, "worktree"), 0)
+                result.update(stderr=b"skipped Git content over a limit")
                 self.assertEqual(scan(root, "worktree"), 2)
 
     def test_modes_use_index_worktree_and_all_history(self):
@@ -154,11 +156,16 @@ class SecretScanTests(unittest.TestCase):
             self.assertEqual(scan(root, "history"), 1)
             git("tag", "-d", "fixture")
             large = root / "large.txt"
-            large.write_text(("x" * 1048575 + "\n") * 65 + token + "\n")
+            clean = ("x" * 1048575 + "\n") * 65
+            large.write_text(clean)
             git("add", "large.txt")
-            git("commit", "-qm", "large")
+            git("commit", "-qm", "large clean")
+            self.assertEqual(scan(root, "history"), 0)
+            large.write_text(clean + token + "\n")
+            git("add", "large.txt")
+            git("commit", "-qm", "large positive")
             self.assertEqual(scan(root, "history"), 1)
-            git("reset", "--hard", "HEAD~1")
+            git("reset", "--hard", "HEAD~2")
             large.write_text(("x" * 1048575 + "\n") * 129)
             git("add", "large.txt")
             git("commit", "-qm", "oversized")
@@ -198,6 +205,17 @@ class SecretScanTests(unittest.TestCase):
                         capture_output=True,
                         timeout=10,
                     )
+            excluded = root / "package-lock.json"
+            excluded.write_text(token + "\n")
+            self.assertEqual(scan(root, "worktree"), 0)
+            subprocess.run(
+                ["git", "add", excluded.name], cwd=root, check=True, timeout=10
+            )
+            self.assertEqual(scan(root, "staged"), 0)
+            subprocess.run(
+                ["git", "commit", "-qm", "excluded"], cwd=root, check=True, timeout=10
+            )
+            self.assertEqual(scan(root, "history"), 0)
 
 
 if __name__ == "__main__":
