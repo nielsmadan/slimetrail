@@ -153,9 +153,15 @@ class SecretScanTests(unittest.TestCase):
             git("tag", "-a", "fixture", "-m", token)
             self.assertEqual(scan(root, "history"), 1)
             git("tag", "-d", "fixture")
-            (root / "large.txt").write_text(("x" * 1048575 + "\n") * 65)
+            large = root / "large.txt"
+            large.write_text(("x" * 1048575 + "\n") * 65 + token + "\n")
             git("add", "large.txt")
             git("commit", "-qm", "large")
+            self.assertEqual(scan(root, "history"), 1)
+            git("reset", "--hard", "HEAD~1")
+            large.write_text(("x" * 1048575 + "\n") * 129)
+            git("add", "large.txt")
+            git("commit", "-qm", "oversized")
             self.assertEqual(scan(root, "history"), 2)
 
     def test_bun_lockfiles_are_scanned(self):

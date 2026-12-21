@@ -38,7 +38,7 @@ pre-push runs `just check-all` through `curtains run`, so pushing needs `curtain
 `just release` skips the check when the push already passed it. Betterleaks uses its embedded rules
 without the default path prefilter, with validation and analysis disabled. Scan output is suppressed
 to avoid exposing findings. Exit 1 indicates a finding; exit 2 indicates a failure or incomplete scan.
-Warnings also fail the check, including when a Git blob exceeds the default 64 MiB limit. The staged
+Warnings also fail the check, including when a Git blob exceeds the 128 MiB limit. The staged
 scan reads index blobs; the worktree scan reads tracked and unignored files; the history scan includes
 refs, merges, Git notes, commit messages and tag messages, including in linked worktrees. Filesystem
 scans skip symlinks; the worktree scan excludes private `.local` indexes.
