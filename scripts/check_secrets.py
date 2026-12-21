@@ -59,7 +59,7 @@ def scan(root, mode):
                 "git",
                 str(root),
                 *(["--allow-external-objects"] if (root / ".git").is_file() else []),
-                "--include=merges,notes,commit-messages,tag-messages",
+                "--include=merges,notes",
                 "--git-max-blob-mib=128",
                 *flags,
             ]

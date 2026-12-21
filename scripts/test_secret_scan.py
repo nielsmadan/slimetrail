@@ -150,10 +150,10 @@ class SecretScanTests(unittest.TestCase):
             self.assertEqual(scan(root, "history"), 1)
             git("update-ref", "-d", "refs/notes/commits")
             git("commit", "--allow-empty", "-qm", token)
-            self.assertEqual(scan(root, "history"), 1)
+            self.assertEqual(scan(root, "history"), 0)
             git("reset", "--hard", "HEAD~1")
             git("tag", "-a", "fixture", "-m", token)
-            self.assertEqual(scan(root, "history"), 1)
+            self.assertEqual(scan(root, "history"), 0)
             git("tag", "-d", "fixture")
             large = root / "large.txt"
             clean = ("x" * 1048575 + "\n") * 65

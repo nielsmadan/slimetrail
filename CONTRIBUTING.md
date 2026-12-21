@@ -41,7 +41,7 @@ suppressed to avoid exposing findings. Exit 1 indicates a finding; exit 2 indica
 Git content limit warning, including when a blob exceeds 128 MiB. Other warnings do not fail the scan.
 The staged
 scan reads index blobs; the worktree scan reads tracked and unignored files; the history scan includes
-refs, merges, Git notes, commit messages and tag messages, including in linked worktrees. Filesystem
+refs, merges and Git notes, including in linked worktrees. Filesystem
 scans skip symlinks; the worktree scan excludes private `.local` indexes.
 
 ## Code and tests
