@@ -27,7 +27,7 @@ explicit `just install`.
 | `just check-all` | `just check` plus dependency policy, unused dependencies, workflow lint and rustdoc with warnings denied |
 | `just dependency-policy` | cargo-deny advisories, licenses, sources and version policy |
 | `just check-dist` | Assemble `dist/` from downloaded `binaries/binary-<target>/slimetrail` build artifacts and check the binary version against `Cargo.toml` |
-| `just check-secret-history` | Redacted Gitleaks scan of reachable history |
+| `just check-secret-history` | Betterleaks scan of reachable Git history |
 | `just coverage` | LLVM coverage summary, HTML and LCOV under `.cache/coverage` |
 | `just bench` | Release build, synthetic search measurements, and incremental and cleanup validation |
 | `just build` | Host release binary under `target/release` |
@@ -35,8 +35,12 @@ explicit `just install`.
 
 The pre-commit hook checks changed Rust and Python files and scans staged changes for secrets;
 pre-push runs `just check-all` through `curtains run`, so pushing needs `curtains` on `PATH` and
-`just release` skips the check when the push already passed it. Secret scans never follow symlinks,
-and the worktree scan covers tracked and unignored files only, excluding private `.local` indexes.
+`just release` skips the check when the push already passed it. Betterleaks uses its embedded rules,
+with validation and analysis disabled. Scan output is suppressed to avoid exposing findings; a nonzero
+exit reports a finding or scanner failure. The staged scan reads index blobs, the worktree scan reads
+tracked and unignored files, and the history scan includes non-note refs and merge patches, including
+in linked worktrees. Filesystem scans skip symlinks; the worktree scan excludes private `.local` indexes.
+Betterleaks skips Git blobs larger than its default 64 MiB limit and does not scan Git notes by default.
 
 ## Code and tests
 

@@ -10,7 +10,7 @@ CARGO_MACHETE_VERSION="0.9.2"
 CARGO_LLVM_COV_VERSION="0.9.1"
 RUFF_VERSION="0.16.9"
 ACTIONLINT_VERSION="1.7.12"
-GITLEAKS_VERSION="8.24.3"
+BETTERLEAKS_VERSION="2.0.3"
 
 platform() {
     local os arch
@@ -31,8 +31,8 @@ platform() {
             ruff_sha="33d35394499094cf6eb90f730dc82f11c0fab05d176378ae4f67de985ecc4146"
             actionlint_asset="actionlint_1.7.12_darwin_arm64.tar.gz"
             actionlint_sha="aba9ced2dee8d27fecca3dc7feb1a7f9a52caefa1eb46f3271ea66b6e0e6953f"
-            gitleaks_asset="gitleaks_8.24.3_darwin_arm64.tar.gz"
-            gitleaks_sha="b90f13bb8c90ab72083d9b0c842e39dafb82c0e5c3f872f407366b7a58909013"
+            betterleaks_asset="betterleaks_2.0.3_darwin_arm64.tar.gz"
+            betterleaks_sha="66b4ee570aeb0a8183503c89f39c5f619a526756ddc07ceaf67e7903754b7fce"
             ;;
         Darwin/x86_64)
             rust_target="x86_64-apple-darwin"
@@ -48,8 +48,8 @@ platform() {
             ruff_sha="e98ea259a021c87d3a1f8bf18639d2e32dcd45cb2ef1afcb41b13e295de1e2b3"
             actionlint_asset="actionlint_1.7.12_darwin_amd64.tar.gz"
             actionlint_sha="5b44c3bc2255115c9b69e30efc0fecdf498fdb63c5d58e17084fd5f16324c644"
-            gitleaks_asset="gitleaks_8.24.3_darwin_x64.tar.gz"
-            gitleaks_sha="41c44ae8ad1d6eef57d4526ad0fd67d8129eee9a856f55c2b3b9395fd3d9ec0f"
+            betterleaks_asset="betterleaks_2.0.3_darwin_x64.tar.gz"
+            betterleaks_sha="3a6dd8b2ccef0d6afedb5cffa32b5fcdafd19dda249f4df6a7366ab3f3c364a4"
             ;;
         Linux/aarch64|Linux/arm64)
             rust_target="aarch64-unknown-linux-gnu"
@@ -65,8 +65,8 @@ platform() {
             ruff_sha="a13061e8f471b49c9d2aa284c32dd54a0e5534d702d1a44e1d7f4c875569586d"
             actionlint_asset="actionlint_1.7.12_linux_arm64.tar.gz"
             actionlint_sha="325e971b6ba9bfa504672e29be93c24981eeb1c07576d730e9f7c8805afff0c6"
-            gitleaks_asset="gitleaks_8.24.3_linux_arm64.tar.gz"
-            gitleaks_sha="5f2edbe1f49f7b920f9e06e90759947d3c5dfc16f752fb93aaafc17e9d14cf07"
+            betterleaks_asset="betterleaks_2.0.3_linux_arm64.tar.gz"
+            betterleaks_sha="8790663ed57553f56aa8b750773c745fc900a5bf88055a224317fea37f096927"
             ;;
         Linux/x86_64|Linux/amd64)
             rust_target="x86_64-unknown-linux-gnu"
@@ -82,8 +82,8 @@ platform() {
             ruff_sha="1bfbb819b5d4f9af501748862276b60e412d336034d99387691a4d4bce7a6f13"
             actionlint_asset="actionlint_1.7.12_linux_amd64.tar.gz"
             actionlint_sha="8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
-            gitleaks_asset="gitleaks_8.24.3_linux_x64.tar.gz"
-            gitleaks_sha="9991e0b2903da4c8f6122b5c3186448b927a5da4deef1fe45271c3793f4ee29c"
+            betterleaks_asset="betterleaks_2.0.3_linux_x64.tar.gz"
+            betterleaks_sha="08300905d9c526a19712779ba05084a734ed9fdcc633da72a8ec4a708a6ba2ac"
             ;;
         *)
             printf 'error: unsupported platform %s/%s\n' "$os" "$arch" >&2
@@ -160,7 +160,7 @@ doctor() {
     probe llvm-cov "$llvm_remedy" "$sysroot/lib/rustlib/$host/bin/llvm-cov" --version || failed=1
     probe llvm-profdata "$llvm_remedy" "$sysroot/lib/rustlib/$host/bin/llvm-profdata" --version || failed=1
     probe timeout 'install coreutils' timeout 1 true || failed=1
-    for tool in lefthook cargo-deny cargo-machete ruff actionlint gitleaks; do
+    for tool in lefthook cargo-deny cargo-machete ruff actionlint betterleaks; do
         probe "$tool" 'run just setup-tools' "$BIN/$tool" --version || failed=1
     done
     probe cargo-llvm-cov 'run just setup-tools' "$BIN/cargo-llvm-cov" llvm-cov --version || failed=1
@@ -185,8 +185,8 @@ case "${1:-}" in
         "https://github.com/astral-sh/ruff/releases/download/$RUFF_VERSION"
     install_binary actionlint "$actionlint_asset" "$actionlint_sha" \
         "https://github.com/rhysd/actionlint/releases/download/v$ACTIONLINT_VERSION"
-    install_binary gitleaks "$gitleaks_asset" "$gitleaks_sha" \
-        "https://github.com/gitleaks/gitleaks/releases/download/v$GITLEAKS_VERSION"
+    install_binary betterleaks "$betterleaks_asset" "$betterleaks_sha" \
+        "https://github.com/betterleaks/betterleaks/releases/download/v$BETTERLEAKS_VERSION"
         ;;
     doctor) doctor ;;
     *) printf 'usage: %s {setup-tools|doctor}\n' "$0" >&2; exit 2 ;;
