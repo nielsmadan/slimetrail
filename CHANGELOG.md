@@ -7,6 +7,13 @@ land in a minor release and are called out explicitly.
 Don't edit this file by hand or add an `Unreleased` section; `curtains` refuses to release while
 one is present.
 
+## 0.4.0 - 2026-12-23
+
+### Features
+
+- Read a session's last entries without the index
+- Add Antigravity CLI session support
+
 ## 0.3.1 - 2026-12-10
 
 No user-facing changes.
