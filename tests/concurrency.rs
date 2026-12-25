@@ -34,7 +34,10 @@ impl Drop for Worker {
 
 fn worker(ctx: &Context, mode: &str) -> Worker {
     let config = ctx.cwd.join("worker-context.json");
-    fs::write(&config, serde_json::to_vec(ctx).unwrap()).unwrap();
+    let staged = config.with_extension("tmp");
+    fs::write(&staged, serde_json::to_vec(ctx).unwrap()).unwrap();
+    // A worker started earlier may still be reading the file.
+    fs::rename(&staged, &config).unwrap();
     Worker(
         Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "index_worker", "--ignored", "--nocapture"])
