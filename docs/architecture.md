@@ -190,7 +190,9 @@ but excluded from current query results.
 `exclude::Guard` from it and asks it about a path before opening or listing that path; shared
 databases filter listed IDs in SQL. A reader that left something out sets `Discovery::excluded`,
 which travels apart from diagnostics because those make a result incomplete. The API adds
-`sessions_excluded` after it has computed `incomplete`, and the note is never stored. As a second
+`sessions_excluded` after it has computed `incomplete`, and the note is never stored. The guard also
+records which entries it matched. A reader hands them on in `Discovery::matches`, and
+`exclude::Matches` works out which entries matched nothing in the stores the run enumerated. As a second
 line, `src/sources/mod.rs` wraps every reader when there is a list and drops excluded sessions the
 reader still found.
 

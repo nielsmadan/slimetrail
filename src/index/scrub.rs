@@ -1,7 +1,8 @@
 use super::{STAGING, lock, postings, schema, search_refresh, store};
 use crate::{
     Agent, Context, Error, Exclusions, ForgetOptions, ForgetStats, Observer, RefreshEvent, Result,
-    Roots, SessionKey, exclude::Guard,
+    Roots, SessionKey,
+    exclude::{Guard, Matches},
 };
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
@@ -136,9 +137,10 @@ pub(super) fn ensure(
     directory: &Path,
     timeout: Duration,
     observer: Option<&dyn Observer>,
-) -> Result<()> {
+) -> Result<Matches> {
+    let mut cleared = Matches::default();
     if ctx.exclusions.is_empty() {
-        return Ok(());
+        return Ok(cleared);
     }
     sweep_scratch(ctx)?;
     let started = Instant::now();
@@ -150,11 +152,13 @@ pub(super) fn ensure(
                 other => other,
             })?;
             if clean(&ctx.exclusions, directory)? {
-                return Ok(());
+                return Ok(cleared);
             }
         }
         if let Some(_alone) = lock::alone(directory, left.min(RETRY))? {
-            return scrub(ctx, directory, None, &Rewrite::IfNeeded, observer).map(|_| ());
+            let (_, matching) = scrub(ctx, directory, None, &Rewrite::IfNeeded, observer)?;
+            cleared.add_entries(&matching);
+            return Ok(cleared);
         }
         if started.elapsed() >= timeout {
             return Err(Error::ExclusionsBusy);
@@ -208,7 +212,7 @@ pub(crate) fn forget(
     }
     let directory = lock::validate(ctx)?;
     let _alone = lock::alone(&directory, *wait)?.ok_or(Error::ExclusionsBusy)?;
-    scrub(ctx, &directory, None, &Rewrite::Always, *observer)
+    scrub(ctx, &directory, None, &Rewrite::Always, *observer).map(|(stats, _)| stats)
 }
 
 fn sweep_scratch(ctx: &Context) -> Result<()> {
@@ -256,7 +260,7 @@ fn scrub(
     own_staging: Option<&Path>,
     rewrite: &Rewrite,
     observer: Option<&dyn Observer>,
-) -> Result<ForgetStats> {
+) -> Result<(ForgetStats, Exclusions)> {
     schema::preflight(directory)?;
     let staging = directory.join(STAGING);
     lock::clear(&staging, own_staging)?;
@@ -267,12 +271,13 @@ fn scrub(
         schema::remove_database(directory)?;
         sync(directory)?;
         record(directory, &ctx.exclusions, 0)?;
-        return Ok(ForgetStats {
+        let stats = ForgetStats {
             removed: 0,
             indexes_removed: indexes_removed + u64::from(abandoned),
             unmatched: ctx.exclusions.entries(),
             unrecognized_files: unrecognized(directory)?,
-        });
+        };
+        return Ok((stats, Exclusions::default()));
     };
     let seq = schema::refresh_seq(&connection)?;
     let known = recorded(directory, seq)?;
@@ -293,12 +298,13 @@ fn scrub(
     sync(directory)?;
     record(directory, &known.union(ctx.exclusions.clone()), seq)?;
     let sessions: BTreeSet<_> = found.rows.into_iter().map(|row| row.key).collect();
-    Ok(ForgetStats {
+    let stats = ForgetStats {
         removed: sessions.len() as u64,
         indexes_removed,
         unmatched: ctx.exclusions.clone().without(&found.matching).entries(),
         unrecognized_files: unrecognized(directory)?,
-    })
+    };
+    Ok((stats, found.matching))
 }
 
 fn remove_other_indexes(directory: &Path) -> Result<u64> {

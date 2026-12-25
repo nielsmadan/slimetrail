@@ -525,6 +525,7 @@ impl FileReader {
             advisories: marks.map(|marks| marks.advisories).unwrap_or_default(),
             complete_agents,
             excluded,
+            matches: self.guard.met(),
         }
     }
 

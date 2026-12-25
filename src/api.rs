@@ -93,7 +93,7 @@ fn entries_in(
     let found = session.is_some();
     let envelope = with_data(status, session);
     Ok(if found {
-        envelope
+        index.noting_unmatched(envelope)
     } else {
         index.noting_exclusions(envelope)
     })

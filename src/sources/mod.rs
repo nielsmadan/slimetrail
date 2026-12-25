@@ -124,6 +124,7 @@ impl Guarded {
             .sessions
             .retain(|raw| !self.guard.excludes(&raw.key, &raw.dependencies));
         found.excluded |= found.sessions.len() < count;
+        found.matches.add(&self.guard.met());
         found
     }
 }

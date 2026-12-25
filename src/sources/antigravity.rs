@@ -323,7 +323,7 @@ impl Antigravity {
 
     fn discover_where(&self, wanted: Option<&str>) -> Discovery {
         if self.guard.hides(&self.root) {
-            return Discovery::left_out(AGENT);
+            return Discovery::left_out(AGENT, &self.guard);
         }
         let mut discovery = Discovery {
             excluded: self.guard.hides_any(&shared_metadata(&self.root)),
@@ -392,6 +392,7 @@ impl Antigravity {
                 "Antigravity conversation summary database is unavailable",
             ));
         }
+        discovery.matches = self.guard.met();
         discovery.diagnostics.extend(catalog.diagnostics);
         discovery.advisories.extend(catalog.advisories);
         if discovery.diagnostics.is_empty() {

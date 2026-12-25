@@ -1,7 +1,7 @@
 use super::{IndexSession, lock, refresh, store};
 use crate::{
-    Context, Diagnostic, Discovery, DiscoveryCache, Entry, Envelope, Error, RawSession, Result,
-    Session, SessionKey, exclude,
+    Diagnostic, Discovery, DiscoveryCache, Entry, Envelope, Error, RawSession, Result, Session,
+    SessionKey,
     sources::{ParsedSession, PrefixCheck, Resume, Source},
 };
 use std::{
@@ -42,15 +42,8 @@ impl IndexSession {
             raw,
             indexed,
             mut diagnostics,
-            excluded,
-        } = discover(
-            reader.as_ref(),
-            &self.context,
-            key,
-            previous,
-            self.session(key)?,
-        );
-        self.note_excluded(excluded);
+            ..
+        } = self.discover(reader.as_ref(), key, previous, self.session(key)?);
         if let Some(session) = indexed.as_ref()
             && raw
                 .as_ref()
@@ -92,8 +85,7 @@ impl IndexSession {
     ) -> Result<Envelope<Session>> {
         let mut staged = self.stage_exact(reader, &raw, bounds)?;
         if staged.is_none() {
-            let found = discover(reader, &self.context, &raw.key, previous, None);
-            self.note_excluded(found.excluded);
+            let found = self.discover(reader, &raw.key, previous, None);
             diagnostics = found.diagnostics;
             if let Some(fresh) = found.raw {
                 raw = fresh;
@@ -136,9 +128,25 @@ impl IndexSession {
         diagnostics: Vec<Diagnostic>,
     ) -> Result<Envelope<Session>> {
         match session {
-            Some(session) => Ok(found(session, diagnostics)),
-            None => missing(diagnostics, self.left_out()),
+            Some(session) => Ok(self.noting_unmatched(found(session, diagnostics))),
+            None => {
+                missing(diagnostics, self.left_out()).map(|found| self.noting_exclusions(found))
+            }
         }
+    }
+
+    fn discover(
+        &self,
+        reader: &dyn Source,
+        key: &SessionKey,
+        previous: &DiscoveryCache,
+        indexed: Option<Session>,
+    ) -> ExactSource {
+        let found = reader.discover(&self.context, previous);
+        if let Ok(discovery) = &found {
+            self.note_discovery(key.agent, discovery);
+        }
+        select(found, key, indexed)
     }
 
     fn stage_exact(
@@ -213,16 +221,6 @@ pub(super) fn parse_verified(
         parsed.diagnostics.push(partial(raw));
     }
     Ok(Some(parsed))
-}
-
-fn discover(
-    reader: &dyn Source,
-    context: &Context,
-    key: &SessionKey,
-    previous: &DiscoveryCache,
-    indexed: Option<Session>,
-) -> ExactSource {
-    select(reader.discover(context, previous), key, indexed)
 }
 
 pub(super) fn select(
@@ -301,11 +299,10 @@ pub(super) const fn found<T>(data: T, diagnostics: Vec<Diagnostic>) -> Envelope<
     }
 }
 
-pub(super) fn missing<T>(mut diagnostics: Vec<Diagnostic>, excluded: bool) -> Result<Envelope<T>> {
+pub(super) fn missing<T>(diagnostics: Vec<Diagnostic>, excluded: bool) -> Result<Envelope<T>> {
     if diagnostics.is_empty() {
         return Err(not_found(excluded));
     }
-    diagnostics.extend(excluded.then(exclude::note));
     Ok(Envelope {
         version: 1,
         incomplete: true,

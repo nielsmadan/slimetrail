@@ -42,7 +42,10 @@ slimetrail 0.4.0 uses the same index file and knows nothing of the record, but i
 `refresh_seq` on every refresh. The record stores that number and counts only while it is still the
 index's own. This avoids an index version bump, which would make every user rebuild.
 
-A left-out session is reported by the informational `sessions_excluded` diagnostic.
+A left-out session is reported by the informational `sessions_excluded` diagnostic. The same
+diagnostic names list entries that matched nothing, since a mistyped entry protects nothing. For the
+same reason a config file that was asked for by name but does not exist stops the run: a list must
+not vanish silently.
 
 Rejected alternatives:
 

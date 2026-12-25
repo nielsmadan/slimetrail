@@ -37,7 +37,7 @@ impl Fixture {
     }
 
     fn session(&self, id: &str, text: &str) -> PathBuf {
-        let record = json!({"type":"user","sessionId":id,"uuid":"u1","cwd":"/fixture/project","message":{"role":"user","content":text}});
+        let record = json!({"type":"user","sessionId":id,"uuid":"u1","cwd":"/fixture/project","timestamp":"2026-08-10T10:00:00Z","message":{"role":"user","content":text}});
         self.write(
             &format!(".claude/projects/app-{id}/{id}.jsonl"),
             &format!("{record}\n"),
@@ -108,7 +108,9 @@ impl Fixture {
     }
 
     fn wait_for_worker(&self) {
-        let lease = File::open(self.at("index/search-refresh.lock")).unwrap();
+        let Ok(lease) = File::open(self.at("index/search-refresh.lock")) else {
+            return;
+        };
         let started = Instant::now();
         while matches!(lease.try_lock(), Err(TryLockError::WouldBlock)) {
             assert!(started.elapsed() < Duration::from_secs(20));
@@ -297,4 +299,137 @@ fn the_background_refresh_keeps_the_exclusions_of_its_search() {
     assert_eq!(fixture.indexed(), [SHOWN]);
     let index = fixture.at("index");
     assert!(Path::new(&index).join("search-refresh-queue.json").exists());
+}
+
+fn note(value: &Value) -> &str {
+    assert_eq!(value["incomplete"], false);
+    let diagnostics = value["diagnostics"].as_array().unwrap();
+    let mut notes = diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic["code"] == "sessions_excluded");
+    let note = notes.next().unwrap();
+    assert!(notes.next().is_none(), "{value}");
+    note["message"].as_str().unwrap()
+}
+
+const NOTHING: &str = "List entries that matched nothing in the stores this run looked at: ";
+
+#[test]
+fn every_command_that_enumerates_names_the_entries_that_matched_nothing() {
+    let fixture = Fixture::new();
+    let sessions = ["claude:held-0001", "claude:OPEN-0002", "codex:open-0003"];
+    let inside = fixture.at(".claude/projects/*/open-0002.jsonl");
+    let inside = inside.to_str().unwrap();
+    let unseen = fixture.at(".codex/sessions/gone.jsonl");
+    let paths = ["/nowhere/one.jsonl", inside, unseen.to_str().unwrap()];
+    let list = fixture.list("list.json", &sessions, &paths);
+    let root = fs::canonicalize(fixture.temp.path()).unwrap();
+    let inside = root.join(".claude/projects/*/open-0002.jsonl");
+    let mut named = [
+        "/nowhere/one.jsonl".to_owned(),
+        inside.display().to_string(),
+    ];
+    named.sort();
+    let named = named.join(", ");
+    for command in [
+        &["search", "words"][..],
+        &["sessions"],
+        &["timeline", "--since", "2026-01-01", "--until", "2026-01-02"],
+        &["index"],
+        &["search", "words"],
+    ] {
+        let found = fixture.json(&[command, &["--exclude-file", &list]].concat(), 0);
+        let expected = format!(
+            "Sessions or files on the exclusion list were left out. {NOTHING}{named}. List entries that matched nothing in those stores outside the folders left out: claude:OPEN-0002"
+        );
+        assert_eq!(note(&found), expected, "{command:?}");
+        fixture.wait_for_worker();
+    }
+    let read = fixture.json(&["read", "claude:open-0002", "--exclude-file", &list], 0);
+    let message = note(&read);
+    assert!(
+        message.starts_with(&format!("{NOTHING}{named}. ")),
+        "{message}"
+    );
+    assert!(message.ends_with(": claude:OPEN-0002"), "{message}");
+}
+
+#[test]
+fn an_entry_below_a_left_out_folder_is_not_called_unmatched() {
+    let fixture = Fixture::new();
+    let folder = fixture.at(".claude/projects/app-held-0001");
+    let file = folder.join("held-0001.jsonl");
+    let paths = [folder.to_str().unwrap(), file.to_str().unwrap()];
+    let list = fixture.list("list.json", &[], &paths);
+    let found = fixture.json(&["sessions", "--exclude-file", &list], 0);
+    assert_eq!(
+        note(&found),
+        "Sessions or files on the exclusion list were left out"
+    );
+    let list = fixture.list("list.json", &["claude:other-0009"], &paths);
+    let found = fixture.json(&["sessions", "--exclude-file", &list], 0);
+    assert!(
+        note(&found).ends_with(
+            "matched nothing in those stores outside the folders left out: claude:other-0009"
+        ),
+        "{}",
+        note(&found)
+    );
+}
+
+#[test]
+fn a_listed_session_is_refused_by_name_before_a_store_is_read() {
+    let fixture = Fixture::new();
+    let list = fixture.list("list.json", &["claude:held-0001"], &[]);
+    for command in ["read", "entries", "tail"] {
+        let command = [command, "claude:held-0001", "--exclude-file", &list];
+        let refused = fixture.json(&command, 2);
+        let message = refused["diagnostics"][0]["message"].as_str().unwrap();
+        assert!(
+            message.contains("session claude:held-0001 is on the exclusion list"),
+            "{message}"
+        );
+    }
+}
+
+#[test]
+fn a_config_file_that_was_named_must_exist() {
+    let fixture = Fixture::new();
+    let missing = fixture.at("missing.toml");
+    let missing = missing.to_str().unwrap();
+    let run = |config: Option<&str>, args: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_slimetrail"));
+        command
+            .env_clear()
+            .env("HOME", fixture.temp.path())
+            .env("TMPDIR", fixture.temp.path())
+            .env("TZ", "UTC")
+            .current_dir(fixture.temp.path())
+            .args(["--agent", "claude", "--scope", "all"])
+            .args(args);
+        if let Some(config) = config {
+            command.env("SLIMETRAIL_CONFIG", config);
+        }
+        command.output().unwrap()
+    };
+    let commands = [&["sessions"][..], &["index", "--coverage", "full"]];
+    for command in commands {
+        let failed = run(Some(missing), command);
+        assert_eq!(failed.status.code(), Some(2), "{command:?}");
+        let stderr = String::from_utf8(failed.stderr).unwrap();
+        assert!(stderr.contains(missing), "{stderr}");
+    }
+    let config = fixture.at(".config/slimetrail/config.toml");
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(missing, &config).unwrap();
+    for command in commands {
+        let failed = run(None, command);
+        assert_eq!(failed.status.code(), Some(2), "{command:?}");
+        let stderr = String::from_utf8(failed.stderr).unwrap();
+        assert!(stderr.contains(config.to_str().unwrap()), "{stderr}");
+    }
+    assert!(!Path::new(missing).exists());
+    assert!(!fixture.at(".local").exists());
+    fs::remove_file(&config).unwrap();
+    assert_eq!(run(None, &["sessions"]).status.code(), Some(0));
 }

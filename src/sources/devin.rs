@@ -322,35 +322,19 @@ fn discovery(
     let dependencies = sqlite::dependencies(path);
     let complete_agents = BTreeSet::from([Agent::Devin]);
     if guard.hides_any(&dependencies) {
-        return Ok(Discovery::left_out(Agent::Devin));
+        return Ok(Discovery::left_out(Agent::Devin, guard));
     }
     let (snapshot, _) = sqlite::snapshot_at(path, staging)?;
     let connection = sqlite::open(&snapshot)?;
     let transaction = connection.unchecked_transaction()?;
     let queries = Queries::new(&transaction)?;
     let hidden = guard.ids(Agent::Devin);
-    let rows = transaction
-        .prepare(&format!(
-            "{} WHERE {}",
-            queries.sessions,
-            sqlite::unlisted("id")
-        ))?
-        .query_map([&hidden], |row| {
-            Ok((row.get::<_, String>(0)?, sqlite::row_values(row)?))
-        })?
-        .collect::<std::result::Result<Vec<(String, Vec<Value>)>, _>>()?;
+    let rows = session_rows(&transaction, &queries, &hidden)?;
     let mut by_id = BTreeMap::new();
     for (id, row) in &rows {
         by_id.entry(id.as_str()).or_insert(row);
     }
-    let nodes = sqlite::aggregates(
-        &transaction,
-        &format!(
-            "SELECT session_id, count(*), max(node_id), max(rowid) FROM message_nodes WHERE {} GROUP BY session_id",
-            sqlite::unlisted("session_id")
-        ),
-        &hidden,
-    )?;
+    let nodes = node_totals(&transaction, &hidden)?;
     let aggregate = |id: &str| nodes.get(id).cloned().unwrap_or(Value::Null);
     let parents = rows
         .iter()
@@ -358,8 +342,8 @@ fn discovery(
     let (left_out, children): (Vec<_>, Vec<_>) = subagent_heads(&transaction, &queries, None)?
         .into_iter()
         .partition(|(session, agent, _)| guard.lists(&key(&format!("{session}/{agent}"))));
-    let excluded =
-        !left_out.is_empty() || sqlite::lists_rows(&transaction, "sessions", "id", &hidden)?;
+    let excluded = sqlite::lists_rows(&transaction, "sessions", "id", guard, Agent::Devin)?
+        || !left_out.is_empty();
     let children = children
         .into_iter()
         .filter_map(|(session, agent, head)| {
@@ -412,8 +396,37 @@ fn discovery(
         sessions,
         complete_agents,
         excluded,
+        matches: guard.met(),
         ..Discovery::default()
     })
+}
+
+fn session_rows(
+    connection: &Connection,
+    queries: &Queries,
+    hidden: &str,
+) -> Result<Vec<(String, Vec<Value>)>> {
+    Ok(connection
+        .prepare(&format!(
+            "{} WHERE {}",
+            queries.sessions,
+            sqlite::unlisted("id")
+        ))?
+        .query_map([hidden], |row| {
+            Ok((row.get::<_, String>(0)?, sqlite::row_values(row)?))
+        })?
+        .collect::<std::result::Result<_, _>>()?)
+}
+
+fn node_totals(connection: &Connection, hidden: &str) -> Result<BTreeMap<String, Value>> {
+    sqlite::aggregates(
+        connection,
+        &format!(
+            "SELECT session_id, count(*), max(node_id), max(rowid) FROM message_nodes WHERE {} GROUP BY session_id",
+            sqlite::unlisted("session_id")
+        ),
+        hidden,
+    )
 }
 
 fn seconds(value: Option<i64>) -> Option<Timestamp> {
@@ -789,5 +802,31 @@ impl Source for Devin {
             state: Some(content.finish()),
             recheck: false,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_rows_and_totals_leave_out_listed_sessions() {
+        let store = Connection::open_in_memory().unwrap();
+        store
+            .execute_batch(include_str!("../../tests/fixtures/devin-schema.sql"))
+            .unwrap();
+        for id in ["held", "open"] {
+            store
+                .execute("INSERT INTO sessions(id) VALUES(?)", [id])
+                .unwrap();
+            store
+                .execute("INSERT INTO message_nodes(session_id,node_id,chat_message,created_at) VALUES(?,1,'{}',1)", [id])
+                .unwrap();
+        }
+        let queries = Queries::new(&store).unwrap();
+        let rows = session_rows(&store, &queries, r#"["held"]"#).unwrap();
+        assert_eq!(rows.iter().map(|(id, _)| id).collect::<Vec<_>>(), ["open"]);
+        let totals = node_totals(&store, r#"["held"]"#).unwrap();
+        assert_eq!(totals.keys().collect::<Vec<_>>(), ["open"]);
     }
 }

@@ -531,7 +531,7 @@ fn execute(
     let cwd = std::env::current_dir().map_err(output_error)?;
     let time_zone = zone(cli.common.time_zone.as_deref(), env)?;
     let filter = filter(&cli.common, env, &home, &cwd)?;
-    let config_path = config::path(&home, env);
+    let config_path = config::locate(&home, env)?;
     let (config, exclusions) = configure(cli, &config_path)?;
     let is_json = cli.common.format == "json";
     let indexing = matches!(cli.command, Command::Index { .. });
@@ -1582,7 +1582,7 @@ mod tests {
             ("HOME".into(), path("")),
             ("CODEX_HOME".into(), path("codex")),
             ("XDG_DATA_HOME".into(), path("data")),
-            ("SLIMETRAIL_CONFIG".into(), path("config.toml")),
+            ("XDG_CONFIG_HOME".into(), path("config")),
             ("TZ".into(), "UTC".into()),
         ]);
         env.extend(
@@ -1963,7 +1963,7 @@ mod tests {
             )],
         );
         assert!(run.stdout.contains("Changed needle"), "{}", run.stdout);
-        assert!(!root.join("config.toml").exists());
+        assert!(!root.join("config/slimetrail/config.toml").exists());
     }
 
     #[test]
@@ -1979,7 +1979,7 @@ mod tests {
         assert_eq!(run.code, 0);
         assert_eq!(run.prompt, "");
         assert!(run.stdout.contains("Changed needle"), "{}", run.stdout);
-        assert!(!root.join("config.toml").exists());
+        assert!(!root.join("config/slimetrail/config.toml").exists());
         assert_eq!(settings::<String>(root, "coverage_pending"), "full");
     }
 
@@ -2015,7 +2015,7 @@ mod tests {
         );
         assert_eq!(stored_coverage(root), "full");
         assert_eq!(
-            fs::read_to_string(root.join("config.toml")).unwrap(),
+            fs::read_to_string(root.join("config/slimetrail/config.toml")).unwrap(),
             "coverage = \"full\"\n"
         );
         let data: serde_json::Value = serde_json::from_str(&run.stdout).unwrap();
@@ -2027,7 +2027,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         published_then_changed(root);
-        fs::write(root.join("config.toml"), "coverage = \"full\"\n").unwrap();
+        fs::create_dir_all(root.join("config/slimetrail")).unwrap();
+        fs::write(
+            root.join("config/slimetrail/config.toml"),
+            "coverage = \"full\"\n",
+        )
+        .unwrap();
         let args = ["sessions", "--agent=codex"];
         let declined = invoke(root, &args, 0, "\n");
         assert_eq!(declined.code, 1);
@@ -2057,7 +2062,7 @@ mod tests {
         );
         assert_eq!(stored_coverage(root), "compact");
         assert_eq!(
-            fs::read_to_string(root.join("config.toml")).unwrap(),
+            fs::read_to_string(root.join("config/slimetrail/config.toml")).unwrap(),
             "coverage = \"full\"\n"
         );
     }
@@ -2077,7 +2082,7 @@ mod tests {
         assert_eq!(cold_read.code, 0);
         assert_eq!(cold_read.prompt, "");
         assert!(cold_read.stdout.contains("Gated needle"));
-        assert!(!root.join("config.toml").exists());
+        assert!(!root.join("config/slimetrail/config.toml").exists());
         published_then_changed(root);
         let changed = invoke(root, &entries, 0, "n\n");
         assert_eq!(changed.code, 0);

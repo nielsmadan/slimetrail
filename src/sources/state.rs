@@ -1,4 +1,7 @@
-use crate::{Agent, Diagnostic, Session, SessionKey};
+use crate::{
+    Agent, Diagnostic, Session, SessionKey,
+    exclude::{Guard, Matches},
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -119,10 +122,12 @@ pub struct Discovery {
     pub advisories: Vec<Diagnostic>,
     pub complete_agents: BTreeSet<Agent>,
     pub excluded: bool,
+    pub matches: Matches,
 }
 impl Discovery {
-    pub(crate) fn left_out(agent: Agent) -> Self {
+    pub(crate) fn left_out(agent: Agent, guard: &Guard) -> Self {
         Self {
+            matches: guard.met(),
             complete_agents: BTreeSet::from([agent]),
             excluded: true,
             ..Self::default()

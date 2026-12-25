@@ -33,6 +33,25 @@ pub fn path(home: &Path, env: &BTreeMap<String, String>) -> PathBuf {
     })
 }
 
+/// A config file that was asked for by name may name an exclusion list, so it has to exist.
+pub fn locate(home: &Path, env: &BTreeMap<String, String>) -> Result<PathBuf> {
+    let path = path(home, env);
+    let named = env.get("SLIMETRAIL_CONFIG").is_some_and(|s| !s.is_empty());
+    let missing = fs::metadata(&path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    if named && missing {
+        return Err(invalid(
+            &path,
+            &"SLIMETRAIL_CONFIG names it, but it does not exist",
+        ));
+    }
+    Ok(path)
+}
+
+fn dangling(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
+        && fs::metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
 fn invalid(path: &Path, reason: &dyn std::fmt::Display) -> Error {
     Error::InvalidArgument(format!("invalid config file {}: {reason}", path.display()))
 }
@@ -41,7 +60,14 @@ pub fn load(path: &Path) -> Result<Config> {
     let text = match fs::read_to_string(path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(Config::default());
+            return if path.ancestors().any(dangling) {
+                Err(invalid(
+                    path,
+                    &"it is a symlink to a file that does not exist",
+                ))
+            } else {
+                Ok(Config::default())
+            };
         }
         Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
             return Err(invalid(path, &"not UTF-8"));
@@ -74,16 +100,14 @@ pub fn load(path: &Path) -> Result<Config> {
 /// Rewriting invalid contents must not drop an exclusion list they might name.
 pub fn load_for_rewrite(path: &Path) -> Result<Config> {
     load(path).or_else(|error| {
-        let may_name_a_list = fs::read(path).map_or(true, |bytes| {
-            let text = String::from_utf8_lossy(&bytes);
-            text.to_lowercase().contains("exclude")
-                || toml::from_str::<toml::Table>(&text)
-                    .is_ok_and(|table| table.keys().any(|key| key != "coverage"))
-        });
-        if may_name_a_list {
-            Err(error)
-        } else {
+        let only_coverage = fs::read_to_string(path)
+            .ok()
+            .and_then(|text| toml::from_str::<toml::Table>(&text).ok())
+            .is_some_and(|table| table.keys().all(|key| key == "coverage"));
+        if only_coverage {
             Ok(Config::default())
+        } else {
+            Err(error)
         }
     })
 }
@@ -203,20 +227,32 @@ mod tests {
                 exclude_file: Some("/fixture/list.json".into()),
             }
         );
-        for key in [
-            "exclude_file",
-            "exclude-file",
-            "Exclude_File",
-            "exlude_file",
+    }
+
+    #[test]
+    fn only_a_file_with_nothing_but_coverage_is_repaired() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.toml");
+        let utf16: Vec<u8> = "exclude_file = \"/fixture/list.json\"\n"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        for broken in [
+            b"coverage = \"everything\"\nexlude_file = \"/fixture/list.json\"\n".as_slice(),
+            b"exlude_file = /fixture/list.json\n",
+            b"coverage = everything\n",
+            &utf16,
         ] {
-            let broken = format!("coverage = \"everything\"\n{key} = \"/fixture/list.json\"\n");
-            fs::write(&file, &broken).unwrap();
+            fs::write(&file, broken).unwrap();
             let message = write_coverage(&file, Coverage::Full)
                 .unwrap_err()
                 .to_string();
             assert!(message.contains(&file.display().to_string()), "{message}");
-            assert_eq!(fs::read_to_string(&file).unwrap(), broken);
+            assert_eq!(fs::read(&file).unwrap(), broken);
         }
+        fs::write(&file, "coverage = \"everything\"\n").unwrap();
+        write_coverage(&file, Coverage::Full).unwrap();
+        assert_eq!(load(&file).unwrap().coverage, Coverage::Full);
     }
 
     #[test]

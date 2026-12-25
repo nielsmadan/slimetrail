@@ -379,7 +379,8 @@ impl Catalog {
                     &connection,
                     "conversation_summaries",
                     "conversation_id",
-                    &hidden,
+                    guard,
+                    Agent::Antigravity,
                 )?;
                 Ok((loaded, excluded))
             });
@@ -714,6 +715,7 @@ fn parse_annotation(mut text: &str) -> Result<Annotation> {
 mod tests {
     use super::*;
     use crate::{Exclusions, testing::context};
+    use serde_json::json;
 
     #[test]
     fn the_summary_row_of_a_listed_conversation_is_not_read() {
@@ -733,5 +735,24 @@ mod tests {
         let catalog = Catalog::load(dir.path(), Some(&snapshot), None, &guard, 0);
         assert_eq!(catalog.ids().collect::<Vec<_>>(), ["open"]);
         assert!(catalog.excluded);
+    }
+
+    #[test]
+    fn history_and_cache_lines_of_a_listed_conversation_are_discarded() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = ["held", "open"].map(|id| {
+            json!({"conversationId": id, "workspace": "/fixture/project"}).to_string() + "\n"
+        });
+        fs::write(dir.path().join("history.jsonl"), history.concat()).unwrap();
+        fs::create_dir(dir.path().join("cache")).unwrap();
+        let cache = json!({"/fixture/held": "held", "/fixture/open": "open"});
+        let path = dir.path().join("cache/last_conversations.json");
+        fs::write(path, cache.to_string()).unwrap();
+        let ctx = context(dir.path());
+        let list = br#"{"version": 1, "sessions": ["antigravity:held"], "paths": []}"#;
+        let guard = Guard::new(&Exclusions::parse(list).unwrap(), &ctx.roots, &ctx.cwd);
+        let catalog = Catalog::load(dir.path(), None, None, &guard, 0);
+        assert_eq!(catalog.history.keys().collect::<Vec<_>>(), ["open"]);
+        assert_eq!(catalog.cache.keys().collect::<Vec<_>>(), ["open"]);
     }
 }

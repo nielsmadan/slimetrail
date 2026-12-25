@@ -2,7 +2,7 @@ use super::value::fingerprint;
 use crate::hex::hex;
 use crate::{
     Agent, CachedSource, DiscoveryCache, Error, Fingerprint, PrivateSnapshot, RawSession, Result,
-    SessionKey, SourceState,
+    SessionKey, SourceState, exclude::Guard,
 };
 use rusqlite::{Connection, OpenFlags, Row, types::ValueRef};
 use serde_json::{Value, json};
@@ -348,15 +348,18 @@ pub(crate) fn lists_rows(
     connection: &Connection,
     table: &str,
     column: &str,
-    ids: &str,
+    guard: &Guard,
+    agent: Agent,
 ) -> Result<bool> {
-    Ok(connection.query_row(
-        &format!(
-            "SELECT EXISTS(SELECT 1 FROM {table} WHERE {column} IN (SELECT value FROM json_each(?1)))"
-        ),
-        [ids],
-        |row| row.get(0),
-    )?)
+    let ids = connection
+        .prepare(&format!(
+            "SELECT DISTINCT {column} FROM {table} WHERE {column} IN (SELECT value FROM json_each(?1))"
+        ))?
+        .query_map([guard.ids(agent)], |row| row.get(0))?
+        .collect::<std::result::Result<Vec<String>, _>>()?;
+    Ok(ids
+        .iter()
+        .fold(false, |listed, id| guard.lists_id(agent, id) | listed))
 }
 
 pub(crate) fn aggregates(

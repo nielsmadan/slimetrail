@@ -28,6 +28,10 @@ session whose ID has any other character by its path. `paths` holds
 absolute paths of files or folders; a trailing slash makes no difference, and a path that does not
 exist is allowed.
 
+**List both the ID and the path of a session.** With its path alone, archived copies, its subagents'
+files, old Claude `agent-*.jsonl` files and a second hard link still show. With its ID alone, a file
+whose name does not contain the ID is opened to read its header before it is left out.
+
 A missing file, invalid JSON, an unknown key, version or agent, a mistyped ID, or a relative path
 stops the run with exit 2 before slimetrail reads a store, writes anything or prints a result.
 
@@ -50,8 +54,17 @@ listed sessions again.
 
 When something was left out, `search`, `sessions`, `timeline` and `index` add a
 [`sessions_excluded`](json.md#informational-diagnostics) note. It does not change the exit code.
-`read`, `entries` and `tail` fail with exit 2 for a listed session, and carry no note for a session
-they return.
+`read`, `entries` and `tail` fail with exit 2 for a listed session.
+
+**Read the note.** It also names the entries that matched nothing, because a mistyped entry leaves
+its session visible: an ID in the wrong case, a `*`, or a space at the end of a path. The entry can
+also belong to a session that is gone. `read` and `entries` name such entries too; `tail` does not,
+since it looks for its one session only. The note speaks only for the stores the run looked at:
+
+- With `--agent claude`, it does not mention a `codex:` ref or a path in the Codex store.
+- It does not mention entries of a store that exists but could not be read.
+- A folder that was left out is not searched, so a ref that matched nothing elsewhere is named as
+  matching nothing outside such folders.
 
 ## What a list matches
 

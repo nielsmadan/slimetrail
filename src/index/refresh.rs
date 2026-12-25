@@ -303,7 +303,7 @@ enum Step {
 }
 
 enum Inventory {
-    Ready(Discovery, Vec<Step>),
+    Ready(Box<Discovery>, Vec<Step>),
     Released,
     Unavailable,
 }
@@ -438,9 +438,9 @@ fn plan_agent(
     let inventory = source.discover(&index.context, &cached.discovery).map_or(
         Inventory::Unavailable,
         |mut discovery| {
-            index.note_excluded(discovery.excluded);
+            index.note_discovery(agent, &discovery);
             let steps = steps(source.as_ref(), &mut discovery, &cached, &recheck, mode);
-            Inventory::Ready(discovery, steps)
+            Inventory::Ready(Box::new(discovery), steps)
         },
     );
     let parsed: Vec<Work> = match &inventory {
@@ -619,7 +619,9 @@ fn refresh_agent(
         return Ok((failed, IndexStats::default()));
     };
     let generation = store::next_generation(&writer.connection, &index.namespace, agent)?;
-    let run = ingest_agent(index, writer, source, discovery, steps, generation, tracker)?;
+    let run = ingest_agent(
+        index, writer, source, *discovery, steps, generation, tracker,
+    )?;
     publish_agent(index, writer, agent, (generation, seq), run)
 }
 

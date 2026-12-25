@@ -398,7 +398,7 @@ fn inventory(
     Ok(Inventory::Ready {
         sessions,
         migration_pending: migration_pending(&transaction)?,
-        excluded: sqlite::lists_rows(&transaction, "session_v2", "id", &hidden)?,
+        excluded: sqlite::lists_rows(&transaction, "session_v2", "id", guard, Agent::Opencode)?,
     })
 }
 
@@ -607,6 +607,7 @@ impl Source for Opencode {
             }) => Ok(Discovery {
                 sessions,
                 excluded,
+                matches: self.guard.met(),
                 diagnostics: migration_pending
                     .then(|| {
                         diagnostic(
@@ -625,7 +626,7 @@ impl Source for Opencode {
                 },
                 ..Discovery::default()
             }),
-            Ok(Inventory::Excluded) => Ok(Discovery::left_out(Agent::Opencode)),
+            Ok(Inventory::Excluded) => Ok(Discovery::left_out(Agent::Opencode, &self.guard)),
             Ok(Inventory::Legacy) => Ok(Discovery {
                 diagnostics: vec![diagnostic(
                     Agent::Opencode,
@@ -752,5 +753,32 @@ impl Source for Opencode {
             state: Some(finish_digest(digest)),
             recheck: false,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_rows_and_totals_leave_out_listed_sessions() {
+        let store = Connection::open_in_memory().unwrap();
+        store
+            .execute_batch(include_str!("../../tests/fixtures/opencode-schema.sql"))
+            .unwrap();
+        for id in ["held", "open"] {
+            store
+                .execute("INSERT INTO session_v2(id,directory,path,title,time_created,time_updated) VALUES(?,'','','',1,1)", [id])
+                .unwrap();
+            store
+                .execute("INSERT INTO session_message(id,session_id,type,seq,time_created,time_updated,data) VALUES(?1,?1,'user',1,1,1,'{}')", [id])
+                .unwrap();
+        }
+        let queries = Queries::new(&store).unwrap();
+        let rows = change_keys(&store, &queries, r#"["held"]"#).unwrap();
+        assert_eq!(rows.iter().map(|(id, _)| id).collect::<Vec<_>>(), ["open"]);
+        let totals =
+            sqlite::aggregates(&store, &queries.message_aggregates, r#"["held"]"#).unwrap();
+        assert_eq!(totals.keys().collect::<Vec<_>>(), ["open"]);
     }
 }

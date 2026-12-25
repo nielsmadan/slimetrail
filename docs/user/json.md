@@ -93,7 +93,7 @@ incomplete result. All have `agent: null` and `source: null`.
 | `coverage_excluded` | A search on a compact index whose explicit `--kind` includes `meta` or `tool`. Says which requested kind is limited. Replaces `search_coverage`. |
 | `coverage_mismatch` | The configured coverage (compact when unset) differs from the index's. Asks you to run `slimetrail index`; queries never rebuild for it. |
 | `siblings_scope` | An empty `search`, `sessions` or `timeline` result in `siblings` scope without `--app` or `--session`. Names the parent directory and suggests `--scope all`. `sessions` and `timeline` omit it when their index may be missing sessions. |
-| `sessions_excluded` | Sessions or files on the [exclusion list](excluding.md) were left out. |
+| `sessions_excluded` | Sessions or files on the [exclusion list](excluding.md) were left out, or entries of the list matched nothing in the stores this run looked at. The message says which, and names up to 20 such entries of each kind. |
 | `coverage_rebuild_pending` | On search only: the stores were scanned directly because a coverage rebuild is unfinished. |
 
 Coverage defaults to `compact`. slimetrail 0.1.0 searched all entry text, so the same search can now

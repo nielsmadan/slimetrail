@@ -23,12 +23,12 @@ pub(crate) use tail::tail;
 use crate::{
     Agent, Context, Coverage, Diagnostic, Envelope, IndexStats, Observer, RefreshEvent,
     RefreshMode, RefreshOptions, Result,
-    exclude::{self, Guard},
-    sources::Source,
+    exclude::{self, Guard, Matches},
+    sources::{Discovery, Source},
 };
 use rusqlite::Connection;
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::BTreeSet,
     fs::File,
     time::{Duration, Instant},
@@ -66,6 +66,7 @@ pub struct IndexSession {
     stale: BTreeSet<Agent>,
     guard: Guard,
     excluded: Cell<bool>,
+    matches: RefCell<Matches>,
     lease: lock::Lease,
 }
 
@@ -108,7 +109,7 @@ impl IndexSession {
         if std::fs::symlink_metadata(&staging).is_ok() {
             lock::directory(&staging)?;
         }
-        scrub::ensure(ctx, &directory, timeout, observer)?;
+        let cleared = scrub::ensure(ctx, &directory, timeout, observer)?;
         let lease = lock::Lease::acquire(&directory, timeout, || {
             schema::prune(&directory)?;
             lock::cleanup(&staging)
@@ -142,6 +143,7 @@ impl IndexSession {
             context,
             guard,
             excluded: Cell::new(false),
+            matches: RefCell::new(cleared),
             staging: owned,
             refreshed: BTreeSet::new(),
             stale: BTreeSet::new(),
@@ -178,9 +180,29 @@ impl IndexSession {
         self.excluded.set(self.excluded.get() || excluded);
     }
 
-    pub(crate) fn noting_exclusions<T>(&self, mut envelope: Envelope<T>) -> Envelope<T> {
-        if self.excluded.get() {
-            envelope.diagnostics.push(exclude::note());
+    fn note_discovery(&self, agent: Agent, discovery: &Discovery) {
+        self.note_excluded(discovery.excluded);
+        let mut matches = self.matches.borrow_mut();
+        matches.add(&discovery.matches);
+        if !discovery.diagnostics.iter().any(leaves_sessions_unseen) {
+            matches.add_store(agent);
+        }
+    }
+
+    pub(crate) fn noting_exclusions<T>(&self, envelope: Envelope<T>) -> Envelope<T> {
+        self.noting(self.excluded.get(), envelope)
+    }
+
+    pub(crate) fn noting_unmatched<T>(&self, envelope: Envelope<T>) -> Envelope<T> {
+        self.noting(false, envelope)
+    }
+
+    fn noting<T>(&self, left_out: bool, mut envelope: Envelope<T>) -> Envelope<T> {
+        if !self.context.exclusions.is_empty() {
+            let mut matches = self.matches.borrow_mut();
+            matches.add(&self.guard.met());
+            let message = matches.describe(left_out, &self.context);
+            envelope.diagnostics.extend(message.map(exclude::note));
         }
         envelope
     }
@@ -380,6 +402,18 @@ impl IndexSession {
             self.connection.execute_batch("ROLLBACK")?;
         }
         Ok(())
+    }
+}
+
+/// A store that does not exist holds no session, so not finding one there is an answer.
+fn leaves_sessions_unseen(diagnostic: &Diagnostic) -> bool {
+    match diagnostic.code.as_str() {
+        "migration_pending" | "unsupported_legacy_store" => true,
+        code if code.ends_with("_unavailable") => diagnostic
+            .source
+            .as_ref()
+            .is_none_or(|source| std::fs::symlink_metadata(source).is_ok()),
+        _ => false,
     }
 }
 

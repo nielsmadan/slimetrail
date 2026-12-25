@@ -276,6 +276,7 @@ impl Cursor {
             diagnostics,
             complete_agents,
             excluded,
+            matches: self.guard.met(),
             ..Discovery::default()
         }
     }

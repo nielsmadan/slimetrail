@@ -4,7 +4,7 @@ use super::{
 };
 use crate::{
     Context, Diagnostic, Entry, Envelope, Error, RawSession, RefreshOptions, Result, SessionKey,
-    TailOptions, TailResult,
+    TailOptions, TailResult, exclude,
     sources::{Source, reads_databases, source_at},
 };
 use std::collections::VecDeque;
@@ -48,7 +48,7 @@ fn read(
 ) -> Result<Envelope<TailResult>> {
     let first = select(reader.locate(ctx, key), key, None);
     let Some(raw) = first.raw else {
-        return missing(first.diagnostics, first.excluded);
+        return none(first.diagnostics, first.excluded);
     };
     if let Some(read) = last_entries(reader, &raw, options) {
         return Ok(finish(read, first.diagnostics));
@@ -68,7 +68,14 @@ fn read(
         "source_unavailable",
         "Source could not be parsed consistently",
     ));
-    missing(diagnostics, first.excluded || retry.excluded)
+    none(diagnostics, first.excluded || retry.excluded)
+}
+
+fn none(diagnostics: Vec<Diagnostic>, excluded: bool) -> Result<Envelope<TailResult>> {
+    let mut envelope = missing(diagnostics, excluded)?;
+    let note = excluded.then(|| exclude::note(exclude::LEFT_OUT.into()));
+    envelope.diagnostics.extend(note);
+    Ok(envelope)
 }
 
 struct LastEntries {

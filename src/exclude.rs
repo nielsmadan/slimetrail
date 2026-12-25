@@ -162,6 +162,11 @@ impl Exclusions {
         Ok(())
     }
 
+    fn extend(&mut self, other: &Self) {
+        self.sessions.extend(other.sessions.iter().cloned());
+        self.paths.extend(other.paths.iter().cloned());
+    }
+
     pub(crate) fn without(self, other: &Self) -> Self {
         Self {
             sessions: &self.sessions - &other.sessions,
@@ -190,13 +195,130 @@ impl Exclusions {
     }
 }
 
-pub(crate) fn note() -> Diagnostic {
+const NAMED: usize = 20;
+
+pub(crate) const LEFT_OUT: &str = "Sessions or files on the exclusion list were left out";
+
+pub(crate) fn note(message: String) -> Diagnostic {
     Diagnostic {
         agent: None,
         source: None,
         code: "sessions_excluded".into(),
-        message: "Sessions or files on the exclusion list were left out".into(),
+        message,
     }
+}
+
+fn named(entries: &[String]) -> String {
+    let more = entries.len().saturating_sub(NAMED);
+    let shown = entries[..entries.len() - more].join(", ");
+    if more == 0 {
+        shown
+    } else {
+        format!("{shown} and {more} more")
+    }
+}
+
+/// What a run met of its list, for telling which entries matched nothing.
+#[derive(Debug, Default)]
+pub struct Matches {
+    entries: Exclusions,
+    folders: bool,
+    agents: BTreeSet<Agent>,
+}
+
+impl Matches {
+    pub(crate) fn add(&mut self, other: &Self) {
+        self.entries.extend(&other.entries);
+        self.folders |= other.folders;
+        self.agents.extend(&other.agents);
+    }
+
+    pub(crate) fn add_entries(&mut self, entries: &Exclusions) {
+        self.entries.extend(entries);
+    }
+
+    pub(crate) fn add_store(&mut self, agent: Agent) {
+        self.agents.insert(agent);
+    }
+
+    /// Names the entries that matched nothing in the stores this run looked through.
+    pub(crate) fn describe(&self, left_out: bool, ctx: &crate::Context) -> Option<String> {
+        let rest = ctx.exclusions.clone().without(&self.entries);
+        let matched = Guard::new(&self.entries, &ctx.roots, &ctx.cwd);
+        let sessions: Vec<_> = rest
+            .sessions
+            .iter()
+            .filter(|key| self.agents.contains(&key.agent))
+            .map(SessionKey::reference)
+            .collect();
+        let paths: Vec<_> = rest
+            .paths
+            .iter()
+            .filter(|path| self.looked_for(path, ctx))
+            .filter(|path| !(matched.hidden(path) && fs::symlink_metadata(path).is_ok()))
+            .map(|path| path.display().to_string())
+            .collect();
+        // A folder that was left out was not listed, so it may hold the file of a listed ID.
+        let (unmatched, unclear) = if self.folders {
+            (paths, sessions)
+        } else {
+            ([sessions, paths].concat(), Vec::new())
+        };
+        let parts = [
+            left_out.then(|| LEFT_OUT.to_owned()),
+            (!unmatched.is_empty())
+                .then(|| {
+                    format!(
+                        "List entries that matched nothing in the stores this run looked at: {}",
+                        named(&unmatched)
+                    )
+                }),
+            (!unclear.is_empty()).then(|| {
+                format!(
+                    "List entries that matched nothing in those stores outside the folders left out: {}",
+                    named(&unclear)
+                )
+            }),
+        ];
+        let message = parts.into_iter().flatten().collect::<Vec<_>>().join(". ");
+        (!message.is_empty()).then_some(message)
+    }
+
+    /// Whether no store that this run passed over could hold the path.
+    fn looked_for(&self, path: &Path, ctx: &crate::Context) -> bool {
+        !self.agents.is_empty()
+            && !Agent::ALL
+                .iter()
+                .filter(|agent| !self.agents.contains(agent))
+                .flat_map(|agent| stores(&ctx.roots, *agent))
+                .filter_map(|store| source_identity(store, &ctx.cwd).ok())
+                .any(|store| path.starts_with(store))
+    }
+}
+
+fn stores(roots: &Roots, agent: Agent) -> Vec<&Path> {
+    let archive = roots.archive.as_deref();
+    let stores: [Option<&Path>; 4] = match agent {
+        Agent::Antigravity => [Some(&roots.antigravity_data), None, None, None],
+        Agent::Claude => [Some(&roots.claude_projects), archive, None, None],
+        Agent::Codex => [
+            Some(&roots.codex_sessions),
+            Some(&roots.codex_archived_sessions),
+            roots.codex_session_index.parent(),
+            archive,
+        ],
+        Agent::Cursor => [
+            Some(&roots.cursor_projects),
+            Some(&roots.cursor_chats),
+            archive,
+            None,
+        ],
+        Agent::Devin => [roots.devin_sessions_db.parent(), None, None, None],
+        Agent::Droid => [Some(&roots.droid_sessions), archive, None, None],
+        Agent::Opencode => [roots.opencode_db.parent(), None, None, None],
+        Agent::Pi => [Some(&roots.pi_sessions), archive, None, None],
+    };
+    stores.into_iter().flatten().collect()
 }
 
 struct Folder {
@@ -212,6 +334,7 @@ pub(crate) struct Guard {
     roots: BTreeSet<PathBuf>,
     chats: PathBuf,
     folders: RefCell<BTreeMap<PathBuf, Rc<Folder>>>,
+    met: RefCell<Matches>,
 }
 
 fn pattern(sessions: &BTreeSet<SessionKey>) -> Option<Regex> {
@@ -247,6 +370,7 @@ impl Guard {
             roots,
             chats,
             folders: RefCell::default(),
+            met: RefCell::default(),
         }
     }
 
@@ -259,7 +383,33 @@ impl Guard {
     }
 
     pub(crate) fn lists(&self, key: &SessionKey) -> bool {
-        self.exclusions.lists(key)
+        let listed = self.exclusions.lists(key);
+        if listed {
+            self.meet(&self.naming(key));
+        }
+        listed
+    }
+
+    fn naming(&self, key: &SessionKey) -> Exclusions {
+        let parent = devin_parent(key);
+        Exclusions {
+            sessions: [Some(key), parent.as_ref()]
+                .into_iter()
+                .flatten()
+                .filter(|key| self.exclusions.sessions.contains(key))
+                .cloned()
+                .collect(),
+            paths: BTreeSet::new(),
+        }
+    }
+
+    fn meet(&self, entries: &Exclusions) {
+        self.met.borrow_mut().add_entries(entries);
+    }
+
+    /// Takes the list entries that this guard has answered for.
+    pub(crate) fn met(&self) -> Matches {
+        self.met.take()
     }
 
     pub(crate) fn lists_id(&self, agent: Agent, id: &str) -> bool {
@@ -278,15 +428,19 @@ impl Guard {
     }
 
     pub(crate) fn excludes(&self, key: &SessionKey, dependencies: &[PathBuf]) -> bool {
-        self.lists(key)
-            || self.hides_any(dependencies)
+        let excluded = self.exclusions.lists(key)
+            || dependencies.iter().any(|path| self.hidden(path))
             || !self.exclusions.paths.is_empty() && {
                 let chats = chats(key, dependencies);
                 self.exclusions
                     .paths
                     .iter()
                     .any(|listed| self.holds_chat(listed, &chats))
-            }
+            };
+        if excluded {
+            self.meet(&self.matching(key, dependencies));
+        }
+        excluded
     }
 
     /// A row can predate the chat's folder, so its dependencies need not name it.
@@ -302,9 +456,24 @@ impl Guard {
 
     /// The list entries for which `excludes` is true.
     pub(crate) fn matching(&self, key: &SessionKey, dependencies: &[PathBuf]) -> Exclusions {
+        let chats = chats(key, dependencies);
+        let mut matching = self.hiding(dependencies);
+        matching.extend(&self.naming(key));
+        matching.paths.extend(
+            self.exclusions
+                .paths
+                .iter()
+                .filter(|listed| self.holds_chat(listed, &chats))
+                .cloned(),
+        );
+        matching
+    }
+
+    /// The list entries for which `hides` is true for one of the paths.
+    fn hiding(&self, hidden: &[PathBuf]) -> Exclusions {
         let mut names = Vec::new();
         let mut paths = Vec::new();
-        for path in dependencies {
+        for path in hidden {
             let path = self.cwd.join(path);
             let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
                 continue;
@@ -318,34 +487,35 @@ impl Guard {
             paths.extend(twin(&resolved));
             paths.push(resolved);
         }
-        let chats = chats(key, dependencies);
-        let parent = devin_parent(key);
-        let Exclusions {
-            sessions,
-            paths: listed,
-        } = &self.exclusions;
         Exclusions {
-            sessions: sessions
+            sessions: self
+                .exclusions
+                .sessions
                 .iter()
-                .filter(|session| {
-                    *session == key
-                        || Some(*session) == parent.as_ref()
-                        || names.iter().any(|name| name.contains(&session.id))
-                })
+                .filter(|session| names.iter().any(|name| name.contains(&session.id)))
                 .cloned()
                 .collect(),
-            paths: listed
+            paths: self
+                .exclusions
+                .paths
                 .iter()
-                .filter(|listed| {
-                    paths.iter().any(|path| path.starts_with(listed))
-                        || self.holds_chat(listed, &chats)
-                })
+                .filter(|listed| paths.iter().any(|path| path.starts_with(listed)))
                 .cloned()
                 .collect(),
         }
     }
 
     pub(crate) fn hides(&self, path: &Path) -> bool {
+        let hidden = self.hidden(path);
+        if hidden {
+            self.meet(&self.hiding(&[path.to_owned()]));
+            let folder = fs::symlink_metadata(self.cwd.join(path)).is_ok_and(|meta| meta.is_dir());
+            self.met.borrow_mut().folders |= folder;
+        }
+        hidden
+    }
+
+    fn hidden(&self, path: &Path) -> bool {
         if self.exclusions.is_empty() {
             return false;
         }
@@ -362,7 +532,9 @@ impl Guard {
     }
 
     pub(crate) fn hides_any<'a>(&self, paths: impl IntoIterator<Item = &'a PathBuf>) -> bool {
-        paths.into_iter().any(|path| self.hides(path))
+        paths
+            .into_iter()
+            .fold(false, |hidden, path| self.hides(path) | hidden)
     }
 
     /// The IDs of `agent` as a JSON array for `json_each`.
