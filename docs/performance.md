@@ -94,9 +94,10 @@ measurements](tests/search-performance/runs/2026-11-24-per-agent-real.md)
 ## Clearing excluded sessions
 
 [Clearing listed sessions](user/excluding.md#remove-text-that-is-already-indexed) merges the index's
-postings and copies the whole file: every time for `forget`, and once after entries are added for
-other commands. The time depends on the size of the index,
-not on the number of sessions listed.
+postings, copies the whole file and reads every posting in the copy: every time for `forget`, and
+for other commands after entries are added or an indexed session is gone. The time depends on the
+size of the index, not on the number of sessions listed: about 8 s for a synthetic 470 MB index on
+an Apple silicon desktop. Other processes cannot use the index meanwhile.
 
 ## Build estimates
 

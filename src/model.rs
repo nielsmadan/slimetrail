@@ -318,6 +318,10 @@ pub struct IndexStats {
 pub struct ForgetStats {
     pub removed: u64,
     pub indexes_removed: u64,
+    /// List entries that matched no indexed session.
+    pub unmatched: Vec<String>,
+    /// Files in the index directory that slimetrail does not know, which it leaves alone.
+    pub unrecognized_files: Vec<String>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Projection {

@@ -174,14 +174,14 @@ pub(super) fn exclusive(path: &Path, timeout: Duration) -> Result<Option<File>> 
     Ok(poll(&file, path, &Mode::Exclusive, timeout)?.then_some(file))
 }
 
-const LIFECYCLE: &str = "lifecycle.lock";
+pub(super) const LIFECYCLE: &str = "lifecycle.lock";
 
 pub(super) fn alone(directory: &Path, timeout: Duration) -> Result<Option<File>> {
     exclusive(&directory.join(LIFECYCLE), timeout)
 }
 
 pub(super) struct Lease {
-    _file: File,
+    file: File,
 }
 
 impl Lease {
@@ -192,10 +192,32 @@ impl Lease {
 
     fn share(file: File, path: &Path, timeout: Duration) -> Result<Self> {
         if poll(&file, path, &Mode::Shared, timeout)? {
-            Ok(Self { _file: file })
+            Ok(Self { file })
         } else {
             Err(Error::IndexBusy)
         }
+    }
+
+    /// Runs `work` as the only process using the index, or returns `None` when others stay.
+    pub(super) fn alone<T>(
+        &self,
+        directory: &Path,
+        timeout: Duration,
+        work: impl FnOnce() -> Result<T>,
+    ) -> Result<Option<T>> {
+        let path = directory.join(LIFECYCLE);
+        self.file.unlock().map_err(|e| io(&path, e))?;
+        let done = if poll(&self.file, &path, &Mode::Exclusive, timeout)? {
+            let done = work();
+            self.file.unlock().map_err(|e| io(&path, e))?;
+            Some(done?)
+        } else {
+            None
+        };
+        if !poll(&self.file, &path, &Mode::Shared, timeout)? {
+            return Err(Error::IndexBusy);
+        }
+        Ok(done)
     }
 
     pub(super) fn acquire(
@@ -214,12 +236,14 @@ impl Lease {
     }
 }
 
+pub(super) const WRITER: &str = "writer.lock";
+
 pub(super) fn writer(
     directory: &Path,
     timeout: Duration,
     waiting: impl FnOnce(),
 ) -> Result<Option<File>> {
-    let path = directory.join("writer.lock");
+    let path = directory.join(WRITER);
     let file = lock_file(&path)?;
     if poll(&file, &path, &Mode::Exclusive, Duration::ZERO)? {
         return Ok(Some(file));
@@ -268,9 +292,12 @@ pub(super) fn cleanup(staging: &Path) -> Result<()> {
 }
 
 /// The caller must be the only process using the index.
-pub(super) fn clear(staging: &Path) -> Result<()> {
+pub(super) fn clear(staging: &Path, own: Option<&Path>) -> Result<()> {
     directory(staging)?;
     for path in entries(staging, "")? {
+        if Some(path.as_path()) == own {
+            continue;
+        }
         private_entry(&path)?;
         remove_tree(&path)?;
     }

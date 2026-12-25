@@ -21,7 +21,17 @@ queries filter listed rows in SQL.
 Opening an index with a list first makes sure the index holds nothing of the listed sessions. A
 scrub takes `lifecycle.lock` exclusively, deletes the rows in every namespace, merges the full-text
 segments, writes a copy with `VACUUM INTO` and puts it in place of the old file. It also removes
-index files of every other version and all staging. If it cannot get the lock, the command fails.
+index files of every other version, a log without a usable database, and all staging. If it cannot
+get the lock, the command fails.
+
+One FTS5 `optimize` can finish an earlier merge and stop, with deleted postings still in the
+segments. The scrub repeats it until one segment without deleted rows is left. It then checks the
+copy, before the copy replaces the index: no segment may have deleted rows, and every posting must
+belong to a stored document. If the check fails, so does the command.
+
+A row can hold a listed file's text without matching the list, because the file was moved after it
+was indexed. So any run that drops a row empties the record, and a run with a list scrubs again
+before it answers.
 
 `exclusions.json` in the index directory records what the index holds nothing of. A scrub removes it
 first and writes it last, so an interrupted scrub is done again. A later run whose list that file
@@ -43,7 +53,8 @@ Rejected alternatives:
 
 ## Consequences
 
-- Adding entries to the list costs one rewrite of the index and disk space for a second copy.
+- Adding entries to the list costs one rewrite of the index and disk space for a second copy. With a
+  list, so does every refresh that finds an indexed session gone.
 - A scrub deletes newer index versions, which pruning otherwise keeps, because this version cannot
   check them.
 - A run without the list can index a listed session again. The next run with it scrubs again.

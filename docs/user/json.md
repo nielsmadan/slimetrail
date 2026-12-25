@@ -131,7 +131,7 @@ Source freshness, which drives `--days`, is not a session field and differs from
 | `tail` | `{entries: [Entry], session: Session\|null}`; the last entries, oldest first, written once the read finishes |
 | `timeline` | `{sessions: [TimelineSession], daily_active_minutes: {"YYYY-MM-DD": number}}` |
 | `index` | `{discovered, reused, reparsed, removed, failed, elapsed_ms}`; `elapsed_ms` includes any coverage rebuild |
-| `forget` | `{removed, indexes_removed}`; the numbers of sessions deleted from the index and of deleted index files of other versions |
+| `forget` | `{removed, indexes_removed, unmatched, unrecognized_files}`; see [the fields](excluding.md#remove-text-that-is-already-indexed) |
 
 **Search.** JSON search is written once the search finishes. `sort` echoes `--sort` and is `score`
 when none is passed. A `SearchHit` adds `score`, `matches`, `by_kind` (occurrence counts per kind,

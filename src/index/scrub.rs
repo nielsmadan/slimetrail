@@ -1,4 +1,4 @@
-use super::{lock, schema, search_refresh, store};
+use super::{STAGING, lock, postings, schema, search_refresh, store};
 use crate::{
     Agent, Context, Error, Exclusions, ForgetOptions, ForgetStats, Observer, RefreshEvent, Result,
     Roots, SessionKey, exclude::Guard,
@@ -109,13 +109,20 @@ impl Cleared {
         if !self.guard.excludes(key, dependencies) {
             return Ok(());
         }
-        let kept = self.guard.without_entries_for(key, dependencies);
-        self.guard = Guard::new(&kept, &ctx.roots, &ctx.cwd);
-        self.record()
+        let matching = self.guard.matching(key, dependencies);
+        self.keep(ctx, &self.guard.exclusions().clone().without(&matching))
     }
 
+    /// An ordinary delete leaves text behind, and the row may be a listed file's from before a move.
     pub(super) fn distrust(&mut self, ctx: &Context) -> Result<()> {
-        self.guard = Guard::new(&Exclusions::default(), &ctx.roots, &ctx.cwd);
+        if self.guard.exclusions().is_empty() {
+            return Ok(());
+        }
+        self.keep(ctx, &Exclusions::default())
+    }
+
+    fn keep(&mut self, ctx: &Context, exclusions: &Exclusions) -> Result<()> {
+        self.guard = Guard::new(exclusions, &ctx.roots, &ctx.cwd);
         self.record()
     }
 
@@ -147,12 +154,30 @@ pub(super) fn ensure(
             }
         }
         if let Some(_alone) = lock::alone(directory, left.min(RETRY))? {
-            return scrub(ctx, directory, &Rewrite::IfNeeded, observer).map(|_| ());
+            return scrub(ctx, directory, None, &Rewrite::IfNeeded, observer).map(|_| ());
         }
         if started.elapsed() >= timeout {
             return Err(Error::ExclusionsBusy);
         }
     }
+}
+
+/// Clears the index again for a session that holds `lease` and has no open connection.
+pub(super) fn again(
+    ctx: &Context,
+    lease: &lock::Lease,
+    staging: &lock::Staging,
+    timeout: Duration,
+    observer: Option<&dyn Observer>,
+) -> Result<()> {
+    let directory = &ctx.index_dir;
+    lease
+        .alone(directory, timeout, || {
+            let own = Some(staging.path.as_path());
+            scrub(ctx, directory, own, &Rewrite::IfNeeded, observer)
+        })?
+        .map(|_| ())
+        .ok_or(Error::ExclusionsBusy)
 }
 
 pub(super) fn ensure_existing(ctx: &Context, timeout: Duration) -> Result<()> {
@@ -164,7 +189,7 @@ pub(super) fn ensure_existing(ctx: &Context, timeout: Duration) -> Result<()> {
     }
     let directory = lock::validate(ctx)?;
     ensure(ctx, &directory, timeout, None)?;
-    lock::sweep_existing(&directory.join("staging"))
+    lock::sweep_existing(&directory.join(STAGING))
 }
 
 pub(crate) fn forget(
@@ -176,11 +201,14 @@ pub(crate) fn forget(
     }
     sweep_scratch(ctx)?;
     if !exists(&ctx.cwd.join(&ctx.index_dir))? {
-        return Ok(ForgetStats::default());
+        return Ok(ForgetStats {
+            unmatched: ctx.exclusions.entries(),
+            ..ForgetStats::default()
+        });
     }
     let directory = lock::validate(ctx)?;
     let _alone = lock::alone(&directory, *wait)?.ok_or(Error::ExclusionsBusy)?;
-    scrub(ctx, &directory, &Rewrite::Always, *observer)
+    scrub(ctx, &directory, None, &Rewrite::Always, *observer)
 }
 
 fn sweep_scratch(ctx: &Context) -> Result<()> {
@@ -208,10 +236,11 @@ fn clean(exclusions: &Exclusions, directory: &Path) -> Result<bool> {
         return Ok(false);
     }
     let Some(connection) = schema::existing(directory)? else {
-        return Ok(recorded(directory, 0)?.covers(exclusions));
+        return Ok(!schema::leftover(directory)? && recorded(directory, 0)?.covers(exclusions));
     };
     let seq = schema::refresh_seq(&connection)?;
-    Ok(recorded(directory, seq)?.covers(exclusions) && listed(&connection, exclusions)?.is_empty())
+    Ok(recorded(directory, seq)?.covers(exclusions)
+        && listed(&connection, exclusions)?.rows.is_empty())
 }
 
 #[derive(PartialEq, Eq)]
@@ -224,36 +253,51 @@ enum Rewrite {
 fn scrub(
     ctx: &Context,
     directory: &Path,
+    own_staging: Option<&Path>,
     rewrite: &Rewrite,
     observer: Option<&dyn Observer>,
 ) -> Result<ForgetStats> {
     schema::preflight(directory)?;
-    let staging = directory.join("staging");
-    lock::clear(&staging)?;
+    let staging = directory.join(STAGING);
+    lock::clear(&staging, own_staging)?;
     search_refresh::restrict(directory, &ctx.exclusions)?;
     let indexes_removed = remove_other_indexes(directory)?;
     let Some(connection) = schema::editable(directory)? else {
+        let abandoned = schema::leftover(directory)?;
+        schema::remove_database(directory)?;
+        sync(directory)?;
         record(directory, &ctx.exclusions, 0)?;
         return Ok(ForgetStats {
-            indexes_removed,
-            ..ForgetStats::default()
+            removed: 0,
+            indexes_removed: indexes_removed + u64::from(abandoned),
+            unmatched: ctx.exclusions.entries(),
+            unrecognized_files: unrecognized(directory)?,
         });
     };
     let seq = schema::refresh_seq(&connection)?;
     let known = recorded(directory, seq)?;
     let found = listed(&connection, &ctx.exclusions)?;
-    if *rewrite == Rewrite::Always || !found.is_empty() || !known.covers(&ctx.exclusions) {
+    if *rewrite == Rewrite::Always || !found.rows.is_empty() || !known.covers(&ctx.exclusions) {
         if let Some(observer) = observer {
             observer.observe(RefreshEvent::Clearing);
         }
         unrecord(directory)?;
-        purge(connection, &found, directory, &staging)?;
+        purge(
+            connection,
+            &ctx.exclusions,
+            &found.rows,
+            directory,
+            &staging,
+        )?;
     }
+    sync(directory)?;
     record(directory, &known.union(ctx.exclusions.clone()), seq)?;
-    let sessions: BTreeSet<_> = found.into_iter().map(|row| row.key).collect();
+    let sessions: BTreeSet<_> = found.rows.into_iter().map(|row| row.key).collect();
     Ok(ForgetStats {
         removed: sessions.len() as u64,
         indexes_removed,
+        unmatched: ctx.exclusions.clone().without(&found.matching).entries(),
+        unrecognized_files: unrecognized(directory)?,
     })
 }
 
@@ -262,13 +306,35 @@ fn remove_other_indexes(directory: &Path) -> Result<u64> {
     others.iter().try_for_each(|path| schema::remove(path))?;
     let outdated = schema::outdated(&directory.join(schema::DATABASE))?;
     if outdated {
-        schema::remove_database(directory, schema::DATABASE)?;
+        schema::remove_database(directory)?;
     }
     let databases = others
         .iter()
         .filter(|path| path.extension().is_some_and(|end| end == "sqlite3"))
         .count();
     Ok(databases as u64 + u64::from(outdated))
+}
+
+fn unrecognized(directory: &Path) -> Result<Vec<String>> {
+    let known = [
+        RECORD,
+        STAGING,
+        lock::LIFECYCLE,
+        lock::WRITER,
+        search_refresh::LEASE,
+        search_refresh::QUEUE,
+        search_refresh::QUEUE_LOCK,
+    ];
+    let mut found = Vec::new();
+    for entry in fs::read_dir(directory).map_err(|e| lock::io(directory, e))? {
+        let entry = entry.map_err(|e| lock::io(directory, e))?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !known.contains(&name.as_str()) && !schema::is_index_file(&name) {
+            found.push(entry.path().display().to_string());
+        }
+    }
+    found.sort();
+    Ok(found)
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
@@ -278,8 +344,14 @@ struct Row {
     source: String,
 }
 
-fn listed(connection: &Connection, exclusions: &Exclusions) -> Result<BTreeSet<Row>> {
-    let guards = connection
+#[derive(Default)]
+struct Listed {
+    rows: BTreeSet<Row>,
+    matching: Exclusions,
+}
+
+fn guards(connection: &Connection, exclusions: &Exclusions) -> Result<BTreeMap<String, Guard>> {
+    connection
         .prepare("SELECT namespace,roots FROM meta")?
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
         .map(|row| {
@@ -287,12 +359,22 @@ fn listed(connection: &Connection, exclusions: &Exclusions) -> Result<BTreeSet<R
             let roots: Roots = serde_json::from_str(&roots)?;
             Ok((namespace, Guard::new(exclusions, &roots, Path::new("/"))))
         })
-        .collect::<Result<BTreeMap<_, _>>>()?;
+        .collect()
+}
+
+fn guard<'a>(guards: &'a BTreeMap<String, Guard>, namespace: &str) -> Result<&'a Guard> {
+    guards
+        .get(namespace)
+        .ok_or_else(|| Error::InvalidArgument("index namespace metadata is inconsistent".into()))
+}
+
+fn listed(connection: &Connection, exclusions: &Exclusions) -> Result<Listed> {
+    let guards = guards(connection, exclusions)?;
     let mut statement = connection.prepare(
         "SELECT namespace,agent,source,id,dependencies FROM sources UNION ALL SELECT namespace,agent,source,id,'[]' FROM sessions",
     )?;
     let mut rows = statement.query([])?;
-    let mut found = BTreeSet::new();
+    let mut found = Listed::default();
     while let Some(row) = rows.next()? {
         let namespace: String = row.get(0)?;
         let key = SessionKey {
@@ -300,11 +382,10 @@ fn listed(connection: &Connection, exclusions: &Exclusions) -> Result<BTreeSet<R
             id: row.get(3)?,
         };
         let dependencies: Vec<PathBuf> = serde_json::from_str(&row.get::<_, String>(4)?)?;
-        let guard = guards.get(&namespace).ok_or_else(|| {
-            Error::InvalidArgument("index namespace metadata is inconsistent".into())
-        })?;
+        let guard = guard(&guards, &namespace)?;
         if guard.excludes(&key, &dependencies) {
-            found.insert(Row {
+            found.matching = found.matching.union(guard.matching(&key, &dependencies));
+            found.rows.insert(Row {
                 namespace,
                 key,
                 source: row.get(2)?,
@@ -316,6 +397,7 @@ fn listed(connection: &Connection, exclusions: &Exclusions) -> Result<BTreeSet<R
 
 fn purge(
     mut connection: Connection,
+    exclusions: &Exclusions,
     found: &BTreeSet<Row>,
     directory: &Path,
     staging: &Path,
@@ -324,8 +406,17 @@ fn purge(
     for row in found {
         store::delete_source(&transaction, &row.namespace, row.key.agent, &row.source)?;
     }
+    let guards = guards(&transaction, exclusions)?;
+    store::retain_diagnostics(&transaction, |namespace, diagnostic| {
+        let guard = guard(&guards, namespace)?;
+        Ok(!exclusions.mentioned_in(&diagnostic.message)
+            && !diagnostic.source.as_ref().is_some_and(|source| {
+                exclusions.mentioned_in(source)
+                    || guard.hides(Path::new(source))
+                    || found.iter().any(|row| row.source == *source)
+            }))
+    })?;
     transaction.commit()?;
-    // Deleted postings stay in the full-text segments until those are merged.
-    connection.execute("INSERT INTO search_fts(search_fts) VALUES('optimize')", [])?;
+    postings::merge(&connection)?;
     schema::replace_with_copy(connection, directory, staging)
 }

@@ -3,6 +3,7 @@ pub mod estimate;
 mod exact;
 mod live;
 mod lock;
+mod postings;
 mod refresh;
 mod schema;
 mod scrub;
@@ -33,6 +34,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+const STAGING: &str = "staging";
+
 struct Writer {
     connection: Connection,
     coverage: Coverage,
@@ -40,6 +43,7 @@ struct Writer {
     pending: Option<Coverage>,
     locked: bool,
     cleared: scrub::Cleared,
+    dropped: bool,
     _lock: File,
 }
 
@@ -62,7 +66,7 @@ pub struct IndexSession {
     stale: BTreeSet<Agent>,
     guard: Guard,
     excluded: Cell<bool>,
-    _lease: lock::Lease,
+    lease: lock::Lease,
 }
 
 pub(crate) struct Refreshed {
@@ -100,7 +104,7 @@ impl IndexSession {
         let (namespace, roots) = lock::namespace(ctx)?;
         let directory = lock::validate(ctx)?;
         schema::preflight(&directory)?;
-        let staging = directory.join("staging");
+        let staging = directory.join(STAGING);
         if std::fs::symlink_metadata(&staging).is_ok() {
             lock::directory(&staging)?;
         }
@@ -141,7 +145,7 @@ impl IndexSession {
             staging: owned,
             refreshed: BTreeSet::new(),
             stale: BTreeSet::new(),
-            _lease: lease,
+            lease,
         })
     }
 
@@ -266,7 +270,7 @@ impl IndexSession {
         } else {
             refresh::write(self, &mut writer, agents, readers, options, Instant::now())?
         };
-        self.publish(writer, true)?;
+        self.publish(writer, true, options.observer)?;
         Ok(result)
     }
 
@@ -305,6 +309,7 @@ impl IndexSession {
             pending: effective.pending,
             locked: effective.locked,
             cleared,
+            dropped: false,
             _lock: lock,
         }))
     }
@@ -329,11 +334,25 @@ impl IndexSession {
         self.stale.insert(agent);
     }
 
-    fn publish(&mut self, writer: Writer, pin: bool) -> Result<()> {
+    fn publish(
+        &mut self,
+        writer: Writer,
+        pin: bool,
+        observer: Option<&dyn Observer>,
+    ) -> Result<()> {
         let _ = writer.connection.busy_timeout(Duration::ZERO);
         let _ = writer
             .connection
             .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+        let writer = if writer.dropped && !self.context.exclusions.is_empty() {
+            drop(writer);
+            self.connection = Connection::open_in_memory()?;
+            let wait = RefreshOptions::QUERY.wait;
+            scrub::again(&self.context, &self.lease, &self.staging, wait, observer)?;
+            None
+        } else {
+            Some(writer)
+        };
         self.reopen()?;
         if pin {
             self.pin()?;
@@ -505,6 +524,27 @@ mod tests {
             id: "two".into(),
         };
         assert_eq!(waiting.session(&two).unwrap().unwrap().key, two);
+    }
+
+    #[test]
+    fn a_query_with_a_list_does_not_reuse_a_run_that_may_have_had_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, _db) = devin_fixture(dir.path());
+        let list = br#"{"version": 1, "sessions": ["devin:other"], "paths": []}"#;
+        let ctx = ctx.with_exclusions(crate::Exclusions::parse(list).unwrap());
+        let agents = BTreeSet::from([Agent::Devin]);
+        let mut waiting = IndexSession::open(&ctx).unwrap();
+        waiting.refresh(&agents, &RefreshOptions::QUERY).unwrap();
+        let since = waiting.current_seq().unwrap();
+        let unlisted = ctx.with_exclusions(crate::Exclusions::default());
+        let mut other = IndexSession::open(&unlisted).unwrap();
+        other.refresh(&agents, &RefreshOptions::QUERY).unwrap();
+        let readers = sources::registry_in(&waiting.context, &waiting.staging.path);
+        let refreshed = waiting
+            .prepare_since(&agents, &RefreshOptions::QUERY, readers, since)
+            .unwrap()
+            .status;
+        assert_eq!(refreshed.data.unwrap().discovered, 1);
     }
 
     #[derive(Default)]

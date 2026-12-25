@@ -116,7 +116,10 @@ fn ingest_once(
     let coverage = writer.coverage;
     let transaction = writer.connection.savepoint()?;
     let resume = raw.resume.as_ref().map(|resume| resume.state.entries);
-    prepare_rows(&transaction, &index.namespace, raw, resume, generation)?;
+    if prepare_rows(&transaction, &index.namespace, raw, resume, generation)? {
+        writer.dropped = true;
+        writer.cleared.distrust(&index.context)?;
+    }
     let mut write_failed = false;
     let mut expected_index = resume.unwrap_or(0);
     let parsed = source.parse(raw, &mut |entry| {
@@ -172,7 +175,7 @@ fn prepare_rows(
     raw: &RawSession,
     resume: Option<u64>,
     generation: i64,
-) -> Result<()> {
+) -> Result<bool> {
     store::source(
         connection,
         namespace,
@@ -184,7 +187,7 @@ fn prepare_rows(
     )?;
     resume.map_or_else(
         || store::delete_session(connection, namespace, raw),
-        |entries| store::truncate(connection, namespace, raw, entries),
+        |entries| store::truncate(connection, namespace, raw, entries).map(|()| false),
     )
 }
 
@@ -260,7 +263,7 @@ pub(super) fn full(
         writer.pending = None;
     }
     let result = write(index, &mut writer, agents, readers, options, started)?;
-    index.publish(writer, false)?;
+    index.publish(writer, false, options.observer)?;
     Ok(result)
 }
 
@@ -882,15 +885,12 @@ fn publish_agent(
     let transaction = writer.connection.transaction()?;
     store::keep_reused(&transaction, namespace, agent, generation, &run.reused)?;
     let removed = if run.enumeration_complete {
-        // An ordinary delete leaves text behind, so a session dropped for the list needs a scrub.
-        if !index.context.exclusions.is_empty()
-            && store::unlisted(&transaction, namespace, agent, generation)?
-                .iter()
-                .any(|source| fs::symlink_metadata(source).is_ok())
-        {
+        let removed = store::remove_unlisted(&transaction, namespace, agent, generation)?;
+        if removed > 0 {
+            writer.dropped = true;
             writer.cleared.distrust(&index.context)?;
         }
-        store::remove_unlisted(&transaction, namespace, agent, generation)?
+        removed
     } else {
         store::carry_forward(&transaction, namespace, agent, generation, &run.seen)?;
         0

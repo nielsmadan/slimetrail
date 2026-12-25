@@ -399,20 +399,6 @@ pub(super) fn keep_reused(
     Ok(())
 }
 
-pub(super) fn unlisted(
-    connection: &Connection,
-    namespace: &str,
-    agent: Agent,
-    generation: i64,
-) -> Result<Vec<String>> {
-    Ok(connection
-        .prepare("SELECT source FROM sources WHERE namespace=?1 AND agent=?2 AND generation<>?3")?
-        .query_map(params![namespace, agent.as_str(), generation], |row| {
-            row.get(0)
-        })?
-        .collect::<std::result::Result<_, _>>()?)
-}
-
 pub(super) fn remove_unlisted(
     connection: &Connection,
     namespace: &str,
@@ -435,6 +421,29 @@ pub(super) fn delete_source(
         "DELETE FROM sources WHERE namespace=?1 AND agent=?2 AND source=?3",
         params![namespace, agent.as_str(), source],
     )?;
+    Ok(())
+}
+
+pub(super) fn retain_diagnostics(
+    connection: &Connection,
+    keep: impl Fn(&str, &Diagnostic) -> Result<bool>,
+) -> Result<()> {
+    let runs = connection
+        .prepare("SELECT namespace,agent,diagnostics FROM refresh_runs")?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+        .collect::<std::result::Result<Vec<(String, String, String)>, _>>()?;
+    for (namespace, agent, stored) in runs {
+        let mut kept = Vec::new();
+        for diagnostic in decode::<Vec<Diagnostic>>(&stored)? {
+            if keep(&namespace, &diagnostic)? {
+                kept.push(diagnostic);
+            }
+        }
+        connection.execute(
+            "UPDATE refresh_runs SET diagnostics=?1 WHERE namespace=?2 AND agent=?3",
+            params![encode(&kept)?, namespace, agent],
+        )?;
+    }
     Ok(())
 }
 
@@ -473,16 +482,23 @@ pub(super) fn source(
     Ok(())
 }
 
+/// Whether the rows it deleted include those of another file or another session.
 pub(super) fn delete_session(
     connection: &Connection,
     namespace: &str,
     raw: &RawSession,
-) -> Result<()> {
+) -> Result<bool> {
+    let session = params![namespace, raw.key.agent.as_str(), raw.key.id, raw.source];
+    let replaces = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sessions WHERE namespace=?1 AND agent=?2 AND (id=?3)<>(source=?4))",
+        session,
+        |row| row.get(0),
+    )?;
     connection.execute(
         "DELETE FROM sessions WHERE namespace=?1 AND agent=?2 AND (id=?3 OR source=?4)",
-        params![namespace, raw.key.agent.as_str(), raw.key.id, raw.source],
+        session,
     )?;
-    Ok(())
+    Ok(replaces)
 }
 
 #[derive(Clone, Copy)]

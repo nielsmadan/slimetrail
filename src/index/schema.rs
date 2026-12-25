@@ -1,4 +1,7 @@
-use super::lock::{self, check_file, io};
+use super::{
+    lock::{self, check_file, io},
+    postings,
+};
 use crate::{Coverage, Error, Result};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use std::{
@@ -305,11 +308,28 @@ pub(super) fn remove(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn remove_database(directory: &Path, name: &str) -> Result<()> {
-    for suffix in SIDECARS {
-        remove(&directory.join(format!("{name}{suffix}")))?;
+fn database_files(directory: &Path) -> impl Iterator<Item = PathBuf> {
+    SIDECARS
+        .into_iter()
+        .chain([""])
+        .map(|suffix| directory.join(format!("{DATABASE}{suffix}")))
+}
+
+pub(super) fn leftover(directory: &Path) -> Result<bool> {
+    for path in database_files(directory) {
+        if check_file(&path)? {
+            return Ok(true);
+        }
     }
-    remove(&directory.join(name))
+    Ok(false)
+}
+
+pub(super) fn remove_database(directory: &Path) -> Result<()> {
+    database_files(directory).try_for_each(|path| remove(&path))
+}
+
+pub(super) fn is_index_file(name: &str) -> bool {
+    file_version(name) == Some(VERSION)
 }
 
 fn file_version(name: &str) -> Option<u32> {
@@ -390,6 +410,7 @@ pub(super) fn replace_with_copy(
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     enter_wal(&fresh)?;
+    postings::check(&fresh)?;
     fresh.close().map_err(|(_, error)| error)?;
     fs::File::open(&copy)
         .and_then(|file| file.sync_all())
@@ -413,7 +434,7 @@ fn enter_wal(connection: &Connection) -> Result<()> {
 pub(super) fn prune(directory: &Path) -> Result<()> {
     let current = directory.join(DATABASE);
     if outdated(&current)? {
-        remove_database(directory, DATABASE)?;
+        remove_database(directory)?;
     }
     if !holds_data(&current) {
         return Ok(());

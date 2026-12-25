@@ -16,8 +16,9 @@ use std::{
     time::Duration,
 };
 
-const LEASE: &str = "search-refresh.lock";
-const QUEUE: &str = "search-refresh-queue.json";
+pub(super) const LEASE: &str = "search-refresh.lock";
+pub(super) const QUEUE_LOCK: &str = "search-refresh-queue.lock";
+pub(super) const QUEUE: &str = "search-refresh-queue.json";
 const SUBMIT_WAIT: Duration = Duration::from_millis(100);
 const WORKER_WAIT: Duration = Duration::from_secs(5);
 
@@ -99,8 +100,8 @@ struct Queue {
 
 impl Queue {
     fn open(directory: &Path, timeout: Duration) -> Result<Self> {
-        let lock = lock::exclusive(&directory.join("search-refresh-queue.lock"), timeout)?
-            .ok_or(Error::IndexBusy)?;
+        let lock =
+            lock::exclusive(&directory.join(QUEUE_LOCK), timeout)?.ok_or(Error::IndexBusy)?;
         let path = directory.join(QUEUE);
         let pending = if lock::check_file(&path)? {
             let bytes = fs::read(&path).map_err(|error| lock::io(&path, error))?;
@@ -315,6 +316,25 @@ mod tests {
         fs::write(&queue, older).unwrap();
         let queued = Queue::open(&index, Duration::ZERO).unwrap();
         assert!(queued.next().is_none());
+    }
+
+    #[test]
+    fn forget_adds_its_list_to_queued_jobs() {
+        let directory = tempfile::tempdir().unwrap();
+        let index = directory.path().join("index");
+        let ctx = context(directory.path(), &index);
+        drop(submit(&ctx, &BTreeSet::from([Agent::Claude])).unwrap());
+        let list = br#"{"version": 1, "sessions": ["claude:one"], "paths": []}"#;
+        let exclusions = Exclusions::parse(list).unwrap();
+        let options = crate::ForgetOptions {
+            wait: WORKER_WAIT,
+            observer: None,
+        };
+        let forgotten =
+            crate::index::forget(&ctx.with_exclusions(exclusions.clone()), &options).unwrap();
+        assert_eq!(forgotten.unrecognized_files, [] as [String; 0]);
+        let queue = Queue::open(&index, Duration::ZERO).unwrap();
+        assert_eq!(queue.next().unwrap().1.exclusions, exclusions);
     }
 
     #[test]

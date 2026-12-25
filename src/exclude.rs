@@ -9,7 +9,6 @@ use serde::{Deserialize, Serialize};
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
-    ffi::OsStr,
     fs,
     path::{Path, PathBuf},
     rc::Rc,
@@ -163,6 +162,29 @@ impl Exclusions {
         Ok(())
     }
 
+    pub(crate) fn without(self, other: &Self) -> Self {
+        Self {
+            sessions: &self.sessions - &other.sessions,
+            paths: &self.paths - &other.paths,
+        }
+    }
+
+    pub(crate) fn entries(&self) -> Vec<String> {
+        self.sessions
+            .iter()
+            .map(SessionKey::reference)
+            .chain(self.paths.iter().map(|path| path.display().to_string()))
+            .collect()
+    }
+
+    pub(crate) fn mentioned_in(&self, text: &str) -> bool {
+        self.sessions.iter().any(|key| text.contains(&key.id))
+            || self
+                .paths
+                .iter()
+                .any(|path| text.contains(&*path.to_string_lossy()))
+    }
+
     pub(crate) fn covers(&self, other: &Self) -> bool {
         self.sessions.is_superset(&other.sessions) && self.paths.is_superset(&other.paths)
     }
@@ -179,7 +201,7 @@ pub(crate) fn note() -> Diagnostic {
 
 struct Folder {
     resolved: PathBuf,
-    inside: bool,
+    names: Option<Vec<String>>,
     hidden: bool,
 }
 
@@ -218,19 +240,10 @@ impl Guard {
                 .flatten()
                 .collect()
         };
-        Self::within(exclusions.clone(), roots, chats, cwd.into())
-    }
-
-    fn within(
-        exclusions: Exclusions,
-        roots: BTreeSet<PathBuf>,
-        chats: PathBuf,
-        cwd: PathBuf,
-    ) -> Self {
         Self {
             ids: pattern(&exclusions.sessions),
-            exclusions,
-            cwd,
+            exclusions: exclusions.clone(),
+            cwd: cwd.into(),
             roots,
             chats,
             folders: RefCell::default(),
@@ -267,65 +280,67 @@ impl Guard {
     pub(crate) fn excludes(&self, key: &SessionKey, dependencies: &[PathBuf]) -> bool {
         self.lists(key)
             || self.hides_any(dependencies)
-            || key.agent == Agent::Cursor
-                && dependencies
-                    .first()
-                    .and_then(|transcript| cursor::parent(transcript))
+            || !self.exclusions.paths.is_empty() && {
+                let chats = chats(key, dependencies);
+                self.exclusions
+                    .paths
                     .iter()
-                    .chain([&key.id])
-                    .any(|chat| self.hides_chat(chat))
+                    .any(|listed| self.holds_chat(listed, &chats))
+            }
     }
 
     /// A row can predate the chat's folder, so its dependencies need not name it.
-    fn hides_chat(&self, id: &str) -> bool {
-        if self.exclusions.paths.is_empty() {
-            return false;
-        }
-        let root = &self.folder(&self.chats).resolved;
-        self.exclusions
-            .paths
-            .iter()
-            .filter(|listed| listed.starts_with(root))
-            .any(|listed| {
+    fn holds_chat(&self, listed: &Path, chats: &[String]) -> bool {
+        !chats.is_empty()
+            && listed.starts_with(&self.folder(&self.chats).resolved)
+            && chats.iter().any(|id| {
                 listed.ends_with(id)
                     || listed.parent().is_some_and(|chat| chat.ends_with(id))
                     || fs::symlink_metadata(listed.join(id)).is_ok()
             })
     }
 
-    pub(crate) fn without_entries_for(
-        &self,
-        key: &SessionKey,
-        dependencies: &[PathBuf],
-    ) -> Exclusions {
-        let unrelated = |one: Exclusions| {
-            !Self::within(
-                one,
-                self.roots.clone(),
-                self.chats.clone(),
-                self.cwd.clone(),
-            )
-            .excludes(key, dependencies)
-        };
-        let Exclusions { sessions, paths } = self.exclusions.clone();
+    /// The list entries for which `excludes` is true.
+    pub(crate) fn matching(&self, key: &SessionKey, dependencies: &[PathBuf]) -> Exclusions {
+        let mut names = Vec::new();
+        let mut paths = Vec::new();
+        for path in dependencies {
+            let path = self.cwd.join(path);
+            let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+                continue;
+            };
+            let folder = self.folder(parent);
+            if let Some(above) = &folder.names {
+                names.extend(above.iter().cloned());
+                names.push(name.to_string_lossy().into_owned());
+            }
+            let resolved = folder.resolved.join(name);
+            paths.extend(twin(&resolved));
+            paths.push(resolved);
+        }
+        let chats = chats(key, dependencies);
+        let parent = devin_parent(key);
+        let Exclusions {
+            sessions,
+            paths: listed,
+        } = &self.exclusions;
         Exclusions {
             sessions: sessions
-                .into_iter()
+                .iter()
                 .filter(|session| {
-                    unrelated(Exclusions {
-                        sessions: BTreeSet::from([session.clone()]),
-                        ..Exclusions::default()
-                    })
+                    *session == key
+                        || Some(*session) == parent.as_ref()
+                        || names.iter().any(|name| name.contains(&session.id))
                 })
+                .cloned()
                 .collect(),
-            paths: paths
-                .into_iter()
-                .filter(|path| {
-                    unrelated(Exclusions {
-                        paths: BTreeSet::from([path.clone()]),
-                        ..Exclusions::default()
-                    })
+            paths: listed
+                .iter()
+                .filter(|listed| {
+                    paths.iter().any(|path| path.starts_with(listed))
+                        || self.holds_chat(listed, &chats)
                 })
+                .cloned()
                 .collect(),
         }
     }
@@ -341,7 +356,7 @@ impl Guard {
         let folder = self.folder(parent);
         let resolved = folder.resolved.join(name);
         folder.hidden
-            || folder.inside && self.names(name)
+            || folder.names.is_some() && self.names(&name.to_string_lossy())
             || self.exclusions.paths.contains(&resolved)
             || twin(&resolved).is_some_and(|twin| self.exclusions.paths.contains(&twin))
     }
@@ -362,8 +377,7 @@ impl Guard {
         serde_json::json!(ids).to_string()
     }
 
-    fn names(&self, name: &OsStr) -> bool {
-        let name = name.to_string_lossy();
+    fn names(&self, name: &str) -> bool {
         self.ids.as_ref().map_or_else(
             || {
                 self.exclusions
@@ -371,7 +385,7 @@ impl Guard {
                     .iter()
                     .any(|key| name.contains(&key.id))
             },
-            |ids| ids.is_match(&name),
+            |ids| ids.is_match(name),
         )
     }
 
@@ -394,14 +408,19 @@ impl Guard {
                     .filter_map(|root| path.strip_prefix(root).ok())
             })
             .collect();
+        let names = (!below.is_empty()).then(|| {
+            below
+                .into_iter()
+                .flat_map(Path::iter)
+                .map(|name| name.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        });
         let folder = Rc::new(Folder {
-            inside: !below.is_empty(),
-            hidden: below
-                .iter()
-                .any(|below| below.iter().any(|name| self.names(name)))
+            hidden: names.iter().flatten().any(|name| self.names(name))
                 || resolved
                     .ancestors()
                     .any(|folder| self.exclusions.paths.contains(folder)),
+            names,
             resolved,
         });
         self.folders
@@ -409,6 +428,18 @@ impl Guard {
             .insert(path.into(), Rc::clone(&folder));
         folder
     }
+}
+
+fn chats(key: &SessionKey, dependencies: &[PathBuf]) -> Vec<String> {
+    if key.agent != Agent::Cursor {
+        return Vec::new();
+    }
+    dependencies
+        .first()
+        .and_then(|transcript| cursor::parent(transcript))
+        .into_iter()
+        .chain([key.id.clone()])
+        .collect()
 }
 
 /// Codex replaces an idle `<name>.jsonl` with `<name>.jsonl.zst` and back.
@@ -581,6 +612,69 @@ mod tests {
                 assert!(guard.hides(&seen.join("project/deep/one.jsonl")));
                 assert!(!guard.hides(&seen.join("project-two/one.jsonl")));
                 assert!(!guard.hides(seen));
+            }
+        }
+    }
+
+    #[test]
+    fn the_entries_that_match_a_session_are_the_ones_that_hide_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path());
+        let real = ctx.roots.claude_projects.join("app");
+        fs::create_dir_all(&real).unwrap();
+        let alias = dir.path().join("alias");
+        symlink(&real, &alias).unwrap();
+        let chat = ctx.roots.cursor_chats.join("hash/chat-1");
+        let paths: [&Path; 5] = [
+            &alias.join("one.jsonl"),
+            &real,
+            &chat,
+            &ctx.roots.codex_sessions.join("rollout.jsonl.zst"),
+            &dir.path().join("elsewhere"),
+        ];
+        let all = list(
+            &["claude:one", "devin:two", "pi:app", "claude:missing"],
+            &paths,
+        );
+        let guard = Guard::new(&all, &ctx.roots, &ctx.cwd);
+        let entries: Vec<_> = all
+            .sessions
+            .iter()
+            .map(|session| Exclusions {
+                sessions: [session.clone()].into(),
+                ..Exclusions::default()
+            })
+            .chain(all.paths.iter().map(|path| Exclusions {
+                paths: [path.clone()].into(),
+                ..Exclusions::default()
+            }))
+            .collect();
+        for (agent, id, dependency, count) in [
+            (Agent::Claude, "one", real.join("one.jsonl"), 4),
+            (Agent::Claude, "other", real.join("other.jsonl"), 2),
+            (Agent::Devin, "two/child", dir.path().join("devin.db"), 1),
+            (Agent::Cursor, "chat-1", dir.path().join("t.jsonl"), 1),
+            (
+                Agent::Codex,
+                "x",
+                ctx.roots.codex_sessions.join("rollout.jsonl"),
+                1,
+            ),
+            (Agent::Pi, "free", dir.path().join("free.jsonl"), 0),
+        ] {
+            let key = SessionKey {
+                agent,
+                id: id.into(),
+            };
+            let dependencies = [dependency];
+            let matching = guard.matching(&key, &dependencies);
+            assert_eq!(matching.entries().len(), count, "{id}");
+            for entry in &entries {
+                assert_eq!(
+                    Guard::new(entry, &ctx.roots, &ctx.cwd).excludes(&key, &dependencies),
+                    matching.covers(entry),
+                    "{id}: {entry:?}"
+                );
             }
         }
     }

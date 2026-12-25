@@ -240,9 +240,30 @@ fn forget_reports_what_it_removed_and_needs_a_list() {
     let forgotten = fixture.json(&["forget", "--exclude-file", &list], 0);
     assert_eq!(
         forgotten["data"],
-        json!({"removed": 1, "indexes_removed": 0})
+        json!({"removed": 1, "indexes_removed": 0, "unmatched": [], "unrecognized_files": []})
     );
     assert_eq!(fixture.indexed(), [SHOWN]);
+}
+
+#[test]
+fn forget_names_what_it_did_not_match_or_does_not_know() {
+    let fixture = Fixture::new();
+    fixture.json(&["index"], 0);
+    let backup = fixture.write("index/index-v8.sqlite3.bak", "copy");
+    let sessions = ["claude:held-0001", "claude:HELD-0001", "pi:open-0002"];
+    let list = fixture.list("list.json", &sessions, &["/nowhere/one.jsonl"]);
+    let forgotten = fixture.json(&["forget", "--exclude-file", &list], 0);
+    let backup = fs::canonicalize(backup).unwrap();
+    assert_eq!(
+        forgotten["data"],
+        json!({
+            "removed": 2,
+            "indexes_removed": 0,
+            "unmatched": ["claude:HELD-0001", "/nowhere/one.jsonl"],
+            "unrecognized_files": [backup],
+        })
+    );
+    assert!(backup.exists());
 }
 
 #[test]

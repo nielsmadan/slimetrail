@@ -198,8 +198,9 @@ reader still found.
 as does `tail` when an index exists, and `slimetrail forget` runs it for any list that is not
 empty, even if the index is already clear. It holds
 `lifecycle.lock` exclusively, so no other session, snapshot or background job is using the index
-while it deletes the rows in every namespace, merges the FTS5 segments, and replaces the file with a
-`VACUUM INTO` copy. The write-ahead log is checkpointed and removed before the rename, since one
+while it deletes the rows in every namespace and their paths in stored diagnostics, merges the FTS5
+segments, and replaces the file with a `VACUUM INTO` copy. `src/index/postings.rs` merges and checks
+the copy. The write-ahead log is checkpointed and removed before the rename, since one
 left beside the new file would be replayed into it. It also adds the exclusions to every queued
 background job; a worker that took a job before then rechecks the queue after opening the index and
 starts over with the new exclusions.
@@ -208,9 +209,10 @@ The last step writes the exclusions to `exclusions.json`, with the index's curre
 open whose list that file covers only checks that there are no matching rows. Index files of other
 versions are deleted without a rewrite. A writer updates the number after each increment, so a
 version that does not know the file makes it stale, and takes out the entries that match a session
-it is about to index. A refresh with a list that drops a session whose file still exists removes the
-whole record, since an ordinary delete leaves text behind. Refreshes run with a list are published with number 0, so that a process
-without one does not reuse them. With a list, a query does not reuse a refresh another process
+it is about to index. A refresh that drops any row removes the whole record, since an ordinary delete
+leaves text behind and the row may be a listed file's from before it was moved. With a list,
+`IndexSession::publish` then gives up its shared lock, scrubs, and takes the lock again. Refreshes run
+with a list are published with number 0, so that a process without one does not reuse them. With a list, a query does not reuse a refresh another process
 published either, and rows such a process added are withheld from every read
 ([0008](decisions/0008-scrub-excluded-sessions-by-rewriting-the-index.md)).
 

@@ -80,17 +80,30 @@ slimetrail forget --exclude-file held.json
 
 `forget` deletes the listed sessions from the index for every agent and every set of store roots,
 without opening a transcript or an agent's database. It takes its sessions from the list alone:
-`--session` is refused, and `--agent`, `--scope` and the other filters have no effect. It prints how
-many sessions it removed, and how many index files of other versions it deleted:
+`--session` is refused, and `--agent`, `--scope` and the other filters have no effect:
 
 ```json
-{"version":1,"incomplete":false,"diagnostics":[],"data":{"removed":2,"indexes_removed":0}}
+{"version":1,"incomplete":false,"diagnostics":[],"data":{"removed":2,"indexes_removed":0,"unmatched":["claude:0b1c"],"unrecognized_files":[]}}
 ```
+
+| Field | Meaning |
+|---|---|
+| `removed` | How many sessions it removed. |
+| `indexes_removed` | How many index files it deleted because another version wrote them or they were unusable. |
+| `unmatched` | List entries that matched no indexed session, paths with symlinks resolved. |
+| `unrecognized_files` | Files in the index directory that slimetrail did not create, such as a backup you made. It leaves them alone, and they can hold listed text. |
+
+**Check `unmatched`.** The exit code is 0 even if nothing matched. An entry is named there when its
+session was never indexed or is already gone, but also when the ID is mistyped, `--index-dir` points
+elsewhere, or the file was moved after it was indexed. The index knows a file by the path it had
+then, so list a session's ID as well as its path.
 
 It rewrites the index file, so the text cannot be recovered from deleted search postings, free pages
 or the write-ahead log. It also deletes index files of other slimetrail versions and leftover
 database copies. This needs the index to itself: `forget` waits up to 60 s for other slimetrail
-processes, then fails with exit 2 and leaves the index as it was. An empty list changes nothing.
+processes, then fails with exit 2 and leaves the index as it was. Before the new file replaces the
+old one, slimetrail checks that it holds no text without a session, and fails with exit 2 if it does.
+An empty list changes nothing.
 
 Every other command does the same before it answers, if the index has not been cleared of the listed
 sessions yet. It waits up to 5 s for other processes, then fails with exit 2. `tail` does so only
@@ -98,9 +111,13 @@ when an index exists.
 
 Rewriting takes time and free disk space in proportion to the index, not to the list: about as much
 space again as the index uses. `forget` rewrites the index every time. Other commands do so once
-after entries are added to the list, and then only check the index, unless a run without the list
-has indexed a listed session since, or slimetrail 0.4.0 has updated the index. After adding to the
-list, run `forget` first so that the next search does not wait for it.
+after entries are added to the list, and then only check the index. They rewrite it again when:
+
+- an indexed session is gone or was moved, since its text could be that of a listed file
+- a run without the list has indexed a listed session or dropped any session since
+- slimetrail 0.4.0 has updated the index
+
+After adding to the list, run `forget` first so that the next search does not wait for it.
 
 ## Limits
 
