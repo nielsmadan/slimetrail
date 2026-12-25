@@ -1,12 +1,14 @@
 use super::{Dependencies, diagnostic, fingerprint, scan::records};
 use crate::{
-    Agent, CachedSource, Diagnostic, Error, Fingerprint, RawSession, Result, Timestamp, hex::hex,
+    Agent, CachedSource, Diagnostic, Error, Fingerprint, RawSession, Result, Timestamp,
+    exclude::Guard, hex::hex,
 };
 use sha2::{Digest, Sha256};
 use std::{
     cell::RefCell,
     collections::BTreeMap,
     path::{Path, PathBuf},
+    rc::Rc,
     sync::Arc,
 };
 
@@ -49,10 +51,12 @@ fn unreadable(path: &Path) -> Diagnostic {
     )
 }
 
-fn read_titles(path: &Path, now_ms: Timestamp) -> Titles {
+fn read_titles(path: &Path, guard: &Guard, now_ms: Timestamp) -> Titles {
     let mut names = BTreeMap::new();
     let status = records(path, now_ms, &mut |_, record| {
-        if let (Some(id), Some(name)) = (record["id"].as_str(), record["thread_name"].as_str()) {
+        if let (Some(id), Some(name)) = (record["id"].as_str(), record["thread_name"].as_str())
+            && !guard.lists_id(Agent::Codex, id)
+        {
             names.insert(
                 id.to_owned(),
                 (!name.trim().is_empty()).then(|| name.trim().to_owned()),
@@ -85,6 +89,7 @@ pub(crate) fn hashed(title: &str) -> String {
 
 pub(super) struct Names {
     path: PathBuf,
+    guard: Rc<Guard>,
     now_ms: Timestamp,
     cache: RefCell<Option<(Fingerprint, Arc<Titles>)>>,
 }
@@ -124,9 +129,10 @@ impl Marks {
 }
 
 impl Names {
-    pub(super) const fn new(path: PathBuf, now_ms: Timestamp) -> Self {
+    pub(super) const fn new(path: PathBuf, now_ms: Timestamp, guard: Rc<Guard>) -> Self {
         Self {
             path,
+            guard,
             now_ms,
             cache: RefCell::new(None),
         }
@@ -154,7 +160,7 @@ impl Names {
         if let Some(titles) = cached {
             return Ok(titles);
         }
-        let titles = Arc::new(read_titles(&self.path, self.now_ms));
+        let titles = Arc::new(read_titles(&self.path, &self.guard, self.now_ms));
         if fingerprint(names)? != signature {
             return Err(Error::InvalidArgument(
                 "Session names changed during parsing".into(),

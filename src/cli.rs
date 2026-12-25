@@ -7,16 +7,16 @@ use jiff::{Timestamp, civil, fmt::temporal::DateTimeParser, tz::TimeZone};
 use serde::Serialize;
 use slimetrail::{
     Admission, Agent, Archived, BuildPolicy, CaseMode, Context, Coverage, Diagnostic, Entry,
-    EntryFilter, EntryWindow, Envelope, Error, Filter, JobEstimate, Kind, Observer, QuerySet,
-    ReadMode, ReadOptions, ReadPage, RefreshOptions, Result, Scope, SearchMode, SearchOptions,
-    Session, SessionKey, Sort, TailOptions, TailResult, TimelineOptions,
+    EntryFilter, EntryWindow, Envelope, Error, Exclusions, Filter, ForgetOptions, JobEstimate,
+    Kind, Observer, QuerySet, ReadMode, ReadOptions, ReadPage, RefreshOptions, Result, Scope,
+    SearchMode, SearchOptions, Session, SessionKey, Sort, TailOptions, TailResult, TimelineOptions,
     api::{search_for_display, validate_search_limits},
     config,
     dto::{
         EntryDto, ReadDataDto, SearchDataDto, SearchHitDtoWithSnippets, SessionDto,
         SessionsDataDto, TimelineDataDto,
     },
-    entries, read, refresh, resolve_roots, search, sessions, tail, timeline,
+    entries, forget, read, refresh, resolve_roots, search, sessions, tail, timeline,
 };
 use std::{
     borrow::Cow,
@@ -26,6 +26,7 @@ use std::{
     io::{self, BufRead, BufReader, IsTerminal, Read, Write},
     ops::ControlFlow,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 mod progress;
@@ -35,6 +36,7 @@ mod search_worker;
 
 const INTERACTIVE_BUILD_MS: u64 = 120_000;
 const BATCH_BUILD_MS: u64 = 20_000;
+const FORGET_WAIT: Duration = Duration::from_secs(60);
 const PATTERN_FILE_BYTES: usize = 16 * (1 << 20);
 const PATTERN_LINE_BYTES: usize = 64 * (1 << 10);
 
@@ -108,6 +110,13 @@ struct Common {
         help = "Only these sessions (agent:id), comma-separated or repeated; ignores --scope, --cwd and --app"
     )]
     session: Vec<SessionKey>,
+    #[arg(
+        long,
+        global = true,
+        value_name = "PATH",
+        help = "JSON list of sessions and paths to never open, added to exclude_file from the config file"
+    )]
+    exclude_file: Option<PathBuf>,
 }
 
 const CASE_FLAGS: [&str; 3] = ["ignore_case", "case_sensitive", "smart_case"];
@@ -382,6 +391,8 @@ enum Command {
         )]
         coverage: Option<Coverage>,
     },
+    #[command(about = "Delete the sessions on the exclusion list from the search index")]
+    Forget,
     #[command(about = "List session metadata")]
     Sessions,
     #[command(about = "Stream entries from a session")]
@@ -521,13 +532,31 @@ fn execute(
     let time_zone = zone(cli.common.time_zone.as_deref(), env)?;
     let filter = filter(&cli.common, env, &home, &cwd)?;
     let config_path = config::path(&home, env);
-    let config = configure(&cli.command, &config_path)?;
+    let (config, exclusions) = configure(cli, &config_path)?;
     let is_json = cli.common.format == "json";
     let indexing = matches!(cli.command, Command::Index { .. });
     let interactive = !indexing && !is_json && !env.contains_key("CI") && terminal.tty;
-    let ctx = context(&cli.common, env, &home, &cwd, time_zone, config)?;
+    if matches!(cli.command, Command::Forget) {
+        if exclusions.is_none() {
+            return Err(Error::InvalidArgument(
+                "forget needs an exclusion list from --exclude-file or exclude_file in the config file"
+                    .into(),
+            ));
+        }
+        if !cli.common.session.is_empty() {
+            return Err(Error::InvalidArgument(
+                "forget takes its sessions from the exclusion list, not from --session".into(),
+            ));
+        }
+    }
+    let ctx = context(&cli.common, env, &home, &cwd, time_zone, &config)?
+        .with_exclusions(exclusions.unwrap_or_default());
     let stderr = progress::Stderr::new(
-        indexing && terminal.stderr,
+        match (terminal.stderr, indexing) {
+            (true, true) => progress::Notices::All,
+            (true, false) => progress::Notices::Clearing,
+            (false, _) => progress::Notices::None,
+        },
         if indexing {
             terminal.stderr
         } else {
@@ -645,6 +674,13 @@ fn execute(
         }
         Command::RefreshSearchIndex { .. } => unreachable!(),
         Command::Index { .. } => emit(out, &refresh(&ctx, &filter.agents, &refreshing)?, is_json),
+        Command::Forget => {
+            let options = ForgetOptions {
+                wait: FORGET_WAIT,
+                observer: Some(&stderr),
+            };
+            emit(out, &forget(&ctx, &options)?, is_json)
+        }
         Command::Sessions => {
             let result = gated(&ctx, refreshing, &mut gate, |ctx, refreshing| {
                 convert(sessions(ctx, &filter, refreshing)?, |s| {
@@ -704,18 +740,32 @@ const fn build_limit(_: &BTreeMap<String, String>) -> Option<u64> {
     None
 }
 
-fn configure(command: &Command, path: &Path) -> Result<config::Config> {
-    if let Command::Index {
-        coverage: Some(coverage),
-    } = command
-    {
-        config::write_coverage(path, *coverage)?;
-        return Ok(config::Config {
-            coverage: *coverage,
-            explicit: true,
-        });
-    }
-    config::load(path)
+fn configure(cli: &Cli, path: &Path) -> Result<(config::Config, Option<Exclusions>)> {
+    let coverage = match &cli.command {
+        Command::Index { coverage } => *coverage,
+        _ => None,
+    };
+    let stored = if coverage.is_some() {
+        config::load_for_rewrite(path)
+    } else {
+        config::load(path)
+    }?;
+    let exclusions = [&cli.common.exclude_file, &stored.exclude_file]
+        .into_iter()
+        .flatten()
+        .map(|list| Exclusions::load(list))
+        .reduce(|all, list| Ok(all?.union(list?)))
+        .transpose()?;
+    let Some(coverage) = coverage else {
+        return Ok((stored, exclusions));
+    };
+    config::write_coverage(path, coverage)?;
+    let config = config::Config {
+        coverage,
+        explicit: true,
+        ..stored
+    };
+    Ok((config, exclusions))
 }
 
 fn context(
@@ -724,7 +774,7 @@ fn context(
     home: &Path,
     cwd: &Path,
     time_zone: String,
-    config: config::Config,
+    config: &config::Config,
 ) -> Result<Context> {
     let index_dir = common.index_dir.clone().unwrap_or_else(|| {
         env.get("XDG_DATA_HOME")
@@ -790,7 +840,7 @@ fn rerun<'a>(
     };
     let choice = prompt::ask(
         estimate,
-        gate.config,
+        &gate.config,
         limit_ms,
         gate.terminal.input,
         gate.terminal.prompt,

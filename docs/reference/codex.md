@@ -26,6 +26,10 @@ makes every Codex session parsed meanwhile reread on the next refresh.
 **Tool payloads.** Non-string tool arguments and results render as deterministic, insertion-order
 JSON, not Python `repr`; string payloads stay strings.
 
+**Exclusion list.** A rollout and its `.jsonl.zst` copy count as one path. A listed title index is
+treated as missing. A child thread's file name does not contain its root's ID, so it has to be listed
+itself.
+
 **Tests.** Tests override `CODEX_HOME` as well as the sessions directory, so native archive lookup
 cannot reach a real store.
 

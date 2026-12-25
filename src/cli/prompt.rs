@@ -54,7 +54,7 @@ fn declined(limit_ms: Option<u64>, output: &mut dyn Write) -> std::io::Result<()
 
 pub(super) fn ask(
     estimate: &JobEstimate,
-    config: config::Config,
+    config: &config::Config,
     limit_ms: Option<u64>,
     input: &mut dyn BufRead,
     output: &mut dyn Write,
@@ -144,7 +144,7 @@ mod tests {
         }
     }
 
-    fn answer(text: &str, config: config::Config) -> (Option<Choice>, String) {
+    fn answer(text: &str, config: &config::Config) -> (Option<Choice>, String) {
         let coverage = if config.explicit {
             config.coverage
         } else {
@@ -156,7 +156,7 @@ mod tests {
     fn answer_for(
         estimate: &JobEstimate,
         text: &str,
-        config: config::Config,
+        config: &config::Config,
     ) -> (Option<Choice>, String) {
         let mut output = Vec::new();
         let chosen = ask(
@@ -190,7 +190,7 @@ mod tests {
                 millis: 60_000,
             },
         });
-        let (_, output) = answer_for(&estimate, "n\n", config::Config::default());
+        let (_, output) = answer_for(&estimate, "n\n", &config::Config::default());
         assert!(output.starts_with(
             "slimetrail needs to build its index (4,300 sessions, 3.5 GB of logs).\n  compact  ~1.0 GB, ~2 min"
         ), "{output}");
@@ -198,7 +198,7 @@ mod tests {
 
     #[test]
     fn unset_coverage_offers_both_presets_and_saves_the_choice() {
-        let unset = config::Config::default();
+        let unset = &config::Config::default();
         let (chosen, output) = answer("c\n", unset);
         assert_eq!(chosen, Some(chose(Coverage::Compact, true)));
         assert_eq!(
@@ -214,9 +214,10 @@ mod tests {
 
     #[test]
     fn explicit_coverage_asks_yes_or_no_without_rewriting_config() {
-        let full = config::Config {
+        let full = &config::Config {
             coverage: Coverage::Full,
             explicit: true,
+            exclude_file: None,
         };
         let (chosen, output) = answer("y\n", full);
         assert_eq!(chosen, Some(chose(Coverage::Full, false)));
@@ -231,9 +232,10 @@ mod tests {
 
     #[test]
     fn locked_index_offers_only_its_coverage_and_names_the_switch() {
-        let full = config::Config {
+        let full = &config::Config {
             coverage: Coverage::Full,
             explicit: true,
+            exclude_file: None,
         };
         let locked = estimate_at(Coverage::Compact, true);
         let (chosen, output) = answer_for(&locked, "y\n", full);
@@ -242,7 +244,7 @@ mod tests {
             output,
             "slimetrail needs to build its index (4,210 sessions, 3.1 GB of logs).\n  compact  ~900 MB, ~2 min\nThe config asks for full coverage but the index is compact; run `slimetrail index` to rebuild it.\nNo builds only what fits in 2 min; `slimetrail index` builds the rest.\nBuild now? [y/N]: "
         );
-        let unset = config::Config::default();
+        let unset = &config::Config::default();
         let (chosen, output) = answer_for(&locked, "f\n", unset);
         assert_eq!(chosen, None);
         assert!(

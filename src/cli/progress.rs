@@ -13,8 +13,15 @@ const REDRAW: Duration = Duration::from_millis(250);
 
 pub(super) type LaunchWorker<'a> = dyn Fn(&Context, &BTreeSet<Agent>) + 'a;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Notices {
+    None,
+    Clearing,
+    All,
+}
+
 pub(super) struct Stderr<'a> {
-    waiting: bool,
+    notices: Notices,
     progress: bool,
     preview_snippet: bool,
     launch_worker: &'a LaunchWorker<'a>,
@@ -24,13 +31,13 @@ pub(super) struct Stderr<'a> {
 
 impl<'a> Stderr<'a> {
     pub(super) const fn new(
-        waiting: bool,
+        notices: Notices,
         progress: bool,
         preview_snippet: bool,
         launch_worker: &'a LaunchWorker<'a>,
     ) -> Self {
         Self {
-            waiting,
+            notices,
             progress,
             preview_snippet,
             launch_worker,
@@ -53,8 +60,11 @@ impl Observer for Stderr<'_> {
 
     fn observe(&self, event: RefreshEvent) {
         match event {
-            RefreshEvent::Waiting if self.waiting => {
+            RefreshEvent::Waiting if self.notices == Notices::All => {
                 eprintln!("waiting for another slimetrail refresh…");
+            }
+            RefreshEvent::Clearing if self.notices != Notices::None => {
+                eprintln!("clearing excluded sessions from the index…");
             }
             RefreshEvent::Rebuilding(rebuild) if self.progress && rebuild.total_entries > 0 => {
                 let done = rebuild.entries >= rebuild.total_entries;
@@ -156,7 +166,7 @@ mod tests {
         for (show_snippet, expected) in
             [(true, format!("{label}\n  needle")), (false, label.into())]
         {
-            let observer = Stderr::new(false, true, show_snippet, &|_, _| {});
+            let observer = Stderr::new(Notices::None, true, show_snippet, &|_, _| {});
             assert_eq!(observer.preview(&key, Some("needle")), expected);
         }
     }

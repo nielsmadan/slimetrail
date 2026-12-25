@@ -118,6 +118,16 @@ pub struct Discovery {
     pub diagnostics: Vec<Diagnostic>,
     pub advisories: Vec<Diagnostic>,
     pub complete_agents: BTreeSet<Agent>,
+    pub excluded: bool,
+}
+impl Discovery {
+    pub(crate) fn left_out(agent: Agent) -> Self {
+        Self {
+            complete_agents: BTreeSet::from([agent]),
+            excluded: true,
+            ..Self::default()
+        }
+    }
 }
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscoveryCache {

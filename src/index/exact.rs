@@ -1,7 +1,7 @@
 use super::{IndexSession, lock, refresh, store};
 use crate::{
     Context, Diagnostic, Discovery, DiscoveryCache, Entry, Envelope, Error, RawSession, Result,
-    Session, SessionKey,
+    Session, SessionKey, exclude,
     sources::{ParsedSession, PrefixCheck, Resume, Source},
 };
 use std::{
@@ -21,6 +21,7 @@ pub(super) struct ExactSource {
     pub(super) raw: Option<RawSession>,
     indexed: Option<Session>,
     pub(super) diagnostics: Vec<Diagnostic>,
+    pub(super) excluded: bool,
 }
 
 impl IndexSession {
@@ -30,6 +31,7 @@ impl IndexSession {
         bounds: Option<&RangeInclusive<u64>>,
         emit: &mut dyn FnMut(Entry) -> Result<()>,
     ) -> Result<Envelope<Session>> {
+        self.context.exclusions.check(key)?;
         self.pin()?;
         let reader = crate::sources::source_at(&self.context, Some(&self.staging.path), key.agent)
             .ok_or_else(|| Error::InvalidArgument("unknown session agent".into()))?;
@@ -40,6 +42,7 @@ impl IndexSession {
             raw,
             indexed,
             mut diagnostics,
+            excluded,
         } = discover(
             reader.as_ref(),
             &self.context,
@@ -47,6 +50,7 @@ impl IndexSession {
             previous,
             self.session(key)?,
         );
+        self.note_excluded(excluded);
         if let Some(session) = indexed.as_ref()
             && raw
                 .as_ref()
@@ -62,10 +66,10 @@ impl IndexSession {
                     .cloned(),
             );
             self.visit_entries_in(key, bounds, emit)?;
-            return envelope(indexed, diagnostics);
+            return self.exact(indexed, diagnostics);
         }
         let Some(mut raw) = raw else {
-            return envelope(None, diagnostics);
+            return self.exact(None, diagnostics);
         };
         if indexed.is_some() {
             let rechecked = store::rechecked(&self.connection, &self.namespace, key.agent)?;
@@ -89,6 +93,7 @@ impl IndexSession {
         let mut staged = self.stage_exact(reader, &raw, bounds)?;
         if staged.is_none() {
             let found = discover(reader, &self.context, &raw.key, previous, None);
+            self.note_excluded(found.excluded);
             diagnostics = found.diagnostics;
             if let Some(fresh) = found.raw {
                 raw = fresh;
@@ -102,7 +107,7 @@ impl IndexSession {
                 "source_unavailable",
                 "Source could not be parsed consistently; previous entries are excluded",
             ));
-            return envelope(None, diagnostics);
+            return self.exact(None, diagnostics);
         };
         if staged.prefix != 0 {
             if let Some(bounds) = bounds {
@@ -122,7 +127,18 @@ impl IndexSession {
             emit(entry?)?;
         }
         refresh::extend_diagnostics(&mut diagnostics, staged.diagnostics);
-        envelope(Some(staged.session), diagnostics)
+        self.exact(Some(staged.session), diagnostics)
+    }
+
+    fn exact(
+        &self,
+        session: Option<Session>,
+        diagnostics: Vec<Diagnostic>,
+    ) -> Result<Envelope<Session>> {
+        match session {
+            Some(session) => Ok(found(session, diagnostics)),
+            None => missing(diagnostics, self.left_out()),
+        }
     }
 
     fn stage_exact(
@@ -224,8 +240,10 @@ pub(super) fn select(
                 "source_unavailable",
                 "Selected source could not be enumerated",
             )],
+            excluded: false,
         };
     };
+    let excluded = discovery.excluded;
     let complete =
         discovery.complete_agents.contains(&key.agent) && discovery.diagnostics.is_empty();
     let mut diagnostics = discovery.diagnostics;
@@ -261,18 +279,38 @@ pub(super) fn select(
         raw,
         indexed,
         diagnostics,
+        excluded,
     }
 }
 
-pub(super) fn envelope<T>(data: Option<T>, diagnostics: Vec<Diagnostic>) -> Result<Envelope<T>> {
-    if data.is_none() && diagnostics.is_empty() {
-        return Err(Error::InvalidArgument("session not found".into()));
-    }
-    Ok(Envelope {
+pub(crate) fn not_found(excluded: bool) -> Error {
+    let reason = if excluded {
+        "session not found, or left out by the exclusion list"
+    } else {
+        "session not found"
+    };
+    Error::InvalidArgument(reason.into())
+}
+
+pub(super) const fn found<T>(data: T, diagnostics: Vec<Diagnostic>) -> Envelope<T> {
+    Envelope {
         version: 1,
         incomplete: !diagnostics.is_empty(),
         diagnostics,
-        data,
+        data: Some(data),
+    }
+}
+
+pub(super) fn missing<T>(mut diagnostics: Vec<Diagnostic>, excluded: bool) -> Result<Envelope<T>> {
+    if diagnostics.is_empty() {
+        return Err(not_found(excluded));
+    }
+    diagnostics.extend(excluded.then(exclude::note));
+    Ok(Envelope {
+        version: 1,
+        incomplete: true,
+        diagnostics,
+        data: None,
     })
 }
 

@@ -31,6 +31,10 @@ content hash of every row the parse reads.
 **Inventory.** Every refresh snapshots the database and enumerates its sessions, even when nothing
 changed, because cached sessions alone cannot prove the inventory is complete.
 
+**Exclusion list.** A listed session takes its subagents with it, because their messages sit among
+its rows. For a listed subagent, only the nodes on the other chains, followed through
+`summarized_from`, are read.
+
 **Timeline.** Subagent child sessions are excluded from timeline spans, because their activity
 happens inside the parent session.
 

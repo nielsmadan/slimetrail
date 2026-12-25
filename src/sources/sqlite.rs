@@ -340,9 +340,32 @@ pub(crate) fn row_values(row: &Row<'_>) -> std::result::Result<Vec<Value>, rusql
         .collect::<std::result::Result<Vec<_>, _>>()
 }
 
-pub(crate) fn aggregates(connection: &Connection, sql: &str) -> Result<BTreeMap<String, Value>> {
+pub(crate) fn unlisted(column: &str) -> String {
+    format!("({column} IS NULL OR {column} NOT IN (SELECT value FROM json_each(?1)))")
+}
+
+pub(crate) fn lists_rows(
+    connection: &Connection,
+    table: &str,
+    column: &str,
+    ids: &str,
+) -> Result<bool> {
+    Ok(connection.query_row(
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM {table} WHERE {column} IN (SELECT value FROM json_each(?1)))"
+        ),
+        [ids],
+        |row| row.get(0),
+    )?)
+}
+
+pub(crate) fn aggregates(
+    connection: &Connection,
+    sql: &str,
+    hidden: &str,
+) -> Result<BTreeMap<String, Value>> {
     let mut statement = connection.prepare(sql)?;
-    let mut rows = statement.query([])?;
+    let mut rows = statement.query([hidden])?;
     let mut found = BTreeMap::new();
     while let Some(row) = rows.next()? {
         if let ValueRef::Text(session) = row.get_ref(0)? {

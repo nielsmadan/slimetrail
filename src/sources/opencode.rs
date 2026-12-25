@@ -4,7 +4,8 @@ use super::{
 };
 use crate::{
     Agent, Context, Discovery, DiscoveryCache, Entry, Fingerprint, Kind, ParsedSession, RawSession,
-    Result, Searchable, Session, SessionKey, SourceState, Timestamp, TitleOrigin, hex::hex,
+    Result, Searchable, Session, SessionKey, SourceState, Timestamp, TitleOrigin, exclude::Guard,
+    hex::hex,
 };
 use regex::Regex;
 use rusqlite::{Connection, OptionalExtension, Row};
@@ -27,6 +28,7 @@ const SCHEMA_LABEL: &str = "OpenCode database";
 
 pub struct Opencode {
     staging: Option<PathBuf>,
+    guard: Guard,
 }
 
 impl Opencode {
@@ -34,13 +36,17 @@ impl Opencode {
         sqlite::snapshot_for(raw, self.staging.as_deref(), "OpenCode")
     }
 
-    pub const fn new(_: &Context) -> Self {
-        Self { staging: None }
+    pub fn new(ctx: &Context) -> Self {
+        Self {
+            staging: None,
+            guard: Guard::of(ctx),
+        }
     }
 
-    pub(crate) fn with_staging(staging: &Path) -> Self {
+    pub(crate) fn with_staging(ctx: &Context, staging: &Path) -> Self {
         Self {
             staging: Some(staging.into()),
+            ..Self::new(ctx)
         }
     }
 }
@@ -80,6 +86,7 @@ impl Queries {
         let message_created = sqlite::optional(&message, "time_created");
         let message_updated = sqlite::optional(&message, "time_updated");
         let part_updated = sqlite::optional(&part, "time_updated");
+        let unlisted = sqlite::unlisted("session_id");
         Ok(Self {
             sessions: format!(
                 "SELECT id, {}, directory, title, time_created, time_updated, {}, {} FROM session_v2",
@@ -93,11 +100,11 @@ impl Queries {
             parts: has_parts
                 .then(|| "SELECT message_id, ordinal, data FROM session_part".to_string()),
             message_aggregates: format!(
-                "SELECT session_id, count(*), max(seq), max(rowid), max({message_updated}) FROM session_message GROUP BY session_id"
+                "SELECT session_id, count(*), max(seq), max(rowid), max({message_updated}) FROM session_message WHERE {unlisted} GROUP BY session_id"
             ),
             part_aggregates: has_parts.then(|| {
                 format!(
-                    "SELECT session_id, count(*), max(rowid), max({part_updated}) FROM session_part GROUP BY session_id"
+                    "SELECT session_id, count(*), max(rowid), max({part_updated}) FROM session_part WHERE {unlisted} GROUP BY session_id"
                 )
             }),
         })
@@ -118,18 +125,26 @@ impl Queries {
     }
 }
 
-fn change_keys(connection: &Connection, queries: &Queries) -> Result<Vec<(String, Fingerprint)>> {
+fn change_keys(
+    connection: &Connection,
+    queries: &Queries,
+    hidden: &str,
+) -> Result<Vec<(String, Fingerprint)>> {
     let rows = connection
-        .prepare(&queries.sessions)?
-        .query_map([], |row| {
+        .prepare(&format!(
+            "{} WHERE {}",
+            queries.sessions,
+            sqlite::unlisted("id")
+        ))?
+        .query_map([hidden], |row| {
             Ok((row.get::<_, String>(0)?, sqlite::row_values(row)?))
         })?
         .collect::<std::result::Result<Vec<(String, Vec<Value>)>, _>>()?;
-    let messages = sqlite::aggregates(connection, &queries.message_aggregates)?;
+    let messages = sqlite::aggregates(connection, &queries.message_aggregates, hidden)?;
     let parts = queries
         .part_aggregates
         .as_deref()
-        .map(|sql| sqlite::aggregates(connection, sql))
+        .map(|sql| sqlite::aggregates(connection, sql, hidden))
         .transpose()?
         .unwrap_or_default();
     rows.into_iter()
@@ -312,8 +327,10 @@ enum Inventory {
     Ready {
         sessions: Vec<RawSession>,
         migration_pending: bool,
+        excluded: bool,
     },
     Legacy,
+    Excluded,
 }
 
 fn migration_pending(connection: &Connection) -> Result<bool> {
@@ -348,9 +365,13 @@ fn inventory(
     ctx: &Context,
     previous: &DiscoveryCache,
     staging: Option<&Path>,
+    guard: &Guard,
 ) -> Result<Inventory> {
     let path = &ctx.roots.opencode_db;
     let dependencies = sqlite::dependencies(path);
+    if guard.hides_any(&dependencies) {
+        return Ok(Inventory::Excluded);
+    }
     let (snapshot, _) = sqlite::snapshot_at(path, staging)?;
     let connection = sqlite::open(&snapshot)?;
     let transaction = connection.unchecked_transaction()?;
@@ -363,7 +384,8 @@ fn inventory(
         ));
     }
     let queries = Queries::new(&transaction)?;
-    let found = change_keys(&transaction, &queries)?;
+    let hidden = guard.ids(Agent::Opencode);
+    let found = change_keys(&transaction, &queries, &hidden)?;
     let sessions = sqlite::raw_sessions(
         &found,
         previous,
@@ -376,6 +398,7 @@ fn inventory(
     Ok(Inventory::Ready {
         sessions,
         migration_pending: migration_pending(&transaction)?,
+        excluded: sqlite::lists_rows(&transaction, "session_v2", "id", &hidden)?,
     })
 }
 
@@ -576,12 +599,14 @@ impl Source for Opencode {
     }
 
     fn discover(&self, ctx: &Context, previous: &DiscoveryCache) -> Result<Discovery> {
-        match inventory(ctx, previous, self.staging.as_deref()) {
+        match inventory(ctx, previous, self.staging.as_deref(), &self.guard) {
             Ok(Inventory::Ready {
                 sessions,
                 migration_pending,
+                excluded,
             }) => Ok(Discovery {
                 sessions,
+                excluded,
                 diagnostics: migration_pending
                     .then(|| {
                         diagnostic(
@@ -600,6 +625,7 @@ impl Source for Opencode {
                 },
                 ..Discovery::default()
             }),
+            Ok(Inventory::Excluded) => Ok(Discovery::left_out(Agent::Opencode)),
             Ok(Inventory::Legacy) => Ok(Discovery {
                 diagnostics: vec![diagnostic(
                     Agent::Opencode,

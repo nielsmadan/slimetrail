@@ -2,6 +2,7 @@
 
 - [Decisions](#decisions)
 - [Refresh and query lifecycle](#refresh-and-query-lifecycle)
+- [Excluded sessions](#excluded-sessions)
 - [Reading without the index](#reading-without-the-index)
 - [Append mode](#append-mode)
 - [Generations and visibility](#generations-and-visibility)
@@ -35,8 +36,10 @@ contract](decisions/0002-rust-cli-with-versioned-json.md), [a disposable increme
 index](decisions/0003-disposable-incremental-index.md), [never silently missing a
 session](decisions/0004-never-silently-miss-a-session.md), [private database
 snapshots](decisions/0005-never-open-agent-databases-through-sqlite.md), [live source
-reconciliation in search](decisions/0006-search-reconciles-live-sources.md) and [reading a
-session's last entries without the index](decisions/0007-tail-reads-without-the-index.md).
+reconciliation in search](decisions/0006-search-reconciles-live-sources.md), [reading a session's
+last entries without the index](decisions/0007-tail-reads-without-the-index.md) and [scrubbing
+excluded sessions by rewriting the
+index](decisions/0008-scrub-excluded-sessions-by-rewriting-the-index.md).
 
 ## Refresh and query lifecycle
 
@@ -64,7 +67,9 @@ lock in 5 s answers from the last published state inside one read transaction, w
 true` and a `refresh_in_progress` diagnostic, or `coverage_rebuild_pending` while a coverage rebuild
 is unfinished (also when it does get the lock). `slimetrail index` waits up to an hour. A wait is
 reported to the observer as `RefreshEvent::Waiting`; the CLI prints `waiting for another slimetrail
-refresh…` only for `slimetrail index` with stderr on a terminal. Full refreshes
+refresh…` only for `slimetrail index` with stderr on a terminal. Rewriting the index to clear
+excluded sessions is reported as `RefreshEvent::Clearing`, which the CLI prints for any command but
+`tail`, also with stderr on a terminal. Full refreshes
 (`RefreshMode::Full`, used by `slimetrail index`) do not pin a snapshot themselves; every query API
 pins one after its refresh, whichever mode it used, as do `IndexSession::visit_documents` and
 `visit_search_documents`. Apart from that wait timing out, an index-busy error can only come from
@@ -179,10 +184,40 @@ discovery-time fingerprint, so the next refresh picks up the rest. Stable malfor
 publish their good entries with persistent diagnostics. Failed old rows are retained for recovery
 but excluded from current query results.
 
+## Excluded sessions
+
+`Context::exclusions` holds the parsed [exclusion list](user/excluding.md). Every reader builds an
+`exclude::Guard` from it and asks it about a path before opening or listing that path; shared
+databases filter listed IDs in SQL. A reader that left something out sets `Discovery::excluded`,
+which travels apart from diagnostics because those make a result incomplete. The API adds
+`sessions_excluded` after it has computed `incomplete`, and the note is never stored. As a second
+line, `src/sources/mod.rs` wraps every reader when there is a list and drops excluded sessions the
+reader still found.
+
+`src/index/scrub.rs` clears the index. `IndexSession::open` calls it before taking its shared lock,
+as does `tail` when an index exists, and `slimetrail forget` runs it for any list that is not
+empty, even if the index is already clear. It holds
+`lifecycle.lock` exclusively, so no other session, snapshot or background job is using the index
+while it deletes the rows in every namespace, merges the FTS5 segments, and replaces the file with a
+`VACUUM INTO` copy. The write-ahead log is checkpointed and removed before the rename, since one
+left beside the new file would be replayed into it. It also adds the exclusions to every queued
+background job; a worker that took a job before then rechecks the queue after opening the index and
+starts over with the new exclusions.
+
+The last step writes the exclusions to `exclusions.json`, with the index's current `refresh_seq`. An
+open whose list that file covers only checks that there are no matching rows. Index files of other
+versions are deleted without a rewrite. A writer updates the number after each increment, so a
+version that does not know the file makes it stale, and takes out the entries that match a session
+it is about to index. A refresh with a list that drops a session whose file still exists removes the
+whole record, since an ordinary delete leaves text behind. Refreshes run with a list are published with number 0, so that a process
+without one does not reuse them. With a list, a query does not reuse a refresh another process
+published either, and rows such a process added are withheld from every read
+([0008](decisions/0008-scrub-excluded-sessions-by-rewriting-the-index.md)).
+
 ## Reading without the index
 
-`slimetrail tail` (`api::tail`, in `src/index/tail.rs`) never opens an `IndexSession`, so it creates
-no index directory or lock ([0007](decisions/0007-tail-reads-without-the-index.md)). It shares
+`slimetrail tail` (`api::tail`, in `src/index/tail.rs`) never opens an `IndexSession` and never creates
+the index directory ([0007](decisions/0007-tail-reads-without-the-index.md)). It shares
 `select` and `parse_verified` with exact reads in `src/index/exact.rs`: the same duplicate and
 completeness diagnostics, transcript stat check, identity check and contiguous entry indexes. It
 asks the reader to `Source::locate` the session. The default is a full `discover` with an empty
@@ -261,7 +296,8 @@ kept in WAL mode, so the `-wal` and `-shm` sidecars sit beside it. Every connect
 `secure_delete=FAST`, a 64 MiB `journal_size_limit` and a 30 s busy timeout. `secure_delete=FAST`
 zeroes deleted content on the b-tree pages it occupied when that costs no extra I/O, and every
 refresh that writes ends with `PRAGMA incremental_vacuum`, which removes free pages from the file,
-so deleted transcript text does not linger in the database file's free pages. Schema, parser and
+so deleted transcript text does not linger in the database file's free pages. Deleted postings do
+linger in the FTS5 segments until SQLite merges them. Schema, parser and
 search normalization changes can require a new index version. The index version is independent of
 JSON protocol version 1. Version 8 rebuilds the cache because adding the Antigravity CLI store root
 changes every root namespace. A coverage rebuild decodes persisted
@@ -273,7 +309,7 @@ lock. Commands fail with exit 2 if that layout is still present when they try to
 non-versioned `lifecycle.lock` covers all versions. Slimetrail keeps an older index until v8 holds a
 visible published session and a later open acquires the exclusive lock. Pruning removes only exact
 recognized older index filenames, with sidecars removed before their database. Newer versions are
-preserved.
+preserved, except when [excluded sessions](#excluded-sessions) are cleared.
 
 Entries hold original text, which `read` and `entries` return in full. Each entry also records
 whether it is ordinary text, a tool result, or a duplicate (Claude's string `toolUseResult`

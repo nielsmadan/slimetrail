@@ -103,6 +103,10 @@ Per-session fingerprints cover native DB/WAL and other sidecars, both exports, a
 resolved metadata. A changed conversation is reread in full. An unchanged session is reused.
 Both live exports and native dependencies are checked for changes during parsing.
 
+**Exclusion list.** Any listed file of a conversation hides it. A listed summary database, history or
+cache file is treated as missing without a diagnostic; without the summary's step count, a legacy
+transcript still reports that it cannot be verified.
+
 **Timeline.** Native child conversations have a `parent_ref`, and every child entry is automated.
 They remain searchable and are excluded from timeline spans. Independent forks retain their copied
 history and their own top-level timeline activity.

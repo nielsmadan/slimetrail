@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::{ControlFlow, RangeInclusive},
+    path::PathBuf,
     sync::LazyLock,
 };
 
@@ -398,6 +399,20 @@ pub(super) fn keep_reused(
     Ok(())
 }
 
+pub(super) fn unlisted(
+    connection: &Connection,
+    namespace: &str,
+    agent: Agent,
+    generation: i64,
+) -> Result<Vec<String>> {
+    Ok(connection
+        .prepare("SELECT source FROM sources WHERE namespace=?1 AND agent=?2 AND generation<>?3")?
+        .query_map(params![namespace, agent.as_str(), generation], |row| {
+            row.get(0)
+        })?
+        .collect::<std::result::Result<_, _>>()?)
+}
+
 pub(super) fn remove_unlisted(
     connection: &Connection,
     namespace: &str,
@@ -408,6 +423,19 @@ pub(super) fn remove_unlisted(
         "DELETE FROM sources WHERE namespace=?1 AND agent=?2 AND generation<>?3",
         params![namespace, agent.as_str(), generation],
     )? as u64)
+}
+
+pub(super) fn delete_source(
+    connection: &Connection,
+    namespace: &str,
+    agent: Agent,
+    source: &str,
+) -> Result<()> {
+    connection.execute(
+        "DELETE FROM sources WHERE namespace=?1 AND agent=?2 AND source=?3",
+        params![namespace, agent.as_str(), source],
+    )?;
+    Ok(())
 }
 
 pub(super) fn publish_run(
@@ -798,12 +826,14 @@ impl IndexSession {
                 "index must be refreshed by this index session before querying".into(),
             ));
         }
-        let sql = format!("SELECT x.metadata FROM sessions x {VISIBLE} ORDER BY x.agent,x.id");
+        let sql = format!(
+            "SELECT x.metadata,s.dependencies FROM sessions x {VISIBLE} ORDER BY x.agent,x.id"
+        );
         let mut statement = self.connection.prepare(&sql)?;
         let mut rows = statement.query([&self.namespace])?;
         while let Some(row) = rows.next()? {
             let session: Session = decode(&row.get::<_, String>(0)?)?;
-            if self.readable(session.key.agent) {
+            if self.readable(session.key.agent) && !self.withholds(&session.key, row, 1)? {
                 emit(session)?;
             }
         }
@@ -812,12 +842,33 @@ impl IndexSession {
 
     pub fn session(&self, key: &SessionKey) -> Result<Option<Session>> {
         self.ready(key.agent)?;
-        let sql = format!("SELECT x.metadata FROM sessions x {VISIBLE} AND x.agent=?2 AND x.id=?3");
+        let sql = format!(
+            "SELECT x.metadata,s.dependencies FROM sessions x {VISIBLE} AND x.agent=?2 AND x.id=?3"
+        );
         let mut statement = self.connection.prepare(&sql)?;
         let mut rows = statement.query((&self.namespace, key.agent.to_string(), &key.id))?;
-        rows.next()?
-            .map(|r| decode(&r.get::<_, String>(0)?))
-            .transpose()
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        if self.withholds(key, row, 1)? {
+            return Ok(None);
+        }
+        decode(&row.get::<_, String>(0)?).map(Some)
+    }
+
+    /// Covers rows another process added without this session's exclusions.
+    fn withholds(&self, key: &SessionKey, row: &Row<'_>, dependencies: usize) -> Result<bool> {
+        if self.context.exclusions.is_empty() {
+            return Ok(false);
+        }
+        let dependencies: Vec<PathBuf> = decode(&row.get::<_, String>(dependencies)?)?;
+        let withheld = self.guard.excludes(key, &dependencies);
+        self.note_excluded(withheld);
+        Ok(withheld)
+    }
+
+    fn unreadable(&self, key: &SessionKey) -> Result<bool> {
+        Ok(!self.context.exclusions.is_empty() && self.session(key)?.is_none())
     }
 
     pub fn visit_entries(
@@ -835,6 +886,9 @@ impl IndexSession {
         emit: &mut dyn FnMut(Entry) -> Result<()>,
     ) -> Result<()> {
         self.ready(key.agent)?;
+        if self.unreadable(key)? {
+            return Ok(());
+        }
         let (predicate, sqlite_bounds) = if let Some(bounds) = bounds {
             let Ok(start) = i64::try_from(*bounds.start()) else {
                 return Ok(());
@@ -871,6 +925,9 @@ impl IndexSession {
         emit: &mut dyn FnMut(Event) -> Result<()>,
     ) -> Result<()> {
         self.ready(key.agent)?;
+        if self.unreadable(key)? {
+            return Ok(());
+        }
         let sql = format!(
             "SELECT x.timestamp,x.role='user' AND x.kind='message' AND NOT x.automated FROM entries x {VISIBLE} AND x.agent=?2 AND x.id=?3 AND (x.timestamp IS NULL OR (x.timestamp>=?4 AND x.timestamp<?5)) ORDER BY x.entry_index"
         );
@@ -898,6 +955,9 @@ impl IndexSession {
         emit: &mut dyn FnMut(Document) -> Result<()>,
     ) -> Result<()> {
         self.ready(key.agent)?;
+        if self.unreadable(key)? {
+            return Ok(());
+        }
         self.matching_documents(std::slice::from_ref(key), candidate_literal, emit)
     }
 

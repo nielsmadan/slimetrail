@@ -81,6 +81,7 @@ pub struct Rebuild {
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum RefreshEvent {
     Waiting,
+    Clearing,
     Rebuilding(Rebuild),
     Started(Progress),
     Advanced(Progress),
@@ -96,6 +97,11 @@ pub struct RefreshOptions<'a> {
     pub mode: RefreshMode,
     pub wait: Duration,
     pub build: BuildPolicy,
+    pub observer: Option<&'a dyn Observer>,
+}
+#[derive(Copy, Clone)]
+pub struct ForgetOptions<'a> {
+    pub wait: Duration,
     pub observer: Option<&'a dyn Observer>,
 }
 impl RefreshOptions<'static> {
@@ -207,6 +213,8 @@ pub struct Context {
     pub coverage_explicit: bool,
     #[serde(default)]
     pub scratch_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub exclusions: crate::Exclusions,
 }
 impl Context {
     pub fn new(
@@ -225,6 +233,7 @@ impl Context {
             coverage: Coverage::default(),
             coverage_explicit: false,
             scratch_dir: None,
+            exclusions: crate::Exclusions::default(),
         }
     }
     #[must_use]
@@ -241,6 +250,10 @@ impl Context {
             scratch_dir: Some(scratch_dir),
             ..self
         }
+    }
+    #[must_use]
+    pub fn with_exclusions(self, exclusions: crate::Exclusions) -> Self {
+        Self { exclusions, ..self }
     }
 }
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize, PartialOrd, Ord, Hash)]
@@ -300,6 +313,11 @@ pub struct IndexStats {
     pub removed: u64,
     pub failed: u64,
     pub elapsed_ms: u64,
+}
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForgetStats {
+    pub removed: u64,
+    pub indexes_removed: u64,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Projection {

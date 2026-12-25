@@ -89,9 +89,10 @@ slimetrail tail claude:SESSION_ID -n 20 --kind message,tool --format json
 --around-entry`. `--kind` keeps only entries of those kinds before counting; text output prints
 each entry's text.
 
-`tail` never opens or creates the index, so it suits an app that bundles slimetrail just to show
-recent context: it reads the session from the agent's store on every call. It ignores `--index-dir`
-and every filter flag except `--kind`, and `--agent`, when given, must include the session's agent.
+`tail` never creates the index, and opens an existing one only to [clear excluded
+sessions](excluding.md) from it, so it suits an app that bundles slimetrail just to show
+recent context: it reads the session from the agent's store on every call. Without an exclusion list it ignores `--index-dir`,
+and it always ignores every filter flag except `--kind`, and `--agent`, when given, must include the session's agent.
 For Claude, Codex, Droid and Pi it writes nothing. For Antigravity, Cursor, Devin and OpenCode it
 writes private copies of the databases it reads, in a per-user `slimetrail-tail-UID` directory under `TMPDIR` (or
 the system temporary directory). Each call removes its own copies, and the next call removes any

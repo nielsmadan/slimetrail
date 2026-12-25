@@ -1,0 +1,619 @@
+use crate::{
+    Agent, Diagnostic, Error, Result, Roots, SessionKey,
+    model::SourceRoot,
+    paths::source_identity,
+    sources::{cursor, valid_id},
+};
+use regex::{Regex, RegexBuilder};
+use serde::{Deserialize, Serialize};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+    ffi::OsStr,
+    fs,
+    path::{Path, PathBuf},
+    rc::Rc,
+};
+
+const VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "Stored")]
+pub struct Exclusions {
+    sessions: BTreeSet<SessionKey>,
+    paths: BTreeSet<PathBuf>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Stored {
+    sessions: BTreeSet<SessionKey>,
+    paths: BTreeSet<PathBuf>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct List {
+    version: u32,
+    sessions: Vec<String>,
+    paths: Vec<PathBuf>,
+}
+
+fn devin_parent(key: &SessionKey) -> Option<SessionKey> {
+    let (parent, _) = key
+        .id
+        .split_once('/')
+        .filter(|_| key.agent == Agent::Devin)?;
+    Some(SessionKey {
+        agent: key.agent,
+        id: parent.into(),
+    })
+}
+
+fn check_id(key: &SessionKey) -> Result<()> {
+    let valid = match key.id.split_once('/') {
+        Some((parent, agent)) => key.agent == Agent::Devin && valid_id(parent) && valid_id(agent),
+        None => valid_id(&key.id),
+    };
+    if !valid {
+        return Err(Error::InvalidArgument(format!(
+            "invalid session: {:?}",
+            key.reference()
+        )));
+    }
+    Ok(())
+}
+
+fn check_path(path: &Path) -> Result<()> {
+    if path.is_absolute() {
+        return Ok(());
+    }
+    Err(Error::InvalidArgument(format!(
+        "path is not absolute: {}",
+        path.display()
+    )))
+}
+
+impl TryFrom<Stored> for Exclusions {
+    type Error = Error;
+
+    fn try_from(Stored { sessions, paths }: Stored) -> Result<Self> {
+        sessions.iter().try_for_each(check_id)?;
+        paths.iter().try_for_each(|path| check_path(path))?;
+        Ok(Self { sessions, paths })
+    }
+}
+
+impl Exclusions {
+    pub fn new(
+        sessions: BTreeSet<SessionKey>,
+        paths: impl IntoIterator<Item = PathBuf>,
+    ) -> Result<Self> {
+        sessions.iter().try_for_each(check_id)?;
+        let paths = paths
+            .into_iter()
+            .map(|path| {
+                check_path(&path)?;
+                source_identity(&path, Path::new("/"))
+            })
+            .collect::<Result<_>>()?;
+        Ok(Self { sessions, paths })
+    }
+
+    pub fn parse(bytes: &[u8]) -> Result<Self> {
+        let invalid = Error::InvalidArgument;
+        // serde also reads a struct from an array, which the format does not allow.
+        if bytes.iter().find(|byte| !byte.is_ascii_whitespace()) != Some(&b'{') {
+            return Err(invalid("not a JSON object".into()));
+        }
+        let list: List = serde_json::from_slice(bytes).map_err(|e| invalid(e.to_string()))?;
+        if list.version != VERSION {
+            return Err(invalid(format!("unsupported version {}", list.version)));
+        }
+        let sessions = list
+            .sessions
+            .iter()
+            .map(|session| {
+                session
+                    .parse()
+                    .map_err(|_| invalid(format!("invalid session: {session:?}")))
+            })
+            .collect::<Result<_>>()?;
+        Self::new(sessions, list.paths)
+    }
+
+    pub fn load(path: &Path) -> Result<Self> {
+        fs::read(path)
+            .map_err(|error| error.to_string())
+            .and_then(|bytes| {
+                Self::parse(&bytes).map_err(|error| match error {
+                    Error::InvalidArgument(reason) => reason,
+                    other => other.to_string(),
+                })
+            })
+            .map_err(|reason| {
+                Error::InvalidArgument(format!("invalid exclude file {}: {reason}", path.display()))
+            })
+    }
+
+    #[must_use]
+    pub fn union(mut self, other: Self) -> Self {
+        self.sessions.extend(other.sessions);
+        self.paths.extend(other.paths);
+        self
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.sessions.is_empty() && self.paths.is_empty()
+    }
+
+    /// Whether the list names this session, or the Devin session whose rows hold it.
+    pub fn lists(&self, key: &SessionKey) -> bool {
+        self.sessions.contains(key)
+            || devin_parent(key).is_some_and(|parent| self.sessions.contains(&parent))
+    }
+
+    pub(crate) fn check(&self, key: &SessionKey) -> Result<()> {
+        if self.lists(key) {
+            return Err(Error::InvalidArgument(format!(
+                "session {} is on the exclusion list",
+                key.reference()
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn covers(&self, other: &Self) -> bool {
+        self.sessions.is_superset(&other.sessions) && self.paths.is_superset(&other.paths)
+    }
+}
+
+pub(crate) fn note() -> Diagnostic {
+    Diagnostic {
+        agent: None,
+        source: None,
+        code: "sessions_excluded".into(),
+        message: "Sessions or files on the exclusion list were left out".into(),
+    }
+}
+
+struct Folder {
+    resolved: PathBuf,
+    inside: bool,
+    hidden: bool,
+}
+
+pub(crate) struct Guard {
+    exclusions: Exclusions,
+    ids: Option<Regex>,
+    cwd: PathBuf,
+    roots: BTreeSet<PathBuf>,
+    chats: PathBuf,
+    folders: RefCell<BTreeMap<PathBuf, Rc<Folder>>>,
+}
+
+fn pattern(sessions: &BTreeSet<SessionKey>) -> Option<Regex> {
+    let ids: Vec<_> = sessions.iter().map(|key| regex::escape(&key.id)).collect();
+    RegexBuilder::new(&ids.join("|"))
+        .size_limit(1 << 28)
+        .build()
+        .ok()
+        .filter(|_| !ids.is_empty())
+}
+
+impl Guard {
+    pub(crate) fn new(exclusions: &Exclusions, roots: &Roots, cwd: &Path) -> Self {
+        let chats = cwd.join(&roots.cursor_chats);
+        let roots = if exclusions.is_empty() {
+            BTreeSet::new()
+        } else {
+            roots
+                .source_roots()
+                .into_iter()
+                .filter_map(|root| match root {
+                    SourceRoot::Directory(path) => Some(cwd.join(path)),
+                    SourceRoot::ParentDirectory(_) | SourceRoot::FileWithSidecars(_) => None,
+                })
+                .flat_map(|root| [source_identity(&root, cwd).ok(), Some(root)])
+                .flatten()
+                .collect()
+        };
+        Self::within(exclusions.clone(), roots, chats, cwd.into())
+    }
+
+    fn within(
+        exclusions: Exclusions,
+        roots: BTreeSet<PathBuf>,
+        chats: PathBuf,
+        cwd: PathBuf,
+    ) -> Self {
+        Self {
+            ids: pattern(&exclusions.sessions),
+            exclusions,
+            cwd,
+            roots,
+            chats,
+            folders: RefCell::default(),
+        }
+    }
+
+    pub(crate) fn of(ctx: &crate::Context) -> Self {
+        Self::new(&ctx.exclusions, &ctx.roots, &ctx.cwd)
+    }
+
+    pub(crate) const fn exclusions(&self) -> &Exclusions {
+        &self.exclusions
+    }
+
+    pub(crate) fn lists(&self, key: &SessionKey) -> bool {
+        self.exclusions.lists(key)
+    }
+
+    pub(crate) fn lists_id(&self, agent: Agent, id: &str) -> bool {
+        self.lists(&SessionKey {
+            agent,
+            id: id.into(),
+        })
+    }
+
+    pub(crate) fn lists_subagent_of(&self, devin: &str) -> bool {
+        self.exclusions
+            .sessions
+            .iter()
+            .filter_map(devin_parent)
+            .any(|parent| parent.id == devin)
+    }
+
+    pub(crate) fn excludes(&self, key: &SessionKey, dependencies: &[PathBuf]) -> bool {
+        self.lists(key)
+            || self.hides_any(dependencies)
+            || key.agent == Agent::Cursor
+                && dependencies
+                    .first()
+                    .and_then(|transcript| cursor::parent(transcript))
+                    .iter()
+                    .chain([&key.id])
+                    .any(|chat| self.hides_chat(chat))
+    }
+
+    /// A row can predate the chat's folder, so its dependencies need not name it.
+    fn hides_chat(&self, id: &str) -> bool {
+        if self.exclusions.paths.is_empty() {
+            return false;
+        }
+        let root = &self.folder(&self.chats).resolved;
+        self.exclusions
+            .paths
+            .iter()
+            .filter(|listed| listed.starts_with(root))
+            .any(|listed| {
+                listed.ends_with(id)
+                    || listed.parent().is_some_and(|chat| chat.ends_with(id))
+                    || fs::symlink_metadata(listed.join(id)).is_ok()
+            })
+    }
+
+    pub(crate) fn without_entries_for(
+        &self,
+        key: &SessionKey,
+        dependencies: &[PathBuf],
+    ) -> Exclusions {
+        let unrelated = |one: Exclusions| {
+            !Self::within(
+                one,
+                self.roots.clone(),
+                self.chats.clone(),
+                self.cwd.clone(),
+            )
+            .excludes(key, dependencies)
+        };
+        let Exclusions { sessions, paths } = self.exclusions.clone();
+        Exclusions {
+            sessions: sessions
+                .into_iter()
+                .filter(|session| {
+                    unrelated(Exclusions {
+                        sessions: BTreeSet::from([session.clone()]),
+                        ..Exclusions::default()
+                    })
+                })
+                .collect(),
+            paths: paths
+                .into_iter()
+                .filter(|path| {
+                    unrelated(Exclusions {
+                        paths: BTreeSet::from([path.clone()]),
+                        ..Exclusions::default()
+                    })
+                })
+                .collect(),
+        }
+    }
+
+    pub(crate) fn hides(&self, path: &Path) -> bool {
+        if self.exclusions.is_empty() {
+            return false;
+        }
+        let path = self.cwd.join(path);
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            return self.folder(&path).hidden;
+        };
+        let folder = self.folder(parent);
+        let resolved = folder.resolved.join(name);
+        folder.hidden
+            || folder.inside && self.names(name)
+            || self.exclusions.paths.contains(&resolved)
+            || twin(&resolved).is_some_and(|twin| self.exclusions.paths.contains(&twin))
+    }
+
+    pub(crate) fn hides_any<'a>(&self, paths: impl IntoIterator<Item = &'a PathBuf>) -> bool {
+        paths.into_iter().any(|path| self.hides(path))
+    }
+
+    /// The IDs of `agent` as a JSON array for `json_each`.
+    pub(crate) fn ids(&self, agent: Agent) -> String {
+        let ids: Vec<_> = self
+            .exclusions
+            .sessions
+            .iter()
+            .filter(|key| key.agent == agent)
+            .map(|key| key.id.as_str())
+            .collect();
+        serde_json::json!(ids).to_string()
+    }
+
+    fn names(&self, name: &OsStr) -> bool {
+        let name = name.to_string_lossy();
+        self.ids.as_ref().map_or_else(
+            || {
+                self.exclusions
+                    .sessions
+                    .iter()
+                    .any(|key| name.contains(&key.id))
+            },
+            |ids| ids.is_match(&name),
+        )
+    }
+
+    fn folder(&self, path: &Path) -> Rc<Folder> {
+        if let Some(known) = self.folders.borrow().get(path) {
+            return Rc::clone(known);
+        }
+        let resolved = match (path.parent(), path.file_name()) {
+            (Some(parent), Some(name)) => {
+                let joined = self.folder(parent).resolved.join(name);
+                fs::canonicalize(&joined).unwrap_or(joined)
+            }
+            _ => source_identity(path, &self.cwd).unwrap_or_else(|_| path.into()),
+        };
+        let below: Vec<_> = [path, &resolved]
+            .into_iter()
+            .flat_map(|path| {
+                self.roots
+                    .iter()
+                    .filter_map(|root| path.strip_prefix(root).ok())
+            })
+            .collect();
+        let folder = Rc::new(Folder {
+            inside: !below.is_empty(),
+            hidden: below
+                .iter()
+                .any(|below| below.iter().any(|name| self.names(name)))
+                || resolved
+                    .ancestors()
+                    .any(|folder| self.exclusions.paths.contains(folder)),
+            resolved,
+        });
+        self.folders
+            .borrow_mut()
+            .insert(path.into(), Rc::clone(&folder));
+        folder
+    }
+}
+
+/// Codex replaces an idle `<name>.jsonl` with `<name>.jsonl.zst` and back.
+fn twin(path: &Path) -> Option<PathBuf> {
+    let name = path.file_name()?.to_str()?;
+    let twin = name.strip_suffix(".jsonl.zst").map_or_else(
+        || {
+            name.strip_suffix(".jsonl")
+                .map(|stem| format!("{stem}.jsonl.zst"))
+        },
+        |stem| Some(format!("{stem}.jsonl")),
+    )?;
+    Some(path.with_file_name(twin))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::context;
+    use std::os::unix::fs::symlink;
+
+    fn list(sessions: &[&str], paths: &[&Path]) -> Exclusions {
+        let list = serde_json::json!({"version": 1, "sessions": sessions, "paths": paths});
+        Exclusions::parse(list.to_string().as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn a_list_needs_every_key_and_accepts_nothing_else() {
+        let valid = r#"{"version": 1, "sessions": ["claude:one"], "paths": ["/fixture/a"]}"#;
+        let key = SessionKey {
+            agent: Agent::Claude,
+            id: "one".into(),
+        };
+        assert_eq!(
+            Exclusions::parse(valid.as_bytes()).unwrap(),
+            Exclusions::new([key].into(), ["/fixture/a".into()]).unwrap()
+        );
+        for (bad, reason) in [
+            ("", "not a JSON object"),
+            ("[1, [], []]", "not a JSON object"),
+            ("{\"version\": 1", "EOF"),
+            (
+                r#"{"version": 1, "sessions": [], "paths": []} x"#,
+                "trailing",
+            ),
+            (r#"{"sessions": [], "paths": []}"#, "missing field"),
+            (r#"{"version": 1, "paths": []}"#, "missing field"),
+            (r#"{"version": 1, "sessions": []}"#, "missing field"),
+            (
+                r#"{"version": 1, "sessions": [], "paths": [], "note": 1}"#,
+                "unknown field",
+            ),
+            (
+                r#"{"version": 1, "version": 1, "sessions": [], "paths": []}"#,
+                "duplicate field",
+            ),
+            (
+                r#"{"version": 2, "sessions": [], "paths": []}"#,
+                "unsupported version 2",
+            ),
+            (
+                r#"{"version": "1", "sessions": [], "paths": []}"#,
+                "invalid type",
+            ),
+            (
+                r#"{"version": 1, "sessions": null, "paths": []}"#,
+                "invalid type",
+            ),
+            (
+                r#"{"version": 1, "sessions": ["other:one"], "paths": []}"#,
+                "invalid session: \"other:one\"",
+            ),
+            (
+                r#"{"version": 1, "sessions": ["claude:"], "paths": []}"#,
+                "invalid session",
+            ),
+            (
+                r#"{"version": 1, "sessions": ["one"], "paths": []}"#,
+                "invalid session",
+            ),
+            (
+                r#"{"version": 1, "sessions": [], "paths": ["a/b"]}"#,
+                "path is not absolute: a/b",
+            ),
+            (
+                r#"{"version": 1, "sessions": [], "paths": [""]}"#,
+                "path is not absolute",
+            ),
+        ] {
+            let message = Exclusions::parse(bad.as_bytes()).unwrap_err().to_string();
+            assert!(message.contains(reason), "{bad}: {message}");
+        }
+    }
+
+    #[test]
+    fn a_stored_list_is_checked_when_it_is_read_back() {
+        let stored = list(&["claude:one"], &[Path::new("/fixture/a")]);
+        let text = serde_json::to_string(&stored).unwrap();
+        assert_eq!(serde_json::from_str::<Exclusions>(&text).unwrap(), stored);
+        for (valid, broken) in [("/fixture/a", "a"), ("one", "")] {
+            let error = serde_json::from_str::<Exclusions>(&text.replace(valid, broken));
+            assert!(error.is_err(), "{broken:?}");
+        }
+    }
+
+    #[test]
+    fn a_mistyped_session_id_is_refused() {
+        let parse = |session: &str| {
+            let list = serde_json::json!({"version": 1, "sessions": [session], "paths": []});
+            Exclusions::parse(list.to_string().as_bytes())
+        };
+        for good in ["claude:one-2_B", "devin:one-two", "devin:one/agent-2"] {
+            assert!(parse(good).is_ok(), "{good}");
+        }
+        for bad in [
+            "claude:claude:one",
+            "claude:{one}",
+            "claude:\"one\"",
+            "claude:one*",
+            "claude:one\u{200B}",
+            "claude: one",
+            "claude:one\n",
+            "claude:one.jsonl",
+            "claude:one/two",
+            "devin:one/",
+            "devin:/two",
+            "devin:one/two/three",
+        ] {
+            let message = parse(bad).unwrap_err().to_string();
+            assert!(message.contains("invalid session"), "{bad:?}: {message}");
+        }
+    }
+
+    #[test]
+    fn a_session_hides_every_name_below_a_store_root_that_contains_its_id() {
+        let ctx = context(Path::new("/fixture/abc-1/home"));
+        let guard = Guard::new(&list(&["claude:abc-1"], &[]), &ctx.roots, &ctx.cwd);
+        let archive = ctx.roots.archive.as_ref().unwrap();
+        for hidden in [
+            ctx.roots.claude_projects.join("app/abc-1.jsonl"),
+            ctx.roots
+                .claude_projects
+                .join("app/abc-1/subagents/agent-2.jsonl"),
+            archive.join("label/2026_abc-1.jsonl"),
+            ctx.roots.codex_sessions.join("rollout-abc-1.jsonl.zst"),
+        ] {
+            assert!(guard.hides(&hidden), "{}", hidden.display());
+        }
+        for shown in [
+            ctx.roots.claude_projects.clone(),
+            ctx.roots.claude_projects.join("app/abc-2.jsonl"),
+            ctx.roots.devin_sessions_db.clone(),
+        ] {
+            assert!(!guard.hides(&shown), "{}", shown.display());
+        }
+    }
+
+    #[test]
+    fn a_path_covers_itself_and_what_is_under_it_through_symlinks_on_either_side() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        let alias = dir.path().join("alias");
+        fs::create_dir_all(real.join("project")).unwrap();
+        symlink(&real, &alias).unwrap();
+        let ctx = context(dir.path());
+        for (listed, seen) in [(&real, &alias), (&alias, &real)] {
+            for spelled in ["project", "project/", "other/../project"] {
+                let guard = Guard::new(&list(&[], &[&listed.join(spelled)]), &ctx.roots, &ctx.cwd);
+                assert!(guard.hides(&seen.join("project")));
+                assert!(guard.hides(&seen.join("project/deep/one.jsonl")));
+                assert!(!guard.hides(&seen.join("project-two/one.jsonl")));
+                assert!(!guard.hides(seen));
+            }
+        }
+    }
+
+    #[test]
+    fn a_missing_path_is_kept_as_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path());
+        let gone = dir.path().join("gone/one.jsonl");
+        let guard = Guard::new(&list(&[], &[&gone]), &ctx.roots, &ctx.cwd);
+        assert!(guard.hides(&gone));
+    }
+
+    #[test]
+    fn a_rollout_and_its_compressed_copy_are_one_path() {
+        let ctx = context(Path::new("/fixture"));
+        let plain = ctx.roots.codex_sessions.join("one.jsonl");
+        let compressed = ctx.roots.codex_sessions.join("one.jsonl.zst");
+        for listed in [&plain, &compressed] {
+            let guard = Guard::new(&list(&[], &[listed]), &ctx.roots, &ctx.cwd);
+            assert!(guard.hides(&plain) && guard.hides(&compressed));
+        }
+    }
+
+    #[test]
+    fn a_devin_session_takes_its_subagents_with_it() {
+        let key = |id: &str| SessionKey {
+            agent: Agent::Devin,
+            id: id.into(),
+        };
+        let parent = list(&["devin:one"], &[]);
+        assert!(parent.lists(&key("one")) && parent.lists(&key("one/child")));
+        let child = list(&["devin:one/child"], &[]);
+        assert!(child.lists(&key("one/child")) && !child.lists(&key("one")));
+    }
+}

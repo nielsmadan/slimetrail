@@ -1,0 +1,1256 @@
+#[allow(dead_code)]
+mod support;
+use rusqlite::{Connection, config::DbConfig, params};
+use serde_json::{Value, json};
+use slimetrail::{
+    index::{DATABASE, IndexSession},
+    *,
+};
+use std::{
+    collections::BTreeSet,
+    fs::{self, File},
+    os::unix::fs::{MetadataExt, PermissionsExt},
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+const HIDDEN: &str = "held-0001";
+const SHOWN: &str = "open-0002";
+// The last character occurs nowhere else, so its bytes reveal text and full-text postings alike.
+const MARKER: &str = "leakedword \u{2E0E}";
+const RARE: &[u8] = "\u{2E0E}".as_bytes();
+const WAIT: Duration = Duration::from_secs(5);
+
+fn write(path: &Path, text: &str) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, text).unwrap();
+}
+
+fn lines(records: &[Value]) -> String {
+    records
+        .iter()
+        .map(|record| record.to_string() + "\n")
+        .collect()
+}
+
+fn claude(ctx: &Context, id: &str, text: &str) -> PathBuf {
+    let path = ctx
+        .roots
+        .claude_projects
+        .join(format!("app-{id}/{id}.jsonl"));
+    let record = json!({"type":"user","sessionId":id,"uuid":"u1","cwd":"/fixture/project","timestamp":"2026-08-10T10:00:00Z","message":{"role":"user","content":text}});
+    write(&path, &lines(&[record]));
+    path
+}
+
+struct Placed {
+    files: Vec<PathBuf>,
+    folder: PathBuf,
+}
+
+fn in_folder(file: PathBuf) -> Placed {
+    let folder = file.parent().unwrap().to_owned();
+    Placed {
+        files: vec![file],
+        folder,
+    }
+}
+
+fn place(ctx: &Context, agent: Agent, id: &str, text: &str) -> Placed {
+    let named = |root: &Path| root.join(format!("app-{id}/{id}.jsonl"));
+    let stamp = "2026-08-10T10:00:00Z";
+    match agent {
+        Agent::Claude => in_folder(claude(ctx, id, text)),
+        Agent::Codex => {
+            let path = named(&ctx.roots.codex_sessions);
+            write(
+                &path,
+                &lines(&[
+                    json!({"type":"session_meta","timestamp":stamp,"payload":{"id":id,"cwd":"/fixture/project"}}),
+                    json!({"type":"response_item","timestamp":stamp,"payload":{"type":"message","role":"user","content":text}}),
+                ]),
+            );
+            in_folder(path)
+        }
+        Agent::Droid => {
+            let path = named(&ctx.roots.droid_sessions);
+            write(
+                &path,
+                &lines(&[
+                    json!({"type":"session_start","id":id,"title":"Droid title","cwd":"/fixture/project"}),
+                    json!({"type":"message","id":"m1","timestamp":stamp,"message":{"role":"user","content":[{"type":"text","text":text}]}}),
+                ]),
+            );
+            in_folder(path)
+        }
+        Agent::Pi => {
+            let path = named(&ctx.roots.pi_sessions);
+            write(
+                &path,
+                &lines(&[
+                    json!({"type":"session","id":id,"cwd":"/fixture/project","timestamp":stamp}),
+                    json!({"type":"message","id":"m1","timestamp":stamp,"message":{"role":"user","content":text}}),
+                ]),
+            );
+            in_folder(path)
+        }
+        Agent::Cursor => {
+            let folder = ctx.roots.cursor_projects.join(format!("app-{id}"));
+            let path = folder.join(format!("agent-transcripts/{id}/{id}.jsonl"));
+            write(
+                &path,
+                &lines(&[
+                    json!({"role":"user","message":{"content":[{"type":"text","text":text}]}}),
+                ]),
+            );
+            let meta = ctx.roots.cursor_chats.join(format!("hash/{id}/meta.json"));
+            write(&meta, &json!({"cwd":"/fixture/project","title":"Cursor title","createdAtMs":1_786_356_000_000_i64,"updatedAtMs":1_786_356_000_000_i64}).to_string());
+            Placed {
+                files: vec![path, meta],
+                folder,
+            }
+        }
+        Agent::Antigravity => {
+            let root = &ctx.roots.antigravity_data;
+            let store = if root.exists() {
+                Connection::open(root.join("conversation_summaries.db")).unwrap()
+            } else {
+                support::antigravity_summary(ctx)
+            };
+            support::antigravity_legacy(ctx, &store, id, text);
+            let folder = root.join("brain").join(id);
+            Placed {
+                files: vec![
+                    folder.join(".system_generated/logs/transcript_full.jsonl"),
+                    root.join(format!("conversations/{id}.pb")),
+                ],
+                folder,
+            }
+        }
+        Agent::Devin => {
+            let path = &ctx.roots.devin_sessions_db;
+            let store = if path.exists() {
+                Connection::open(path).unwrap()
+            } else {
+                support::devin_store(ctx)
+            };
+            support::devin_session(&store, id, text);
+            in_folder(path.clone())
+        }
+        Agent::Opencode => {
+            let path = &ctx.roots.opencode_db;
+            let store = if path.exists() {
+                Connection::open(path).unwrap()
+            } else {
+                support::opencode_store(ctx)
+            };
+            support::opencode_session(&store, id, text);
+            in_folder(path.clone())
+        }
+    }
+}
+
+const fn shares_a_database(agent: Agent) -> bool {
+    matches!(agent, Agent::Devin | Agent::Opencode)
+}
+
+struct Locked(PathBuf);
+impl Locked {
+    fn new(path: &Path) -> Self {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
+        Self(path.into())
+    }
+}
+impl Drop for Locked {
+    fn drop(&mut self) {
+        let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+    }
+}
+
+fn trap(ctx: &Context, agent: Agent, way: Way, placed: &Placed) -> Vec<Locked> {
+    match (agent, way) {
+        (Agent::Devin, Way::Session) => {
+            Connection::open(&ctx.roots.devin_sessions_db)
+                .unwrap()
+                .execute("UPDATE sessions SET main_chain_id=2 WHERE id=?", [HIDDEN])
+                .unwrap();
+            Connection::open(&ctx.roots.devin_sessions_db)
+                .unwrap()
+                .execute("INSERT INTO message_nodes(session_id,node_id,parent_node_id,chat_message,created_at) VALUES(?,2,1,?,1)", params![HIDDEN, format!("broken {MARKER}")])
+                .unwrap();
+            Vec::new()
+        }
+        (Agent::Opencode, Way::Session) => {
+            Connection::open(&ctx.roots.opencode_db)
+                .unwrap()
+                .execute("INSERT INTO session_message(id,session_id,type,seq,time_created,time_updated,data) VALUES('broken',?,'user',2,1,1,?)", params![HIDDEN, format!("broken {MARKER}")])
+                .unwrap();
+            Vec::new()
+        }
+        (_, Way::Folder) => vec![Locked::new(&placed.folder)],
+        _ => placed.files.iter().map(|path| Locked::new(path)).collect(),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Way {
+    Session,
+    File,
+    Folder,
+}
+
+fn list(sessions: &[String], paths: &[&Path]) -> Exclusions {
+    let list = json!({"version": 1, "sessions": sessions, "paths": paths});
+    Exclusions::parse(list.to_string().as_bytes()).unwrap()
+}
+
+fn key(agent: Agent, id: &str) -> SessionKey {
+    SessionKey {
+        agent,
+        id: id.into(),
+    }
+}
+
+fn everywhere(agent: Agent) -> Filter {
+    Filter {
+        agents: BTreeSet::from([agent]),
+        scope: Scope::All,
+        cwd: "/fixture/project".into(),
+        ..Filter::default()
+    }
+}
+
+fn codes<T>(envelope: &Envelope<T>) -> Vec<&str> {
+    envelope
+        .diagnostics
+        .iter()
+        .map(|diagnostic| diagnostic.code.as_str())
+        .collect()
+}
+
+fn mapped<T>(found: Envelope<T>, ids: impl FnOnce(T) -> Vec<String>) -> Envelope<Vec<String>> {
+    Envelope {
+        version: found.version,
+        incomplete: found.incomplete,
+        diagnostics: found.diagnostics,
+        data: found.data.map(ids),
+    }
+}
+
+fn hits(ctx: &Context, agent: Agent, query: &str) -> Envelope<Vec<String>> {
+    let options = support::search_options(query, everywhere(agent));
+    let found = search(ctx, &options, &RefreshOptions::QUERY).unwrap();
+    mapped(found, |data| {
+        data.results
+            .into_iter()
+            .map(|hit| hit.session.key.id)
+            .collect()
+    })
+}
+
+fn session_ids(ctx: &Context, agent: Agent) -> Envelope<Vec<String>> {
+    let found = sessions(ctx, &everywhere(agent), &RefreshOptions::QUERY).unwrap();
+    mapped(found, |data| {
+        data.into_iter().map(|session| session.key.id).collect()
+    })
+}
+
+fn index_all(ctx: &Context) -> Envelope<IndexStats> {
+    refresh(ctx, &BTreeSet::new(), &RefreshOptions::FULL).unwrap()
+}
+
+fn files_below(directory: &Path) -> Vec<PathBuf> {
+    fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .flat_map(|path| {
+            if path.is_dir() {
+                files_below(&path)
+            } else {
+                vec![path]
+            }
+        })
+        .collect()
+}
+
+fn holding(directory: &Path, needle: &[u8]) -> Vec<PathBuf> {
+    files_below(directory)
+        .into_iter()
+        .filter(|path| {
+            let bytes = fs::read(path).unwrap();
+            bytes.windows(needle.len()).any(|window| window == needle)
+        })
+        .collect()
+}
+
+fn check_every_command(ctx: &Context, agent: Agent, way: Way, control: &Context) {
+    let context = format!("{agent} by {way:?}");
+    let whole_store = shares_a_database(agent) && way != Way::Session;
+    let expected: Vec<String> = if whole_store {
+        Vec::new()
+    } else {
+        vec![SHOWN.into()]
+    };
+    let noted = ["sessions_excluded"];
+
+    let unguarded = session_ids(control, agent);
+    assert!(unguarded.incomplete, "{context}: the trap never fired");
+
+    for state in ["live", "indexed"] {
+        let context = format!("{context}, {state}");
+        let hidden = hits(ctx, agent, "leakedword");
+        assert_eq!(hidden.data.as_deref(), Some(&[][..]), "{context}");
+        assert_eq!(codes(&hidden), noted, "{context}");
+        assert!(!hidden.incomplete, "{context}");
+        let shown = hits(ctx, agent, "harmless");
+        assert_eq!(shown.data.as_ref(), Some(&expected), "{context}");
+        assert_eq!(codes(&shown), noted, "{context}");
+        if state == "live" {
+            let indexed = refresh(ctx, &BTreeSet::from([agent]), &RefreshOptions::FULL).unwrap();
+            assert_eq!(codes(&indexed), noted, "{context}");
+            assert!(!indexed.incomplete, "{context}");
+            let stats = indexed.data.unwrap();
+            assert_eq!(stats.discovered, expected.len() as u64, "{context}");
+        }
+    }
+
+    let listed = session_ids(ctx, agent);
+    assert_eq!(listed.data.as_ref(), Some(&expected), "{context}");
+    assert_eq!(codes(&listed), noted, "{context}");
+    assert!(!listed.incomplete, "{context}");
+
+    let options = TimelineOptions {
+        filter: everywhere(agent),
+        since: 0,
+        until: 4_000_000_000_000,
+        idle_ms: 60_000,
+    };
+    let activity = timeline(ctx, &options, &RefreshOptions::QUERY).unwrap();
+    assert_eq!(codes(&activity), noted, "{context}");
+    let active = activity.data.unwrap().sessions;
+    assert_eq!(active.len(), expected.len(), "{context}");
+
+    let last = TailOptions {
+        max_entries: 5,
+        kinds: BTreeSet::new(),
+    };
+    let page = ReadOptions {
+        mode: ReadMode::Full,
+        max_chars: 1000,
+        offset: 0,
+        window: None,
+    };
+    let query = &RefreshOptions::QUERY;
+    let target = key(agent, HIDDEN);
+    let errors = [
+        entries(ctx, &target, query, &mut |_| panic!("{context}")).unwrap_err(),
+        entries(ctx, &target, &RefreshOptions::FULL, &mut |_| {
+            panic!("{context}")
+        })
+        .unwrap_err(),
+        read(ctx, &target, &page, query).unwrap_err(),
+        tail(ctx, &target, &last).unwrap_err(),
+    ];
+    for error in errors {
+        assert!(error.to_string().contains("exclusion list"), "{error}");
+    }
+    if !whole_store {
+        let target = key(agent, SHOWN);
+        let mut texts = Vec::new();
+        let found = entries(ctx, &target, query, &mut |entry| {
+            texts.push(entry.text);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(found.diagnostics, [], "{context}");
+        assert_eq!(texts, ["harmless"], "{context}");
+        let ended = tail(ctx, &target, &last).unwrap();
+        assert_eq!(ended.diagnostics, [], "{context}");
+        assert_eq!(ended.data.unwrap().entries.len(), 1, "{context}");
+        let opened = read(ctx, &target, &page, query).unwrap();
+        assert_eq!(opened.diagnostics, [], "{context}");
+        assert!(opened.data.unwrap().text.contains("harmless"), "{context}");
+    }
+    assert_eq!(
+        holding(&ctx.index_dir, b"leakedword"),
+        Vec::<PathBuf>::new(),
+        "{context}"
+    );
+}
+
+fn check_reader(agent: Agent) {
+    std::thread::scope(|scope| {
+        for way in [Way::Session, Way::File, Way::Folder] {
+            scope.spawn(move || check_way(agent, way));
+        }
+    });
+}
+
+fn check_way(agent: Agent, way: Way) {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = support::context(dir.path()).with_coverage(Coverage::Compact, true);
+    place(&ctx, agent, SHOWN, "harmless");
+    let placed = place(&ctx, agent, HIDDEN, MARKER);
+    let exclusions = match way {
+        Way::Session => list(&[format!("{agent}:{HIDDEN}")], &[]),
+        Way::File => list(&[], &[&placed.files[0]]),
+        Way::Folder => list(&[], &[&placed.folder]),
+    };
+    let _locked = trap(&ctx, agent, way, &placed);
+    let mut control = ctx.clone();
+    control.index_dir = dir.path().join("control");
+    check_every_command(&ctx.with_exclusions(exclusions), agent, way, &control);
+}
+
+#[test]
+fn listed_claude_sessions_are_never_opened() {
+    check_reader(Agent::Claude);
+}
+#[test]
+fn listed_codex_sessions_are_never_opened() {
+    check_reader(Agent::Codex);
+}
+#[test]
+fn listed_droid_sessions_are_never_opened() {
+    check_reader(Agent::Droid);
+}
+#[test]
+fn listed_pi_sessions_are_never_opened() {
+    check_reader(Agent::Pi);
+}
+#[test]
+fn listed_cursor_sessions_are_never_opened() {
+    check_reader(Agent::Cursor);
+}
+#[test]
+fn listed_antigravity_sessions_are_never_opened() {
+    check_reader(Agent::Antigravity);
+}
+#[test]
+fn listed_devin_sessions_are_never_read() {
+    check_reader(Agent::Devin);
+}
+#[test]
+fn listed_opencode_sessions_are_never_read() {
+    check_reader(Agent::Opencode);
+}
+
+#[test]
+fn an_id_also_hides_archive_copies_and_subagent_folders() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = support::context(dir.path());
+    claude(&ctx, SHOWN, "harmless");
+    let transcript = fs::read(claude(&ctx, HIDDEN, MARKER)).unwrap();
+    let copies = [
+        ctx.roots
+            .archive
+            .as_ref()
+            .unwrap()
+            .join(format!("claude/2026-{HIDDEN}.jsonl")),
+        ctx.roots
+            .claude_projects
+            .join(format!("app/{HIDDEN}/subagents/agent-1.jsonl")),
+    ];
+    let _locked: Vec<_> = copies
+        .iter()
+        .map(|copy| {
+            fs::create_dir_all(copy.parent().unwrap()).unwrap();
+            fs::write(copy, &transcript).unwrap();
+            Locked::new(copy)
+        })
+        .collect();
+    let ctx = ctx.with_exclusions(list(&[format!("claude:{HIDDEN}")], &[]));
+    let found = session_ids(&ctx, Agent::Claude);
+    assert_eq!(found.data.as_deref(), Some(&[SHOWN.to_owned()][..]));
+    assert_eq!(codes(&found), ["sessions_excluded"]);
+}
+
+#[test]
+fn a_listed_session_is_dropped_when_only_its_header_names_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = support::context(dir.path());
+    let path = claude(&ctx, HIDDEN, MARKER);
+    let renamed = ctx.roots.claude_projects.join("app/renamed.jsonl");
+    fs::create_dir_all(renamed.parent().unwrap()).unwrap();
+    fs::rename(path, renamed).unwrap();
+    let ctx = ctx.with_exclusions(list(&[format!("claude:{HIDDEN}")], &[]));
+    let found = session_ids(&ctx, Agent::Claude);
+    assert_eq!(found.data.as_deref(), Some(&[][..]));
+    assert_eq!(codes(&found), ["sessions_excluded"]);
+    assert_eq!(
+        holding(&ctx.index_dir, b"leakedword"),
+        Vec::<PathBuf>::new()
+    );
+}
+
+#[test]
+fn a_listed_companion_hides_its_session() {
+    for (agent, above) in [
+        (Agent::Droid, 0),
+        (Agent::Cursor, 0),
+        (Agent::Cursor, 1),
+        (Agent::Cursor, 2),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = support::context(dir.path());
+        place(&ctx, agent, SHOWN, "harmless");
+        let placed = place(&ctx, agent, HIDDEN, MARKER);
+        let own = ctx.roots.cursor_chats.join("own");
+        if agent == Agent::Cursor {
+            fs::create_dir_all(&own).unwrap();
+            fs::rename(placed.files[1].parent().unwrap(), own.join(HIDDEN)).unwrap();
+        }
+        let meta = own.join(HIDDEN).join("meta.json");
+        let companion = if agent == Agent::Droid {
+            let settings = placed.files[0].with_extension("settings.json");
+            write(&settings, "{}");
+            settings
+        } else {
+            meta.ancestors().nth(above).unwrap().to_owned()
+        };
+        let ctx = ctx.with_exclusions(list(&[], &[&companion]));
+        let found = session_ids(&ctx, agent);
+        assert_eq!(
+            found.data.as_deref(),
+            Some(&[SHOWN.to_owned()][..]),
+            "{agent}"
+        );
+        assert_eq!(codes(&found), ["sessions_excluded"], "{agent}");
+    }
+}
+
+#[test]
+fn a_listed_title_file_is_left_out_but_its_sessions_stay() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = support::context(dir.path());
+    place(&ctx, Agent::Codex, SHOWN, "harmless");
+    write(
+        &ctx.roots.codex_session_index,
+        &lines(&[json!({"id":SHOWN,"thread_name":MARKER,"updated_at":"2026-08-10T10:00:00Z"})]),
+    );
+    index_all(&ctx);
+    assert_eq!(holding(&ctx.index_dir, RARE).len(), 1);
+    let titles = ctx.roots.codex_session_index.clone();
+    let _locked = Locked::new(&titles);
+    let ctx = ctx.with_exclusions(list(&[], &[&titles]));
+    let found = session_ids(&ctx, Agent::Codex);
+    assert_eq!(found.data.as_deref(), Some(&[SHOWN.to_owned()][..]));
+    assert_eq!(codes(&found), ["sessions_excluded"]);
+    assert_eq!(holding(&ctx.index_dir, RARE), Vec::<PathBuf>::new());
+}
+
+#[test]
+fn a_listed_devin_subagent_is_left_out_of_its_parents_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = support::context(dir.path());
+    let store = support::devin_store(&ctx);
+    support::devin_session(&store, "main", "harmless");
+    store
+        .execute(
+            "INSERT INTO message_nodes(session_id,node_id,parent_node_id,chat_message,created_at) VALUES('main',2,NULL,?,1)",
+            [format!("broken {MARKER}")],
+        )
+        .unwrap();
+    store
+        .execute_batch("INSERT INTO subagent_heads VALUES('main','helper',2,1);")
+        .unwrap();
+    let mut control = ctx.clone();
+    control.index_dir = dir.path().join("control");
+    assert!(session_ids(&control, Agent::Devin).incomplete);
+    let child = ctx
+        .clone()
+        .with_exclusions(list(&["devin:main/helper".into()], &[]));
+    for mode in [RefreshOptions::QUERY, RefreshOptions::FULL] {
+        let found = sessions(&child, &everywhere(Agent::Devin), &mode).unwrap();
+        assert_eq!(codes(&found), ["sessions_excluded"]);
+        let ids: Vec<_> = found
+            .data
+            .unwrap()
+            .into_iter()
+            .map(|session| session.key.id)
+            .collect();
+        assert_eq!(ids, ["main"]);
+    }
+    let parent = ctx.with_exclusions(list(&["devin:main".into()], &[]));
+    let found = session_ids(&parent, Agent::Devin);
+    assert_eq!(found.data.as_deref(), Some(&[][..]));
+}
+
+fn leave_in_wal(database: &Path) {
+    let connection = Connection::open(database).unwrap();
+    connection
+        .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+        .unwrap();
+    connection
+        .execute("UPDATE entries SET source_id=source_id||'x'", [])
+        .unwrap();
+}
+
+fn tombstone(ctx: &Context, id: &str) {
+    let path = claude(ctx, id, MARKER);
+    index_all(ctx);
+    fs::remove_file(path).unwrap();
+    index_all(ctx);
+}
+
+#[test]
+fn forget_leaves_nothing_recoverable_in_the_index_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = support::context(dir.path());
+    let mut other = support::context(&dir.path().join("other-home"));
+    other.index_dir.clone_from(&ctx.index_dir);
+    let index = &ctx.index_dir;
+    tombstone(&ctx, "earlier-0003");
+    for ctx in [&ctx, &other] {
+        claude(ctx, SHOWN, "harmless");
+        claude(ctx, HIDDEN, &format!("{MARKER} {}", "filler ".repeat(4000)));
+        place(ctx, Agent::Opencode, HIDDEN, MARKER);
+        index_all(ctx);
+    }
+    let database = index.join(DATABASE);
+    leave_in_wal(&database);
+    let stale = [
+        "index-v7.sqlite3",
+        "index-v7.sqlite3-wal",
+        "index-v99.sqlite3",
+        "staging/proc-1-stale/snapshot/copy.db",
+        "staging/tmp-stale/copy.db",
+    ];
+    for name in stale {
+        write(&index.join(name), MARKER);
+        fs::set_permissions(index.join(name), fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    for name in ["staging/proc-1-stale", "staging/tmp-stale"] {
+        fs::set_permissions(index.join(name), fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let before: BTreeSet<_> = holding(index, RARE).into_iter().collect();
+    let expected = stale
+        .iter()
+        .map(|name| index.join(name))
+        .chain([database.clone(), index.join(format!("{DATABASE}-wal"))]);
+    assert_eq!(before, expected.collect());
+
+    let _unreadable = Locked::new(&ctx.roots.claude_projects);
+    let _closed = Locked::new(&ctx.roots.opencode_db);
+    let excluding = ctx.clone().with_exclusions(list(
+        &[format!("claude:{HIDDEN}"), format!("opencode:{HIDDEN}")],
+        &[],
+    ));
+    let forgotten = forget(&excluding, &waiting(WAIT)).unwrap();
+    assert_eq!(
+        forgotten.data,
+        Some(ForgetStats {
+            removed: 2,
+            indexes_removed: 2
+        })
+    );
+
+    assert_eq!(holding(index, RARE), Vec::<PathBuf>::new());
+    assert_eq!(holding(index, b"leakedword"), Vec::<PathBuf>::new());
+    let connection = Connection::open(&database).unwrap();
+    let pragma = |name: &str| -> String {
+        connection
+            .query_row(
+                &format!("SELECT CAST({name} AS TEXT) FROM pragma_{name}"),
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(pragma("journal_mode"), "wal");
+    assert_eq!(pragma("auto_vacuum"), "2");
+    assert_eq!(pragma("freelist_count"), "0");
+    drop(connection);
+    assert_eq!(fs::metadata(&database).unwrap().mode() & 0o777, 0o600);
+    IndexSession::open(&other)
+        .unwrap()
+        .verify_integrity()
+        .unwrap();
+    let options = support::search_options("harmless", everywhere(Agent::Claude));
+    let found = search(&other, &options, &RefreshOptions::QUERY).unwrap();
+    assert_eq!(found.data.unwrap().results.len(), 1);
+}
+
+#[test]
+fn forget_without_an_index_creates_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx =
+        support::context(dir.path()).with_exclusions(list(&[format!("claude:{HIDDEN}")], &[]));
+    let forgotten = forget(&ctx, &waiting(WAIT)).unwrap();
+    assert_eq!(forgotten.data, Some(ForgetStats::default()));
+    assert!(!ctx.index_dir.exists());
+}
+
+const fn waiting(wait: Duration) -> ForgetOptions<'static> {
+    ForgetOptions {
+        wait,
+        observer: None,
+    }
+}
+
+type Run<'a> = (&'a str, &'a dyn Fn(&Context));
+
+#[test]
+fn a_run_with_a_list_scrubs_the_index_before_answering() {
+    let last = TailOptions {
+        max_entries: 1,
+        kinds: BTreeSet::new(),
+    };
+    let runs: [Run<'_>; 3] = [
+        ("sessions", &|ctx| {
+            assert_eq!(session_ids(ctx, Agent::Pi).data.as_deref(), Some(&[][..]));
+        }),
+        ("search", &|ctx| {
+            assert_eq!(hits(ctx, Agent::Claude, "harmless").data.unwrap().len(), 1);
+        }),
+        ("tail", &|ctx| {
+            tail(ctx, &key(Agent::Claude, SHOWN), &last).unwrap();
+        }),
+    ];
+    for (name, run) in runs {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = support::context(dir.path());
+        claude(&ctx, SHOWN, "harmless");
+        let path = claude(&ctx, HIDDEN, MARKER);
+        index_all(&ctx);
+        assert_eq!(holding(&ctx.index_dir, RARE).len(), 1, "{name}");
+        run(&ctx.clone().with_exclusions(list(&[], &[&path])));
+        assert_eq!(
+            holding(&ctx.index_dir, RARE),
+            Vec::<PathBuf>::new(),
+            "{name}"
+        );
+    }
+}
+
+fn holding_ids(ctx: &Context, ids: &[&str]) -> Context {
+    let ids: Vec<_> = ids.iter().map(|id| format!("claude:{id}")).collect();
+    ctx.clone().with_exclusions(list(&ids, &[]))
+}
+
+fn identity(ctx: &Context) -> u64 {
+    fs::metadata(ctx.index_dir.join(DATABASE)).unwrap().ino()
+}
+
+#[test]
+fn an_index_is_rewritten_only_for_what_it_may_still_hold() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = support::context(dir.path());
+    let run = |ids: &[&str]| {
+        session_ids(&holding_ids(&ctx, ids), Agent::Claude);
+        identity(&ctx)
+    };
+    claude(&ctx, SHOWN, "harmless");
+    fs::remove_file(claude(&ctx, HIDDEN, MARKER)).unwrap();
+    index_all(&ctx);
+    let scrubbed = run(&[HIDDEN, "other-0004"]);
+    claude(&ctx, "third", "also harmless");
+    index_all(&ctx);
+    assert_eq!(
+        run(&[HIDDEN, "other-0004"]),
+        scrubbed,
+        "nothing listed came"
+    );
+
+    tombstone(&ctx, "other-0004");
+    assert_eq!(run(&[HIDDEN]), scrubbed, "an unrelated entry came back");
+    let again = run(&[HIDDEN, "other-0004"]);
+    assert_ne!(again, scrubbed, "a listed session came back");
+    assert_eq!(holding(&ctx.index_dir, RARE), Vec::<PathBuf>::new());
+
+    tombstone(&ctx, "fifth-0005");
+    let grown = run(&["fifth-0005"]);
+    assert_ne!(grown, again, "the list grew");
+    assert_eq!(holding(&ctx.index_dir, RARE), Vec::<PathBuf>::new());
+    assert_eq!(run(&[HIDDEN]), grown, "both lists stay recorded");
+
+    let newer = ctx.index_dir.join("index-v99.sqlite3");
+    write(&newer, MARKER);
+    fs::set_permissions(&newer, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(run(&[HIDDEN]), grown, "only another version's file came");
+    assert!(!newer.exists());
+}
+
+#[test]
+fn sessions_an_older_version_indexed_are_scrubbed() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = support::context(dir.path());
+    claude(&ctx, SHOWN, "harmless");
+    index_all(&ctx);
+    let listing = holding_ids(&ctx, &[HIDDEN]);
+    session_ids(&listing, Agent::Claude);
+    let record = ctx.index_dir.join("exclusions.json");
+    let kept = fs::read(&record).unwrap();
+    tombstone(&ctx, HIDDEN);
+    fs::write(&record, kept).unwrap();
+    fs::set_permissions(&record, fs::Permissions::from_mode(0o600)).unwrap();
+    session_ids(&listing, Agent::Claude);
+    assert_eq!(holding(&ctx.index_dir, RARE), Vec::<PathBuf>::new());
+}
+
+#[test]
+fn an_interrupted_scrub_is_done_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = support::context(dir.path());
+    claude(&ctx, SHOWN, "harmless");
+    index_all(&ctx);
+    let listing = holding_ids(&ctx, &[HIDDEN]);
+    session_ids(&listing, Agent::Claude);
+    let record = ctx.index_dir.join("exclusions.json");
+    claude(&ctx, HIDDEN, MARKER);
+    index_all(&ctx);
+    let store = Connection::open(ctx.index_dir.join(DATABASE)).unwrap();
+    let seq: i64 = store
+        .query_row("SELECT refresh_seq FROM settings", [], |row| row.get(0))
+        .unwrap();
+    let forged = json!({"refresh_seq": seq, "exclusions": listing.exclusions});
+    write(&record, &forged.to_string());
+    fs::set_permissions(&record, fs::Permissions::from_mode(0o600)).unwrap();
+
+    store
+        .execute_batch("BEGIN; SELECT * FROM settings;")
+        .unwrap();
+    let error = forget(&listing, &waiting(WAIT)).unwrap_err();
+    assert!(matches!(error, Error::ExclusionsBusy), "{error}");
+    drop(store);
+    let interrupted = identity(&ctx);
+    session_ids(&listing, Agent::Claude);
+    assert_ne!(identity(&ctx), interrupted);
+    assert_eq!(holding(&ctx.index_dir, RARE), Vec::<PathBuf>::new());
+}
+
+#[test]
+fn a_run_with_a_list_never_answers_for_one_without() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = support::context(dir.path());
+    claude(&ctx, SHOWN, "harmless");
+    let published = |ctx: &Context| -> i64 {
+        index_all(ctx);
+        Connection::open(ctx.index_dir.join(DATABASE))
+            .unwrap()
+            .query_row("SELECT max(published_seq) FROM refresh_runs", [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+    };
+    assert_eq!(published(&holding_ids(&ctx, &[HIDDEN])), 0);
+    assert_eq!(published(&ctx), 2);
+}
+
+#[test]
+fn an_empty_list_forgets_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = support::context(dir.path());
+    claude(&ctx, HIDDEN, MARKER);
+    index_all(&ctx);
+    let before = identity(&ctx);
+    let forgotten = forget(&holding_ids(&ctx, &[]), &waiting(WAIT)).unwrap();
+    assert_eq!(forgotten.data, Some(ForgetStats::default()));
+    assert_eq!(identity(&ctx), before);
+}
+
+#[test]
+fn copies_a_killed_run_left_behind_are_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let scratch = dir.path().join("scratch");
+    let ctx = support::context(dir.path()).with_scratch_dir(scratch.clone());
+    claude(&ctx, SHOWN, "harmless");
+    index_all(&ctx);
+    let listing = holding_ids(&ctx, &[HIDDEN]);
+    session_ids(&listing, Agent::Claude);
+    let leave = |staging: &Path| {
+        let left = staging.join("proc-1-dead");
+        write(&left.join("snapshot.db"), MARKER);
+        write(&left.join("owner.lock"), "");
+        for (path, mode) in [
+            (staging.to_owned(), 0o700),
+            (left.clone(), 0o700),
+            (left.join("owner.lock"), 0o600),
+        ] {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        }
+        left
+    };
+    let last = TailOptions {
+        max_entries: 1,
+        kinds: BTreeSet::new(),
+    };
+    let left = leave(&ctx.index_dir.join("staging"));
+    tail(&listing, &key(Agent::Claude, SHOWN), &last).unwrap();
+    assert!(!left.exists());
+    let left = leave(&scratch);
+    session_ids(&listing, Agent::Claude);
+    assert!(!left.exists());
+    let left = leave(&scratch);
+    let mut listing = listing.with_scratch_dir("scratch".into());
+    listing.cwd = dir.path().into();
+    forget(&listing, &waiting(WAIT)).unwrap();
+    assert!(!left.exists());
+}
+
+#[test]
+fn indexed_sessions_go_by_their_folder_or_companion_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = support::context(dir.path());
+    let transcript = fs::read_to_string(claude(&ctx, SHOWN, MARKER)).unwrap();
+    fs::remove_dir_all(&ctx.roots.claude_projects).unwrap();
+    let child = format!("app/{HIDDEN}/subagents/agent-1.jsonl");
+    write(&ctx.roots.claude_projects.join(child), &transcript);
+    let chat = place(&ctx, Agent::Cursor, SHOWN, MARKER).files.remove(1);
+    fs::remove_file(&chat).unwrap();
+    index_all(&ctx);
+    let by_id = holding_ids(&ctx, &[HIDDEN]);
+    let by_chat = ctx
+        .clone()
+        .with_exclusions(list(&[], &[chat.parent().unwrap()]));
+    for listing in [by_id, by_chat] {
+        assert_eq!(holding(&ctx.index_dir, RARE).len(), 1);
+        let forgotten = forget(&listing, &waiting(WAIT)).unwrap();
+        assert_eq!(forgotten.data.unwrap().removed, 1);
+    }
+    assert_eq!(holding(&ctx.index_dir, RARE), Vec::<PathBuf>::new());
+}
+
+#[test]
+fn an_archived_transcript_is_left_out_for_its_own_agents_companions_only() {
+    for (agent, companion, expected) in [
+        (Agent::Claude, "", &[SHOWN][..]),
+        (Agent::Cursor, "meta.json", &[]),
+        (Agent::Cursor, "store.db", &[]),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = support::context(dir.path());
+        let placed = place(&ctx, agent, SHOWN, MARKER);
+        let archived = ctx
+            .roots
+            .archive
+            .clone()
+            .unwrap()
+            .join(format!("label/{SHOWN}.jsonl"));
+        fs::create_dir_all(archived.parent().unwrap()).unwrap();
+        fs::rename(&placed.files[0], &archived).unwrap();
+        index_all(&ctx);
+        assert_eq!(holding(&ctx.index_dir, RARE).len(), 1);
+        let listed = archived.with_extension("").join(companion);
+        let ctx = ctx.with_exclusions(list(&[], &[&listed]));
+        let forgotten = forget(&ctx, &waiting(WAIT)).unwrap();
+        let removed = 1 - expected.len() as u64;
+        assert_eq!(forgotten.data.unwrap().removed, removed, "{agent}");
+        let left = usize::from(removed == 0);
+        assert_eq!(holding(&ctx.index_dir, RARE).len(), left, "{agent}");
+        let found = session_ids(&ctx, agent);
+        assert_eq!(found.data.unwrap(), expected, "{agent}");
+    }
+}
+
+#[test]
+fn a_cursor_row_older_than_its_chat_folder_is_still_matched() {
+    for above in [0, 1] {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = support::context(dir.path());
+        let chat = place(&ctx, Agent::Cursor, HIDDEN, MARKER).files.remove(1);
+        place(&ctx, Agent::Cursor, SHOWN, "harmless");
+        let folder = chat.parent().unwrap();
+        fs::remove_dir_all(folder).unwrap();
+        index_all(&ctx);
+        let own = ctx.roots.cursor_chats.join("own").join(HIDDEN);
+        fs::create_dir_all(&own).unwrap();
+        let listed = own.ancestors().nth(above).unwrap();
+        let listing = ctx.clone().with_exclusions(list(&[], &[listed]));
+
+        let forgotten = forget(&listing, &waiting(WAIT)).unwrap();
+        assert_eq!(forgotten.data.unwrap().removed, 1, "{above}");
+        assert_eq!(holding(&ctx.index_dir, RARE), Vec::<PathBuf>::new());
+        let found = session_ids(&listing, Agent::Cursor);
+        assert_eq!(found.data.unwrap(), [SHOWN], "{above}");
+    }
+}
+
+#[test]
+fn every_antigravity_file_of_a_session_hides_it_and_shared_ones_do_not() {
+    let own = [
+        format!("conversations/{HIDDEN}.pb"),
+        format!("conversations/{HIDDEN}.db"),
+        format!("conversations/{HIDDEN}.db-wal"),
+        format!("annotations/{HIDDEN}.pbtxt"),
+        format!("brain/{HIDDEN}/.system_generated/logs/transcript.jsonl"),
+    ];
+    let shared = ["conversation_summaries.db", "history.jsonl"].map(String::from);
+    let both = [HIDDEN, SHOWN];
+    for (files, expected) in [(&own[..], &both[1..]), (&shared[..], &both[..])] {
+        for file in files {
+            let dir = tempfile::tempdir().unwrap();
+            let ctx = support::context(dir.path());
+            let root = ctx.roots.antigravity_data.clone();
+            for id in both {
+                place(&ctx, Agent::Antigravity, id, "harmless");
+                fs::remove_file(root.join(format!("conversations/{id}.pb"))).unwrap();
+                fs::remove_dir_all(root.join("brain").join(id)).unwrap();
+                Connection::open(root.join(format!("conversations/{id}.db")))
+                    .unwrap()
+                    .execute_batch(include_str!("fixtures/antigravity-steps-schema.sql"))
+                    .unwrap();
+            }
+            let store = Connection::open(root.join("conversation_summaries.db")).unwrap();
+            store
+                .execute("UPDATE conversation_summaries SET step_count=0", [])
+                .unwrap();
+            drop(store);
+            let file = root.join(file);
+            if !file.exists() {
+                write(&file, "");
+            }
+            let _locked = Locked::new(&file);
+            let ctx = ctx.with_exclusions(list(&[], &[&file]));
+            let found = session_ids(&ctx, Agent::Antigravity);
+            let mut ids = found.data.clone().unwrap();
+            ids.sort();
+            assert_eq!(ids, expected, "{}", file.display());
+            assert_eq!(codes(&found), ["sessions_excluded"], "{}", file.display());
+            assert!(!found.incomplete, "{}", file.display());
+        }
+    }
+}
+
+struct Heard(std::cell::RefCell<Vec<RefreshEvent>>);
+impl Observer for Heard {
+    fn observe(&self, event: RefreshEvent) {
+        self.0.borrow_mut().push(event);
+    }
+}
+
+#[test]
+fn a_rewrite_is_announced_and_a_covered_list_shares_the_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = support::context(dir.path());
+    claude(&ctx, SHOWN, "harmless");
+    index_all(&ctx);
+    let listing = holding_ids(&ctx, &[HIDDEN]);
+    let heard = Heard(Vec::new().into());
+    let clearings = || {
+        let options = RefreshOptions {
+            observer: Some(&heard),
+            ..RefreshOptions::QUERY
+        };
+        sessions(&listing, &everywhere(Agent::Claude), &options).unwrap();
+        heard
+            .0
+            .take()
+            .into_iter()
+            .filter(|event| *event == RefreshEvent::Clearing)
+            .count()
+    };
+    assert_eq!(clearings(), 1);
+    assert_eq!(clearings(), 0);
+    let reader = File::open(ctx.index_dir.join("lifecycle.lock")).unwrap();
+    reader.lock_shared().unwrap();
+    IndexSession::open_with_timeout(&listing, Duration::from_millis(50)).unwrap();
+}
+
+#[test]
+fn a_waiting_run_goes_on_once_another_process_has_cleared_the_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = support::context(dir.path());
+    claude(&ctx, SHOWN, "harmless");
+    index_all(&ctx);
+    let listing = holding_ids(&ctx, &[HIDDEN]);
+    session_ids(&listing, Agent::Claude);
+    let record = ctx.index_dir.join("exclusions.json");
+    let aside = ctx.index_dir.join("aside");
+    fs::rename(&record, &aside).unwrap();
+    let reader = File::open(ctx.index_dir.join("lifecycle.lock")).unwrap();
+    reader.lock_shared().unwrap();
+    std::thread::scope(|scope| {
+        let waiting = scope.spawn(|| IndexSession::open_with_timeout(&listing, WAIT).map(drop));
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!waiting.is_finished());
+        fs::rename(&aside, &record).unwrap();
+        waiting.join().unwrap().unwrap();
+    });
+}
+
+#[test]
+fn a_session_dropped_while_its_file_remains_makes_the_next_run_rewrite() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = support::context(dir.path());
+    let live = claude(&ctx, SHOWN, "harmless");
+    let archived = ctx.roots.archive.as_ref().unwrap().join("copy.jsonl");
+    write(&archived, &fs::read_to_string(&live).unwrap());
+    fs::remove_file(&live).unwrap();
+    index_all(&ctx);
+    let listing = holding_ids(&ctx, &[HIDDEN]);
+    session_ids(&listing, Agent::Claude);
+    let scrubbed = identity(&ctx);
+    claude(&ctx, SHOWN, "harmless");
+    session_ids(&listing, Agent::Claude);
+    assert_eq!(identity(&ctx), scrubbed);
+    session_ids(&listing, Agent::Claude);
+    assert_ne!(identity(&ctx), scrubbed);
+}
+
+#[test]
+fn forget_deletes_an_index_with_an_outdated_layout() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = support::context(dir.path());
+    drop(IndexSession::open(&ctx).unwrap());
+    let database = ctx.index_dir.join(DATABASE);
+    let store = Connection::open(&database).unwrap();
+    store
+        .execute_batch("CREATE TABLE settings(id INTEGER PRIMARY KEY);")
+        .unwrap();
+    store
+        .pragma_update(None, "user_version", index::VERSION)
+        .unwrap();
+    drop(store);
+    fs::set_permissions(&database, fs::Permissions::from_mode(0o600)).unwrap();
+    let forgotten = forget(&holding_ids(&ctx, &[HIDDEN]), &waiting(WAIT)).unwrap();
+    let expected = ForgetStats {
+        removed: 0,
+        indexes_removed: 1,
+    };
+    assert_eq!(forgotten.data, Some(expected));
+    assert!(!database.exists());
+}
+
+#[test]
+fn forget_fails_when_it_cannot_look_at_the_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ctx = support::context(dir.path());
+    write(&dir.path().join("file"), "");
+    ctx.index_dir = dir.path().join("file/index");
+    let error = forget(&holding_ids(&ctx, &[HIDDEN]), &waiting(WAIT)).unwrap_err();
+    assert!(matches!(error, Error::Io { .. }), "{error}");
+}
+
+#[test]
+fn a_listed_devin_subagent_leaves_compacted_turns_and_siblings() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = support::context(dir.path());
+    let store = support::devin_store(&ctx);
+    support::devin_session(&store, "main", "early turn");
+    let message = |text: &str| {
+        json!({"role":"user","content":text,"metadata":{"is_user_input":true,"telemetry":{"source":"user"}}}).to_string()
+    };
+    for (node, text, metadata) in [
+        (2, message("later turn"), r#"{"summarized_from":1}"#),
+        (3, format!("broken {MARKER}"), "{}"),
+        (4, message("sibling turn"), "{}"),
+    ] {
+        store
+            .execute(
+                "INSERT INTO message_nodes(session_id,node_id,parent_node_id,chat_message,created_at,metadata) VALUES('main',?,NULL,?,1,?)",
+                params![node, text, metadata],
+            )
+            .unwrap();
+    }
+    support::devin_session(&store, "two", "second session");
+    store
+        .execute(
+            "INSERT INTO message_nodes(session_id,node_id,parent_node_id,chat_message,created_at,metadata) VALUES('two',3,NULL,?,1,'{}')",
+            [message("its subagent")],
+        )
+        .unwrap();
+    store
+        .execute_batch("INSERT INTO subagent_heads VALUES('two','child',3,1); UPDATE sessions SET main_chain_id=2 WHERE id='main'; INSERT INTO subagent_heads VALUES('main','helper',3,1); INSERT INTO subagent_heads VALUES('main','other',4,1);")
+        .unwrap();
+    let ctx = ctx.with_exclusions(list(&["devin:main/helper".into()], &[]));
+    for (id, expected) in [
+        ("main", &["early turn", "later turn"][..]),
+        ("main/other", &["sibling turn"]),
+    ] {
+        for options in [RefreshOptions::QUERY, RefreshOptions::FULL] {
+            let mut texts = Vec::new();
+            let found = entries(&ctx, &key(Agent::Devin, id), &options, &mut |entry| {
+                texts.push(entry.text);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(texts, expected, "{id}");
+            assert!(!found.incomplete, "{id}: {:?}", found.diagnostics);
+        }
+    }
+}
+
+#[test]
+fn a_busy_index_fails_instead_of_keeping_listed_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = support::context(dir.path());
+    claude(&ctx, HIDDEN, MARKER);
+    index_all(&ctx);
+    let listing = ctx
+        .clone()
+        .with_exclusions(list(&[format!("claude:{HIDDEN}")], &[]));
+    let reader = File::open(ctx.index_dir.join("lifecycle.lock")).unwrap();
+    reader.lock_shared().unwrap();
+    let short = Duration::from_millis(50);
+    let failures = [
+        forget(&listing, &waiting(short)).unwrap_err(),
+        IndexSession::open_with_timeout(&listing, short)
+            .err()
+            .unwrap(),
+    ];
+    for error in failures {
+        assert!(matches!(error, Error::ExclusionsBusy), "{error}");
+    }
+    reader.unlock().unwrap();
+    reader.lock().unwrap();
+    let error = IndexSession::open_with_timeout(&listing, short)
+        .err()
+        .unwrap();
+    assert!(matches!(error, Error::ExclusionsBusy), "{error}");
+    reader.unlock().unwrap();
+    assert_eq!(
+        forget(&listing, &waiting(short))
+            .unwrap()
+            .data
+            .unwrap()
+            .removed,
+        1
+    );
+}
+
+#[test]
+fn rows_another_process_adds_are_withheld_while_it_holds_the_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = support::context(dir.path());
+    claude(&ctx, SHOWN, "harmless");
+    claude(&ctx, HIDDEN, MARKER);
+    let listing = ctx
+        .clone()
+        .with_exclusions(list(&[format!("claude:{HIDDEN}")], &[]));
+    let mut index = IndexSession::open(&listing).unwrap();
+    index_all(&ctx);
+    let writer = File::open(ctx.index_dir.join("writer.lock")).unwrap();
+    writer.lock().unwrap();
+    let options = RefreshOptions {
+        wait: Duration::ZERO,
+        ..RefreshOptions::QUERY
+    };
+    let agents = BTreeSet::from([Agent::Claude]);
+    let busy = index.refresh(&agents, &options).unwrap();
+    assert_eq!(codes(&busy), ["refresh_in_progress"]);
+    let mut found = Vec::new();
+    index
+        .visit_sessions(&mut |session| {
+            found.push(session.key.id);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(found, [SHOWN]);
+    let hidden = key(Agent::Claude, HIDDEN);
+    assert_eq!(index.session(&hidden).unwrap(), None);
+    let mut texts = Vec::new();
+    index
+        .visit_entries(&hidden, &mut |entry| {
+            texts.push(entry.text);
+            Ok(())
+        })
+        .unwrap();
+    index
+        .visit_documents(&hidden, None, &mut |document| {
+            texts.push(document.text);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(texts, Vec::<String>::new());
+}

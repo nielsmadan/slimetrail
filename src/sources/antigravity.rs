@@ -4,13 +4,13 @@ mod proto;
 mod steps;
 
 use super::{
-    Source, sqlite,
+    Source, sqlite, valid_id,
     value::{diagnostic, fingerprint},
 };
 use crate::{
     Agent, Context, Diagnostic, Discovery, DiscoveryCache, Entry, Error, Fingerprint,
     ParsedSession, PrivateSnapshot, RawSession, Result, Session, SessionKey, Timestamp,
-    TitleOrigin,
+    TitleOrigin, exclude::Guard,
 };
 use metadata::{Annotation, Catalog, Header, SummaryStatus};
 use serde_json::json;
@@ -27,6 +27,7 @@ const AGENT: Agent = Agent::Antigravity;
 pub struct Antigravity {
     root: PathBuf,
     staging: Option<PathBuf>,
+    guard: Guard,
     now_ms: Timestamp,
 }
 
@@ -75,11 +76,14 @@ fn regular(path: &Path) -> Result<bool> {
     }
 }
 
-fn valid_id(id: &str) -> bool {
-    !id.is_empty()
-        && id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+fn shared_metadata(root: &Path) -> Vec<PathBuf> {
+    sqlite::dependencies(&root.join("conversation_summaries.db"))
+        .into_iter()
+        .chain([
+            root.join("history.jsonl"),
+            root.join("cache/last_conversations.json"),
+        ])
+        .collect()
 }
 
 impl Paths {
@@ -117,6 +121,13 @@ impl Paths {
         files
     }
 
+    fn every(&self) -> Vec<PathBuf> {
+        sqlite::dependencies(&self.database)
+            .into_iter()
+            .chain([&self.legacy, &self.full, &self.compact, &self.annotation].map(Clone::clone))
+            .collect()
+    }
+
     fn files(&self, root: &Path, id: &str) -> Vec<PathBuf> {
         let mut files = Vec::new();
         if !directory(root).is_ok_and(|present| present) {
@@ -135,16 +146,14 @@ impl Paths {
         files
     }
 
-    fn dependencies(&self, root: &Path, id: &str) -> Vec<PathBuf> {
+    fn dependencies(&self, root: &Path, id: &str, guard: &Guard) -> Vec<PathBuf> {
         self.files(root, id)
             .into_iter()
-            .chain(sqlite::dependencies(
-                &root.join("conversation_summaries.db"),
-            ))
-            .chain([
-                root.join("history.jsonl"),
-                root.join("cache/last_conversations.json"),
-            ])
+            .chain(
+                shared_metadata(root)
+                    .into_iter()
+                    .filter(|path| !guard.hides(path)),
+            )
             .collect()
     }
 
@@ -214,6 +223,7 @@ impl Antigravity {
         Self {
             root: ctx.roots.antigravity_data.clone(),
             staging: None,
+            guard: Guard::of(ctx),
             now_ms: ctx.now_ms,
         }
     }
@@ -225,7 +235,16 @@ impl Antigravity {
         }
     }
 
+    fn summaries_hidden(&self) -> bool {
+        self.guard.hides_any(&sqlite::dependencies(
+            &self.root.join("conversation_summaries.db"),
+        ))
+    }
+
     fn summary_snapshot(&self) -> Result<Option<Arc<PrivateSnapshot>>> {
+        if self.summaries_hidden() {
+            return Ok(None);
+        }
         let path = self.root.join("conversation_summaries.db");
         if regular(&path)? {
             sqlite::snapshot_at(&path, self.staging.as_deref()).map(|(snapshot, _)| Some(snapshot))
@@ -303,7 +322,13 @@ impl Antigravity {
     }
 
     fn discover_where(&self, wanted: Option<&str>) -> Discovery {
-        let mut discovery = Discovery::default();
+        if self.guard.hides(&self.root) {
+            return Discovery::left_out(AGENT);
+        }
+        let mut discovery = Discovery {
+            excluded: self.guard.hides_any(&shared_metadata(&self.root)),
+            ..Discovery::default()
+        };
         if !directory(&self.root).unwrap_or_default() {
             discovery.diagnostics.push(diagnostic(
                 AGENT,
@@ -324,7 +349,14 @@ impl Antigravity {
             ));
             None
         };
-        let catalog = Catalog::load(&self.root, snapshot.as_deref(), wanted, self.now_ms);
+        let catalog = Catalog::load(
+            &self.root,
+            snapshot.as_deref(),
+            wanted,
+            &self.guard,
+            self.now_ms,
+        );
+        discovery.excluded |= catalog.excluded;
         let mut ids = self.ids(wanted, &mut discovery.diagnostics);
         ids.extend(
             catalog
@@ -334,6 +366,10 @@ impl Antigravity {
         );
         for id in ids {
             let paths = Paths::new(&self.root, &id);
+            if self.hidden(&paths, &id) {
+                discovery.excluded = true;
+                continue;
+            }
             match self.candidate(&paths, id, &catalog) {
                 Ok(Some(raw)) => discovery.sessions.push(raw),
                 Ok(None) => {}
@@ -348,7 +384,7 @@ impl Antigravity {
                 )),
             }
         }
-        if snapshot.is_none() && discovery.diagnostics.is_empty() {
+        if snapshot.is_none() && discovery.diagnostics.is_empty() && !self.summaries_hidden() {
             discovery.diagnostics.push(diagnostic(
                 AGENT,
                 &self.root.join("conversation_summaries.db"),
@@ -362,6 +398,10 @@ impl Antigravity {
             discovery.complete_agents.insert(AGENT);
         }
         discovery
+    }
+
+    fn hidden(&self, paths: &Paths, id: &str) -> bool {
+        self.guard.lists_id(AGENT, id) || self.guard.hides_any(&paths.every())
     }
 
     fn candidate(
@@ -387,7 +427,8 @@ impl Antigravity {
                 "Antigravity conversation annotation could not be decoded",
             ));
         }
-        if header.status != SummaryStatus::Present {
+        let withheld = header.status == SummaryStatus::Missing && self.summaries_hidden();
+        if header.status != SummaryStatus::Present && !withheld {
             diagnostics.push(diagnostic(
                 AGENT,
                 &self.root.join("conversation_summaries.db"),
@@ -405,7 +446,7 @@ impl Antigravity {
         }
         let fingerprint = paths.fingerprint(&self.root, &id, &header, &diagnostics)?;
         let key = SessionKey { agent: AGENT, id };
-        let dependencies = paths.dependencies(&self.root, &key.id);
+        let dependencies = paths.dependencies(&self.root, &key.id, &self.guard);
         Ok(Some(RawSession {
             key,
             source,

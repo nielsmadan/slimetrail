@@ -8,17 +8,21 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Config {
     pub coverage: Coverage,
     pub explicit: bool,
+    pub exclude_file: Option<PathBuf>,
 }
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Stored {
     coverage: Option<Coverage>,
+    exclude_file: Option<PathBuf>,
 }
+
+const EXCLUDE_FILE: &str = "exclude_file";
 
 pub fn path(home: &Path, env: &BTreeMap<String, String>) -> PathBuf {
     let value = |name: &str| env.get(name).filter(|s| !s.is_empty()).map(PathBuf::from);
@@ -50,13 +54,42 @@ pub fn load(path: &Path) -> Result<Config> {
         }
     };
     let stored: Stored = toml::from_str(&text).map_err(|e| invalid(path, &e.message()))?;
+    if stored
+        .exclude_file
+        .as_ref()
+        .is_some_and(|p| !p.is_absolute())
+    {
+        return Err(invalid(
+            path,
+            &format!("{EXCLUDE_FILE} must be an absolute path"),
+        ));
+    }
     Ok(Config {
         coverage: stored.coverage.unwrap_or_default(),
         explicit: stored.coverage.is_some(),
+        exclude_file: stored.exclude_file,
+    })
+}
+
+/// Rewriting invalid contents must not drop an exclusion list they might name.
+pub fn load_for_rewrite(path: &Path) -> Result<Config> {
+    load(path).or_else(|error| {
+        let may_name_a_list = fs::read(path).map_or(true, |bytes| {
+            let text = String::from_utf8_lossy(&bytes);
+            text.to_lowercase().contains("exclude")
+                || toml::from_str::<toml::Table>(&text)
+                    .is_ok_and(|table| table.keys().any(|key| key != "coverage"))
+        });
+        if may_name_a_list {
+            Err(error)
+        } else {
+            Ok(Config::default())
+        }
     })
 }
 
 pub fn write_coverage(path: &Path, coverage: Coverage) -> Result<()> {
+    let exclude_file = load_for_rewrite(path)?.exclude_file;
     let io = |source| Error::Io {
         path: path.into(),
         source,
@@ -74,6 +107,7 @@ pub fn write_coverage(path: &Path, coverage: Coverage) -> Result<()> {
     fs::create_dir_all(parent).map_err(io)?;
     let text = toml::to_string(&Stored {
         coverage: Some(coverage),
+        exclude_file,
     })
     .map_err(|e| invalid(path, &e))?;
     let mut file = tempfile::NamedTempFile::new_in(parent).map_err(io)?;
@@ -117,7 +151,8 @@ mod tests {
             load(&file).unwrap(),
             Config {
                 coverage: Coverage::Compact,
-                explicit: false
+                explicit: false,
+                exclude_file: None,
             }
         );
         write_coverage(&file, Coverage::Full).unwrap();
@@ -125,7 +160,8 @@ mod tests {
             load(&file).unwrap(),
             Config {
                 coverage: Coverage::Full,
-                explicit: true
+                explicit: true,
+                exclude_file: None,
             }
         );
         fs::write(&file, "# no keys\n").unwrap();
@@ -135,7 +171,8 @@ mod tests {
             load(&file).unwrap(),
             Config {
                 coverage: Coverage::Compact,
-                explicit: true
+                explicit: true,
+                exclude_file: None,
             }
         );
         for bad in [
@@ -143,10 +180,42 @@ mod tests {
             "coverage = 1\n",
             "other = true\n",
             "coverage = ",
+            "exclude_file = \"list.json\"\n",
+            "exclude_file = \"\"\n",
         ] {
             fs::write(&file, bad).unwrap();
             let message = load(&file).unwrap_err().to_string();
             assert!(message.contains(&file.display().to_string()), "{message}");
+        }
+    }
+
+    #[test]
+    fn writing_coverage_keeps_the_exclude_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.toml");
+        fs::write(&file, "exclude_file = \"/fixture/list.json\"\n").unwrap();
+        write_coverage(&file, Coverage::Full).unwrap();
+        assert_eq!(
+            load(&file).unwrap(),
+            Config {
+                coverage: Coverage::Full,
+                explicit: true,
+                exclude_file: Some("/fixture/list.json".into()),
+            }
+        );
+        for key in [
+            "exclude_file",
+            "exclude-file",
+            "Exclude_File",
+            "exlude_file",
+        ] {
+            let broken = format!("coverage = \"everything\"\n{key} = \"/fixture/list.json\"\n");
+            fs::write(&file, &broken).unwrap();
+            let message = write_coverage(&file, Coverage::Full)
+                .unwrap_err()
+                .to_string();
+            assert!(message.contains(&file.display().to_string()), "{message}");
+            assert_eq!(fs::read_to_string(&file).unwrap(), broken);
         }
     }
 

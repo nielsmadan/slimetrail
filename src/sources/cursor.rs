@@ -7,7 +7,7 @@ use super::{
 use crate::{
     Agent, Context, Diagnostic, Discovery, DiscoveryCache, Entry, Error, Fingerprint,
     ParsedSession, PrivateSnapshot, RawSession, Result, Session, SessionKey, Timestamp,
-    TitleOrigin,
+    TitleOrigin, exclude::Guard,
 };
 use rusqlite::OptionalExtension;
 use serde_json::Value;
@@ -22,6 +22,7 @@ use std::{
 pub struct Cursor {
     staging: Option<PathBuf>,
     archive: Option<PathBuf>,
+    guard: Guard,
     now_ms: Timestamp,
 }
 
@@ -61,6 +62,7 @@ impl Cursor {
         Self {
             staging: None,
             archive: ctx.roots.archive.clone(),
+            guard: Guard::of(ctx),
             now_ms: ctx.now_ms,
         }
     }
@@ -68,8 +70,7 @@ impl Cursor {
     pub(crate) fn with_staging(ctx: &Context, staging: &Path) -> Self {
         Self {
             staging: Some(staging.into()),
-            archive: ctx.roots.archive.clone(),
-            now_ms: ctx.now_ms,
+            ..Self::new(ctx)
         }
     }
 
@@ -84,8 +85,8 @@ impl Cursor {
         keep: &dyn Fn(&Path) -> bool,
     ) -> Discovery {
         let mut diagnostics = Vec::new();
-        let mut files = Vec::new();
-        if walk(&ctx.roots.cursor_projects, &mut files).is_err() {
+        let mut projects = Walked::default();
+        if walk(&ctx.roots.cursor_projects, &self.guard, &mut projects).is_err() {
             diagnostics.push(diagnostic(
                 Agent::Cursor,
                 &ctx.roots.cursor_projects,
@@ -93,8 +94,8 @@ impl Cursor {
                 "Cursor transcripts could not be enumerated",
             ));
         }
-        let mut chats = Vec::new();
-        if walk(&ctx.roots.cursor_chats, &mut chats).is_err() {
+        let mut chats = Walked::default();
+        if walk(&ctx.roots.cursor_chats, &self.guard, &mut chats).is_err() {
             diagnostics.push(diagnostic(
                 Agent::Cursor,
                 &ctx.roots.cursor_chats,
@@ -102,22 +103,29 @@ impl Cursor {
                 "Cursor chat metadata could not be enumerated",
             ));
         }
-        let metadata: BTreeMap<_, _> = chats
-            .into_iter()
+        let described = chats
+            .files
+            .iter()
             .filter(|p| p.file_name().is_some_and(|n| n == "meta.json"))
-            .filter_map(|p| {
+            .filter_map(|p| p.parent());
+        let metadata: BTreeMap<_, _> = chats
+            .folders
+            .iter()
+            .map(PathBuf::as_path)
+            .chain(described)
+            .filter_map(|folder| {
                 Some((
-                    p.parent()?.file_name()?.to_string_lossy().into_owned(),
-                    p.clone(),
+                    folder.file_name()?.to_string_lossy().into_owned(),
+                    folder.join("meta.json"),
                 ))
             })
             .collect();
-        let mut archived = Vec::new();
+        let mut archived = Walked::default();
         if let Some(archive) = &self.archive
             && !fs::symlink_metadata(archive)
                 .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
         {
-            if walk(archive, &mut archived).is_err() {
+            if walk(archive, &self.guard, &mut archived).is_err() {
                 diagnostics.push(diagnostic(
                     Agent::Cursor,
                     archive,
@@ -125,18 +133,22 @@ impl Cursor {
                     "Archive could not be enumerated",
                 ));
             }
-            archived.retain(|p| {
+            archived.files.retain(|p| {
                 p.extension().is_some_and(|e| e == "jsonl")
                     && keep(p)
                     && archived_transcript(p, previous)
             });
         }
+        let mut excluded = [&projects, &chats, &archived]
+            .iter()
+            .any(|walked| !walked.hidden.is_empty());
         let mut snapshots = BTreeMap::<PathBuf, (Fingerprint, Arc<PrivateSnapshot>)>::new();
         let mut sessions = BTreeMap::<String, (bool, i128, RawSession)>::new();
-        let live = files
+        let live = projects
+            .files
             .into_iter()
             .filter(|p| p.components().any(|c| c.as_os_str() == "agent-transcripts"));
-        for path in live.chain(archived).filter(|path| keep(path)) {
+        for path in live.chain(archived.files).filter(|path| keep(path)) {
             let archived = self.archived(&path);
             if path.extension().is_some_and(|e| e == "txt") {
                 diagnostics.push(diagnostic(
@@ -179,6 +191,14 @@ impl Cursor {
                 database: &database,
             }
             .paths();
+            let key = SessionKey {
+                agent: Agent::Cursor,
+                id: id.clone(),
+            };
+            if self.guard.excludes(&key, &dependencies) {
+                excluded = true;
+                continue;
+            }
             let source = path.to_string_lossy().into_owned();
             let result: Result<(i128, RawSession)> = (|| {
                 for companion in [&own, &owner] {
@@ -210,10 +230,7 @@ impl Cursor {
                 Ok((
                     i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec()),
                     RawSession {
-                        key: SessionKey {
-                            agent: Agent::Cursor,
-                            id: id.clone(),
-                        },
+                        key,
                         source,
                         dependencies,
                         fingerprint: signature,
@@ -258,6 +275,7 @@ impl Cursor {
             sessions: sessions.into_values().map(|(_, _, raw)| raw).collect(),
             diagnostics,
             complete_agents,
+            excluded,
             ..Discovery::default()
         }
     }
@@ -267,7 +285,18 @@ impl Cursor {
     }
 }
 
-fn walk(root: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
+#[derive(Default)]
+struct Walked {
+    files: Vec<PathBuf>,
+    folders: Vec<PathBuf>,
+    hidden: Vec<PathBuf>,
+}
+
+fn walk(root: &Path, guard: &Guard, found: &mut Walked) -> Result<()> {
+    if guard.hides(root) {
+        found.hidden.push(root.to_owned());
+        return Ok(());
+    }
     let meta = fs::symlink_metadata(root).map_err(|source| Error::Io {
         path: root.into(),
         source,
@@ -291,14 +320,21 @@ fn walk(root: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
                 path: entry.path(),
                 source,
             })?;
-            if ty.is_dir() {
+            if !ty.is_dir() && !ty.is_file() {
+                continue;
+            }
+            if guard.hides(&entry.path()) {
+                found.hidden.push(entry.path());
+            } else if ty.is_dir() {
+                found.folders.push(entry.path());
                 directories.push(entry.path());
-            } else if ty.is_file() {
-                files.push(entry.path());
+            } else {
+                found.files.push(entry.path());
             }
         }
     }
-    files.sort();
+    found.files.sort();
+    found.folders.sort();
     Ok(())
 }
 
@@ -358,7 +394,7 @@ fn archived_transcript(path: &Path, previous: &DiscoveryCache) -> bool {
     unchanged || matches!(archive_kind(path), Ok(ArchiveKind::Agent(Agent::Cursor)))
 }
 
-fn parent(path: &Path) -> Option<String> {
+pub(crate) fn parent(path: &Path) -> Option<String> {
     (path.parent()?.file_name()? == "subagents")
         .then(|| {
             path.parent()?

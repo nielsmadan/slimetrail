@@ -5,23 +5,29 @@ mod live;
 mod lock;
 mod refresh;
 mod schema;
+mod scrub;
 #[doc(hidden)]
 pub mod search_refresh;
 mod store;
 mod tail;
 
+pub(crate) use exact::not_found;
 pub(crate) use live::Live;
 pub use schema::{DATABASE, VERSION};
+pub(crate) use scrub::forget;
 pub use store::Document;
 pub(crate) use store::{CandidateTerms, Prefilter};
 pub(crate) use tail::tail;
 
 use crate::{
     Agent, Context, Coverage, Diagnostic, Envelope, IndexStats, Observer, RefreshEvent,
-    RefreshMode, RefreshOptions, Result, sources::Source,
+    RefreshMode, RefreshOptions, Result,
+    exclude::{self, Guard},
+    sources::Source,
 };
 use rusqlite::Connection;
 use std::{
+    cell::Cell,
     collections::BTreeSet,
     fs::File,
     time::{Duration, Instant},
@@ -33,6 +39,7 @@ struct Writer {
     stored: Option<Coverage>,
     pending: Option<Coverage>,
     locked: bool,
+    cleared: scrub::Cleared,
     _lock: File,
 }
 
@@ -53,6 +60,8 @@ pub struct IndexSession {
     staging: lock::Staging,
     refreshed: BTreeSet<Agent>,
     stale: BTreeSet<Agent>,
+    guard: Guard,
+    excluded: Cell<bool>,
     _lease: lock::Lease,
 }
 
@@ -76,6 +85,18 @@ impl IndexSession {
     }
 
     pub fn open_with_timeout(ctx: &Context, timeout: Duration) -> Result<Self> {
+        Self::open_within(ctx, timeout, None)
+    }
+
+    pub(crate) fn open_observed(ctx: &Context, observer: Option<&dyn Observer>) -> Result<Self> {
+        Self::open_within(ctx, RefreshOptions::QUERY.wait, observer)
+    }
+
+    fn open_within(
+        ctx: &Context,
+        timeout: Duration,
+        observer: Option<&dyn Observer>,
+    ) -> Result<Self> {
         let (namespace, roots) = lock::namespace(ctx)?;
         let directory = lock::validate(ctx)?;
         schema::preflight(&directory)?;
@@ -83,6 +104,7 @@ impl IndexSession {
         if std::fs::symlink_metadata(&staging).is_ok() {
             lock::directory(&staging)?;
         }
+        scrub::ensure(ctx, &directory, timeout, observer)?;
         let lease = lock::Lease::acquire(&directory, timeout, || {
             schema::prune(&directory)?;
             lock::cleanup(&staging)
@@ -108,11 +130,14 @@ impl IndexSession {
         }
         context.roots = serde_json::from_value(reader_roots)?;
         context.index_dir = directory;
+        let guard = Guard::of(&context);
         Ok(Self {
             connection,
             namespace,
             roots,
             context,
+            guard,
+            excluded: Cell::new(false),
             staging: owned,
             refreshed: BTreeSet::new(),
             stale: BTreeSet::new(),
@@ -137,7 +162,23 @@ impl IndexSession {
         agents: &BTreeSet<Agent>,
         options: &RefreshOptions<'_>,
     ) -> Result<Envelope<IndexStats>> {
-        Ok(self.refresh_gated(agents, options)?.status)
+        let status = self.refresh_gated(agents, options)?.status;
+        Ok(self.noting_exclusions(status))
+    }
+
+    pub(crate) const fn left_out(&self) -> bool {
+        self.excluded.get()
+    }
+
+    fn note_excluded(&self, excluded: bool) {
+        self.excluded.set(self.excluded.get() || excluded);
+    }
+
+    pub(crate) fn noting_exclusions<T>(&self, mut envelope: Envelope<T>) -> Envelope<T> {
+        if self.excluded.get() {
+            envelope.diagnostics.push(exclude::note());
+        }
+        envelope
     }
 
     pub(crate) fn refresh_gated(
@@ -211,7 +252,12 @@ impl IndexSession {
             return Ok(Refreshed::available(skipped(vec![busy], started)));
         };
         writer.persist_coverage()?;
-        let published = store::published(&writer.connection, &self.namespace, agents, since)?;
+        // A run published by another process may not have had the same exclusions.
+        let published = if self.context.exclusions.is_empty() {
+            store::published(&writer.connection, &self.namespace, agents, since)?
+        } else {
+            None
+        };
         let result = if let Some(diagnostics) = published {
             for &agent in agents {
                 self.mark_refreshed(agent);
@@ -251,12 +297,14 @@ impl IndexSession {
             return Ok(None);
         };
         let effective = schema::effective_coverage(&connection, self.context.coverage)?;
+        let cleared = scrub::Cleared::open(&self.context, &connection)?;
         Ok(Some(Writer {
             connection,
             coverage: effective.coverage,
             stored: effective.stored,
             pending: effective.pending,
             locked: effective.locked,
+            cleared,
             _lock: lock,
         }))
     }

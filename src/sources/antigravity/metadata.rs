@@ -1,7 +1,7 @@
-use super::valid_id;
 use crate::{
     Agent, Diagnostic, Error, PrivateSnapshot, Result, Timestamp,
-    sources::{jsonl::records, sqlite, value::diagnostic},
+    exclude::Guard,
+    sources::{jsonl::records, sqlite, valid_id, value::diagnostic},
 };
 use rusqlite::{Connection, Row};
 use serde::Serialize;
@@ -52,6 +52,7 @@ pub(super) struct Catalog {
     cache: BTreeMap<String, BTreeSet<PathBuf>>,
     pub diagnostics: Vec<Diagnostic>,
     pub advisories: Vec<Diagnostic>,
+    pub excluded: bool,
 }
 
 fn bad_metadata() -> Error {
@@ -164,17 +165,30 @@ fn summary(row: &Row<'_>, id: &str) -> Summary {
     }
 }
 
-const fn where_id(wanted: Option<&str>) -> &'static str {
-    if wanted.is_some() {
-        " WHERE conversation_id=?"
-    } else {
-        ""
+#[derive(Clone, Copy)]
+struct Rows<'a> {
+    hidden: &'a str,
+    wanted: Option<&'a str>,
+}
+
+impl Rows<'_> {
+    fn filter(self) -> String {
+        let unlisted = sqlite::unlisted("conversation_id");
+        if self.wanted.is_some() {
+            format!("{unlisted} AND conversation_id=?2")
+        } else {
+            unlisted
+        }
+    }
+
+    fn values(&self) -> impl rusqlite::Params {
+        rusqlite::params_from_iter(std::iter::once(self.hidden).chain(self.wanted))
     }
 }
 
 fn summaries(
     connection: &Connection,
-    wanted: Option<&str>,
+    selected: Rows<'_>,
     malformed: &mut bool,
 ) -> Result<BTreeMap<String, Summary>> {
     if !sqlite::table_exists(connection, "conversation_summaries")? {
@@ -187,16 +201,16 @@ fn summaries(
         "Antigravity conversation summary",
     )?;
     let sql = format!(
-        "SELECT conversation_id, {}, {}, {}, {}, {} FROM conversation_summaries{}",
+        "SELECT conversation_id, {}, {}, {}, {}, {} FROM conversation_summaries WHERE {}",
         sqlite::optional(&columns, "title"),
         sqlite::optional(&columns, "step_count"),
         sqlite::optional(&columns, "workspace_uris"),
         sqlite::optional(&columns, "parent_conversation_id"),
         sqlite::optional(&columns, "last_modified_time"),
-        where_id(wanted)
+        selected.filter()
     );
     let mut statement = connection.prepare(&sql)?;
-    let mut rows = statement.query(rusqlite::params_from_iter(wanted))?;
+    let mut rows = statement.query(selected.values())?;
     let mut summaries = BTreeMap::new();
     while let Some(row) = rows.next()? {
         let id: String = field(row.get(0), malformed);
@@ -212,16 +226,16 @@ fn summaries(
 
 fn supplement(
     connection: &Connection,
-    wanted: Option<&str>,
+    selected: Rows<'_>,
     summaries: &mut BTreeMap<String, Summary>,
     malformed: &mut bool,
 ) -> Result<()> {
     if sqlite::table_exists(connection, "conversation_parents")? {
         let mut statement = connection.prepare(&format!(
-            "SELECT conversation_id,parent_id FROM conversation_parents{}",
-            where_id(wanted)
+            "SELECT conversation_id,parent_id FROM conversation_parents WHERE {}",
+            selected.filter()
         ))?;
-        let mut rows = statement.query(rusqlite::params_from_iter(wanted))?;
+        let mut rows = statement.query(selected.values())?;
         while let Some(row) = rows.next()? {
             let id: String = field(row.get(0), malformed);
             if let Some(info) = summaries.get_mut(&id) {
@@ -238,19 +252,15 @@ fn supplement(
     if sqlite::table_exists(connection, "conversations_fts")? {
         let columns = sqlite::columns(connection, "conversations_fts")?;
         if columns.contains("conversation_id") && columns.contains("chunk_index") {
-            let suffix = if wanted.is_some() {
-                " AND conversation_id=?"
-            } else {
-                ""
-            };
             let sql = format!(
-                "SELECT conversation_id, {}, {}, {} FROM conversations_fts WHERE chunk_index=-1{suffix} ORDER BY rowid DESC",
+                "SELECT conversation_id, {}, {}, {} FROM conversations_fts WHERE chunk_index=-1 AND {} ORDER BY rowid DESC",
                 sqlite::optional(&columns, "archived"),
                 sqlite::optional(&columns, "title"),
-                sqlite::optional(&columns, "workspace")
+                sqlite::optional(&columns, "workspace"),
+                selected.filter()
             );
             let mut statement = connection.prepare(&sql)?;
-            let mut rows = statement.query(rusqlite::params_from_iter(wanted))?;
+            let mut rows = statement.query(selected.values())?;
             let mut seen = BTreeMap::new();
             while let Some(row) = rows.next()? {
                 let id: String = field(row.get(0), malformed);
@@ -281,22 +291,26 @@ fn supplement(
 
 fn load_summaries(
     connection: &Connection,
-    wanted: Option<&str>,
+    selected: Rows<'_>,
 ) -> Result<(BTreeMap<String, Summary>, bool, bool)> {
     let mut malformed = false;
     let mut supplemental = false;
-    let mut rows = summaries(connection, wanted, &mut malformed)?;
-    if supplement(connection, wanted, &mut rows, &mut supplemental).is_err() {
+    let mut rows = summaries(connection, selected, &mut malformed)?;
+    if supplement(connection, selected, &mut rows, &mut supplemental).is_err() {
         supplemental = true;
     }
-    if let Some(id) = wanted {
+    if let Some(id) = selected.wanted {
         let mut parent = rows.get(id).and_then(|row| row.parent.clone());
         while let Some(id) = parent.filter(|id| !rows.contains_key(id)) {
-            let Ok(mut next) = summaries(connection, Some(&id), &mut malformed) else {
+            let ancestor = Rows {
+                wanted: Some(&id),
+                ..selected
+            };
+            let Ok(mut next) = summaries(connection, ancestor, &mut malformed) else {
                 malformed = true;
                 break;
             };
-            if supplement(connection, Some(&id), &mut next, &mut supplemental).is_err() {
+            if supplement(connection, ancestor, &mut next, &mut supplemental).is_err() {
                 supplemental = true;
             }
             parent = next.get(&id).and_then(|row| row.parent.clone());
@@ -349,13 +363,28 @@ impl Catalog {
         root: &Path,
         snapshot: Option<&PrivateSnapshot>,
         wanted: Option<&str>,
+        guard: &Guard,
         now: Timestamp,
     ) -> Self {
         let mut catalog = Self::default();
         if let Some(snapshot) = snapshot {
-            if let Ok((summaries, malformed, supplemental)) =
-                sqlite::open(snapshot).and_then(|connection| load_summaries(&connection, wanted))
-            {
+            let hidden = guard.ids(Agent::Antigravity);
+            let selected = Rows {
+                hidden: &hidden,
+                wanted,
+            };
+            let loaded = sqlite::open(snapshot).and_then(|connection| {
+                let loaded = load_summaries(&connection, selected)?;
+                let excluded = sqlite::lists_rows(
+                    &connection,
+                    "conversation_summaries",
+                    "conversation_id",
+                    &hidden,
+                )?;
+                Ok((loaded, excluded))
+            });
+            if let Ok(((summaries, malformed, supplemental), excluded)) = loaded {
+                catalog.excluded = excluded;
                 catalog.summaries = summaries;
                 if malformed {
                     catalog.summary_error(root);
@@ -378,8 +407,8 @@ impl Catalog {
                 .get(id)
                 .is_none_or(|summary| summary.cwd.is_none())
         }) {
-            catalog.read_history(root, now);
-            catalog.read_cache(root);
+            catalog.read_history(root, guard, now);
+            catalog.read_cache(root, guard);
         }
         catalog
     }
@@ -393,8 +422,11 @@ impl Catalog {
         ));
     }
 
-    fn read_history(&mut self, root: &Path, now: Timestamp) {
+    fn read_history(&mut self, root: &Path, guard: &Guard, now: Timestamp) {
         let path = root.join("history.jsonl");
+        if guard.hides(&path) {
+            return;
+        }
         if fs::symlink_metadata(&path)
             .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
         {
@@ -414,7 +446,8 @@ impl Catalog {
             if let (Some(id), Some(workspace)) = (
                 record["conversationId"].as_str(),
                 record["workspace"].as_str(),
-            ) {
+            ) && !guard.lists_id(Agent::Antigravity, id)
+            {
                 malformed |= add_workspace(&mut self.history, id, workspace).is_err();
             }
             Ok(true)
@@ -437,9 +470,12 @@ impl Catalog {
         }
     }
 
-    fn read_cache(&mut self, root: &Path) {
+    fn read_cache(&mut self, root: &Path, guard: &Guard) {
         let directory = root.join("cache");
         let path = directory.join("last_conversations.json");
+        if guard.hides(&path) {
+            return;
+        }
         let read = match fs::symlink_metadata(&directory) {
             Ok(metadata) if metadata.is_dir() => optional_file(&path),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -454,7 +490,10 @@ impl Catalog {
         }) {
             Ok(Some(entries)) => {
                 let mut malformed = false;
-                for (workspace, id) in entries {
+                for (workspace, id) in entries
+                    .into_iter()
+                    .filter(|(_, id)| !guard.lists_id(Agent::Antigravity, id))
+                {
                     malformed |= add_workspace(&mut self.cache, &id, &workspace).is_err();
                 }
                 if malformed {
@@ -669,4 +708,30 @@ fn parse_annotation(mut text: &str) -> Result<Annotation> {
         return Err(bad_metadata());
     }
     Ok(annotation)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Exclusions, testing::context};
+
+    #[test]
+    fn the_summary_row_of_a_listed_conversation_is_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("conversation_summaries.db");
+        Connection::open(&database)
+            .unwrap()
+            .execute_batch(
+                r#"CREATE TABLE conversation_summaries(conversation_id TEXT, workspace_uris TEXT, parent_conversation_id TEXT);
+                INSERT INTO conversation_summaries VALUES('held','["file:///fixture/project"]',NULL),('open',NULL,'held');"#,
+            )
+            .unwrap();
+        let (snapshot, _) = sqlite::snapshot(&database).unwrap();
+        let ctx = context(dir.path());
+        let list = br#"{"version": 1, "sessions": ["antigravity:held"], "paths": []}"#;
+        let guard = Guard::new(&Exclusions::parse(list).unwrap(), &ctx.roots, &ctx.cwd);
+        let catalog = Catalog::load(dir.path(), Some(&snapshot), None, &guard, 0);
+        assert_eq!(catalog.ids().collect::<Vec<_>>(), ["open"]);
+        assert!(catalog.excluded);
+    }
 }

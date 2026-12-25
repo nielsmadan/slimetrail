@@ -25,6 +25,10 @@ reread on every refresh until it is readable.
 timestamp from metadata, and `store.db` changes constantly. The live transcript is still checked for
 changes during a parse even though the database is snapshotted.
 
+**Exclusion list.** A session is left out when its transcript, its own or its parent's chat directory
+or `meta.json`, or its `store.db` (or a sidecar of it) is listed. An archived
+transcript goes by the chat directory named after it.
+
 **Timeline.** Child sessions with parent provenance or under a `subagents` path are excluded from
 timeline spans, matching the check-agent-logs reference.
 

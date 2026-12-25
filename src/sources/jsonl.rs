@@ -6,7 +6,7 @@ use super::{under_subagents, value::tool_text};
 use crate::{
     Agent, CachedSource, Context, Diagnostic, Discovery, DiscoveryCache, Entry, Error, Kind,
     ParsedSession, RawSession, Result, Searchable, Session, SessionKey, SourceState, Timestamp,
-    TitleOrigin,
+    TitleOrigin, exclude::Guard,
 };
 use scan::{appendable, leading, recent, scan_file};
 use serde_json::Value;
@@ -16,6 +16,7 @@ use std::{
     io::BufReader,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
+    rc::Rc,
 };
 use titles::Names;
 
@@ -37,7 +38,15 @@ pub struct FileReader {
     archives: Vec<PathBuf>,
     shared: Option<PathBuf>,
     names: Option<Names>,
+    guard: Rc<Guard>,
     now_ms: Timestamp,
+}
+
+#[derive(Default)]
+struct Inventory {
+    files: Vec<PathBuf>,
+    diagnostics: Vec<Diagnostic>,
+    excluded: bool,
 }
 
 struct Dependencies<'a> {
@@ -79,7 +88,11 @@ fn readable(path: PathBuf) -> PathBuf {
     }
 }
 
-fn walk(root: &Path, files: &mut Vec<PathBuf>, zst: bool) -> Result<()> {
+fn walk(root: &Path, guard: &Guard, zst: bool, found: &mut Inventory) -> Result<()> {
+    if guard.hides(root) {
+        found.excluded = true;
+        return Ok(());
+    }
     let metadata = fs::symlink_metadata(root).map_err(|e| io(root, e))?;
     if metadata.file_type().is_symlink() {
         return Err(Error::InvalidArgument("source root is a symlink".into()));
@@ -89,13 +102,18 @@ fn walk(root: &Path, files: &mut Vec<PathBuf>, zst: bool) -> Result<()> {
         for entry in fs::read_dir(&directory).map_err(|e| io(&directory, e))? {
             let entry = entry.map_err(|e| io(&directory, e))?;
             let ty = entry.file_type().map_err(|e| io(&entry.path(), e))?;
-            if ty.is_dir() {
-                directories.push(entry.path());
-            } else if ty.is_file()
+            let transcript = ty.is_file()
                 && (entry.path().extension().is_some_and(|x| x == "jsonl")
-                    || (zst && compressed(&entry.path())))
-            {
-                files.push(entry.path());
+                    || (zst && compressed(&entry.path())));
+            if !ty.is_dir() && !transcript {
+                continue;
+            }
+            if guard.hides(&entry.path()) {
+                found.excluded = true;
+            } else if transcript {
+                found.files.push(entry.path());
+            } else {
+                directories.push(entry.path());
             }
         }
     }
@@ -292,12 +310,21 @@ impl FileReader {
             _ => Vec::new(),
         };
         archives.extend(shared.iter().cloned());
+        let guard = Rc::new(Guard::of(ctx));
         Self {
             agent,
             archives,
             shared,
-            names: (agent == Agent::Codex)
-                .then(|| Names::new(ctx.roots.codex_session_index.clone(), ctx.now_ms)),
+            names: (agent == Agent::Codex && !guard.hides(&ctx.roots.codex_session_index)).then(
+                || {
+                    Names::new(
+                        ctx.roots.codex_session_index.clone(),
+                        ctx.now_ms,
+                        Rc::clone(&guard),
+                    )
+                },
+            ),
+            guard,
             now_ms: ctx.now_ms,
         }
     }
@@ -312,28 +339,35 @@ impl FileReader {
             .any(|archive| path.starts_with(archive))
     }
 
-    fn enumerate(&self, root: &Path) -> (Vec<PathBuf>, Vec<Diagnostic>) {
+    fn enumerate(&self, root: &Path) -> Inventory {
         let zst = self.agent == Agent::Codex;
-        let mut files = Vec::new();
-        let mut diagnostics = Vec::new();
-        if walk(root, &mut files, zst).is_err() {
-            diagnostics
+        let mut found = Inventory {
+            excluded: self.agent == Agent::Codex && self.names.is_none(),
+            ..Inventory::default()
+        };
+        if walk(root, &self.guard, zst, &mut found).is_err() {
+            found
+                .diagnostics
                 .push(self.unavailable(root, "Required session store could not be enumerated"));
         }
         for archive in &self.archives {
             let failed = match fs::symlink_metadata(archive) {
-                Ok(metadata) if metadata.is_dir() => walk(archive, &mut files, zst).is_err(),
+                Ok(metadata) if metadata.is_dir() => {
+                    walk(archive, &self.guard, zst, &mut found).is_err()
+                }
                 Ok(_) => true,
                 Err(e) => e.kind() != std::io::ErrorKind::NotFound,
             };
             if failed {
-                diagnostics.push(self.unavailable(archive, "Archive could not be enumerated"));
+                found
+                    .diagnostics
+                    .push(self.unavailable(archive, "Archive could not be enumerated"));
             }
         }
-        let mut files: Vec<_> = files.into_iter().map(readable).collect();
-        files.sort();
-        files.dedup();
-        (files, diagnostics)
+        found.files = found.files.into_iter().map(readable).collect();
+        found.files.sort();
+        found.files.dedup();
+        found
     }
 
     fn admitted(&self, path: &Path) -> std::result::Result<bool, Diagnostic> {
@@ -411,14 +445,14 @@ impl FileReader {
     }
 
     pub fn discover(&self, ctx: &Context, previous: &DiscoveryCache) -> Result<Discovery> {
-        let (files, diagnostics) = self.enumerate(self.root(ctx)?);
-        Ok(self.discover_in(files, diagnostics, previous))
+        Ok(self.discover_in(self.enumerate(self.root(ctx)?), previous))
     }
 
     pub fn locate(&self, ctx: &Context, key: &SessionKey) -> Result<Discovery> {
         let previous = DiscoveryCache::default();
-        let (files, diagnostics) = self.enumerate(self.root(ctx)?);
-        let named = files
+        let all = self.enumerate(self.root(ctx)?);
+        let named = all
+            .files
             .iter()
             .filter(|path| {
                 path.file_name()
@@ -427,12 +461,17 @@ impl FileReader {
             .cloned()
             .collect::<Vec<_>>();
         if !named.is_empty() {
-            let found = self.discover_in(named, diagnostics.clone(), &previous);
+            let named = Inventory {
+                files: named,
+                diagnostics: all.diagnostics.clone(),
+                ..all
+            };
+            let found = self.discover_in(named, &previous);
             if found.sessions.iter().any(|raw| raw.key == *key) {
                 return Ok(found);
             }
         }
-        Ok(self.discover_in(files, diagnostics, &previous))
+        Ok(self.discover_in(all, &previous))
     }
 
     fn root<'a>(&self, ctx: &'a Context) -> Result<&'a Path> {
@@ -445,16 +484,21 @@ impl FileReader {
         }
     }
 
-    fn discover_in(
-        &self,
-        files: Vec<PathBuf>,
-        mut diagnostics: Vec<Diagnostic>,
-        previous: &DiscoveryCache,
-    ) -> Discovery {
+    fn discover_in(&self, found: Inventory, previous: &DiscoveryCache) -> Discovery {
+        let Inventory {
+            files,
+            mut diagnostics,
+            mut excluded,
+        } = found;
         let marks = self.names.as_ref().map(Names::marks);
         let mut chosen: BTreeMap<String, Candidate> = BTreeMap::new();
         for path in files {
+            if self.companion_hidden(&path) {
+                excluded = true;
+                continue;
+            }
             match self.candidate(&path, marks.as_ref(), previous) {
+                Ok(Some(candidate)) if self.guard.lists(&candidate.raw.key) => excluded = true,
                 Ok(Some(candidate)) => {
                     if chosen
                         .get(&candidate.raw.key.id)
@@ -480,7 +524,12 @@ impl FileReader {
             diagnostics,
             advisories: marks.map(|marks| marks.advisories).unwrap_or_default(),
             complete_agents,
+            excluded,
         }
+    }
+
+    fn companion_hidden(&self, path: &Path) -> bool {
+        self.agent == Agent::Droid && self.guard.hides(&path.with_extension("settings.json"))
     }
 
     fn others(&self, raw: &RawSession) -> Result<String> {

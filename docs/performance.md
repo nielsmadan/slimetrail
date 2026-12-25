@@ -91,6 +91,13 @@ removed sessions goes back to the filesystem. Check disk capacity before indexin
 Deleting a stopped index recovers the space and requires a cold rebuild. [2026-11-24 real per-agent
 measurements](tests/search-performance/runs/2026-11-24-per-agent-real.md)
 
+## Clearing excluded sessions
+
+[Clearing listed sessions](user/excluding.md#remove-text-that-is-already-indexed) merges the index's
+postings and copies the whole file: every time for `forget`, and once after entries are added for
+other commands. The time depends on the size of the index,
+not on the number of sessions listed.
+
 ## Build estimates
 
 Before a synchronous query refreshes, it estimates each selected agent's pending work, and a size

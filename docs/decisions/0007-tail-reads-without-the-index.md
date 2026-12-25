@@ -36,3 +36,5 @@ Rejected alternatives:
 
 - `tail` cost grows with the session's size, not with the number of entries asked for.
 - Narrows 0004 for single-session reads only; queries across sessions keep the index.
+- Narrowed by [0008](0008-scrub-excluded-sessions-by-rewriting-the-index.md): with an exclusion list,
+  `tail` clears an existing index first.

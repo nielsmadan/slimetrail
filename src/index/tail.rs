@@ -1,10 +1,10 @@
 use super::{
-    exact::{envelope, parse_verified, select},
-    lock, refresh,
+    exact::{found, missing, parse_verified, select},
+    lock, refresh, scrub,
 };
 use crate::{
-    Context, Diagnostic, Entry, Envelope, Error, RawSession, Result, SessionKey, TailOptions,
-    TailResult,
+    Context, Diagnostic, Entry, Envelope, Error, RawSession, RefreshOptions, Result, SessionKey,
+    TailOptions, TailResult,
     sources::{Source, reads_databases, source_at},
 };
 use std::collections::VecDeque;
@@ -14,6 +14,8 @@ pub(crate) fn tail(
     key: &SessionKey,
     options: &TailOptions,
 ) -> Result<Envelope<TailResult>> {
+    scrub::ensure_existing(ctx, RefreshOptions::QUERY.wait)?;
+    ctx.exclusions.check(key)?;
     let staging = reads_databases(key.agent)
         .then(|| snapshot_staging(ctx))
         .transpose()?;
@@ -44,18 +46,18 @@ fn read(
     key: &SessionKey,
     options: &TailOptions,
 ) -> Result<Envelope<TailResult>> {
-    let found = select(reader.locate(ctx, key), key, None);
-    let Some(raw) = found.raw else {
-        return envelope(None, found.diagnostics);
+    let first = select(reader.locate(ctx, key), key, None);
+    let Some(raw) = first.raw else {
+        return missing(first.diagnostics, first.excluded);
     };
     if let Some(read) = last_entries(reader, &raw, options) {
-        return finish(read, found.diagnostics);
+        return Ok(finish(read, first.diagnostics));
     }
     let retry = select(reader.locate(ctx, key), key, None);
     let mut diagnostics = retry.diagnostics;
     let source = match retry.raw {
         Some(raw) => match last_entries(reader, &raw, options) {
-            Some(read) => return finish(read, diagnostics),
+            Some(read) => return Ok(finish(read, diagnostics)),
             None => raw.source,
         },
         None => raw.source,
@@ -66,7 +68,7 @@ fn read(
         "source_unavailable",
         "Source could not be parsed consistently",
     ));
-    envelope(None, diagnostics)
+    missing(diagnostics, first.excluded || retry.excluded)
 }
 
 struct LastEntries {
@@ -74,9 +76,9 @@ struct LastEntries {
     diagnostics: Vec<Diagnostic>,
 }
 
-fn finish(read: LastEntries, mut diagnostics: Vec<Diagnostic>) -> Result<Envelope<TailResult>> {
+fn finish(read: LastEntries, mut diagnostics: Vec<Diagnostic>) -> Envelope<TailResult> {
     refresh::extend_diagnostics(&mut diagnostics, read.diagnostics);
-    envelope(Some(read.result), diagnostics)
+    found(read.result, diagnostics)
 }
 
 fn last_entries(

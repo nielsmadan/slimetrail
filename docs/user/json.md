@@ -68,7 +68,9 @@ When nothing selected has data to answer from, `data` is the command's empty sha
 
 JSON output never prompts. `slimetrail index` is never limited; it waits up to an hour for another
 refresh, and that wait timing out is a fatal exit 2. Opening an index also fails with exit 2 if it
-cannot take the shared lifecycle lock within 5 s.
+cannot take the shared lifecycle lock within 5 s, or cannot get the index to itself within 5 s to
+[clear excluded sessions](excluding.md#remove-text-that-is-already-indexed); `forget` waits up to
+60 s.
 
 For an exact `read`, `entries` or `tail` ref that does not exist, a complete inventory produces a
 fatal not-found error. If the inventory is partial, `read` returns `data: null`, and `entries` and
@@ -91,6 +93,7 @@ incomplete result. All have `agent: null` and `source: null`.
 | `coverage_excluded` | A search on a compact index whose explicit `--kind` includes `meta` or `tool`. Says which requested kind is limited. Replaces `search_coverage`. |
 | `coverage_mismatch` | The configured coverage (compact when unset) differs from the index's. Asks you to run `slimetrail index`; queries never rebuild for it. |
 | `siblings_scope` | An empty `search`, `sessions` or `timeline` result in `siblings` scope without `--app` or `--session`. Names the parent directory and suggests `--scope all`. `sessions` and `timeline` omit it when their index may be missing sessions. |
+| `sessions_excluded` | Sessions or files on the [exclusion list](excluding.md) were left out. |
 | `coverage_rebuild_pending` | On search only: the stores were scanned directly because a coverage rebuild is unfinished. |
 
 Coverage defaults to `compact`. slimetrail 0.1.0 searched all entry text, so the same search can now
@@ -128,6 +131,7 @@ Source freshness, which drives `--days`, is not a session field and differs from
 | `tail` | `{entries: [Entry], session: Session\|null}`; the last entries, oldest first, written once the read finishes |
 | `timeline` | `{sessions: [TimelineSession], daily_active_minutes: {"YYYY-MM-DD": number}}` |
 | `index` | `{discovered, reused, reparsed, removed, failed, elapsed_ms}`; `elapsed_ms` includes any coverage rebuild |
+| `forget` | `{removed, indexes_removed}`; the numbers of sessions deleted from the index and of deleted index files of other versions |
 
 **Search.** JSON search is written once the search finishes. `sort` echoes `--sort` and is `score`
 when none is passed. A `SearchHit` adds `score`, `matches`, `by_kind` (occurrence counts per kind,
