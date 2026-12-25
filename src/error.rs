@@ -5,6 +5,14 @@ use std::path::PathBuf;
 pub enum Error {
     #[error("index is busy: lock deadline exceeded")]
     IndexBusy,
+    #[error(
+        "excluded sessions could not be removed from the index because another slimetrail process is using it"
+    )]
+    ExclusionsBusy,
+    #[error(
+        "text of deleted sessions could not be removed from the index; delete the index directory and run `slimetrail index`"
+    )]
+    ExclusionsRemain,
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
     #[error("I/O failure at {path}: {source}")]

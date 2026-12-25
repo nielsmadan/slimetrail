@@ -41,6 +41,9 @@ Preserve these invariants:
   0005](docs/decisions/0005-never-open-agent-databases-through-sqlite.md)).
 - Never return a silently incomplete exit-0 result: lost coverage sets `incomplete` and exit 1 ([ADR
   0004](docs/decisions/0004-never-silently-miss-a-session.md)).
+- Never open a file on the exclusion list, and never read an excluded session's rows. Every reader
+  asks `exclude::Guard` first and sets `Discovery::excluded` ([ADR
+  0008](docs/decisions/0008-scrub-excluded-sessions-by-rewriting-the-index.md)).
 - Keep the index private (0700 directory, 0600 files) and disposable. Parser, schema or folded-text
   changes that alter stored data need an index version bump.
 - The library writes nothing to stderr; the CLI renders `RefreshEvent`s. Stdout carries only

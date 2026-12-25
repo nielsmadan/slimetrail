@@ -1,8 +1,8 @@
 use crate::{
-    Agent, Archived, Context, Diagnostic, Entry, Envelope, Error, Filter, IndexStats, ReadOptions,
-    ReadPage, RefreshOptions, Result, Scope, SearchHit, SearchHitWithSnippets, SearchOptions,
-    SearchResult, SearchResultWithSnippets, Session, SessionKey, TailOptions, TailResult,
-    TimelineOptions, TimelineResult,
+    Agent, Archived, Context, Diagnostic, Entry, Envelope, Error, Filter, ForgetOptions,
+    ForgetStats, IndexStats, ReadOptions, ReadPage, RefreshOptions, Result, Scope, SearchHit,
+    SearchHitWithSnippets, SearchOptions, SearchResult, SearchResultWithSnippets, Session,
+    SessionKey, TailOptions, TailResult, TimelineOptions, TimelineResult,
     index::{
         COVERAGE_REBUILD_PENDING, IndexSession, REFRESH_IN_PROGRESS, Refreshed,
         estimate::INDEX_REQUIRED,
@@ -24,7 +24,16 @@ pub fn refresh(
     agents: &BTreeSet<Agent>,
     options: &RefreshOptions<'_>,
 ) -> Result<Envelope<IndexStats>> {
-    IndexSession::open(ctx)?.refresh(&selected(agents), options)
+    IndexSession::open_observed(ctx, options.observer)?.refresh(&selected(agents), options)
+}
+
+pub fn forget(ctx: &Context, options: &ForgetOptions<'_>) -> Result<Envelope<ForgetStats>> {
+    Ok(Envelope {
+        version: 1,
+        incomplete: false,
+        diagnostics: Vec::new(),
+        data: Some(crate::index::forget(ctx, options)?),
+    })
 }
 
 pub fn sessions(
@@ -34,7 +43,8 @@ pub fn sessions(
 ) -> Result<Envelope<Vec<Session>>> {
     let (index, refreshed) = prepared(ctx, &filter.agents, refresh)?;
     if !refreshed.available {
-        return Ok(with_data(refreshed.status, Some(Vec::new())));
+        let empty = with_data(refreshed.status, Some(Vec::new()));
+        return Ok(index.noting_exclusions(empty));
     }
     let status = refreshed.status;
     let mut sessions = Vec::new();
@@ -47,7 +57,7 @@ pub fn sessions(
     let hint = siblings_hint(ctx, filter, &status.diagnostics, sessions.is_empty());
     let mut envelope = with_data(status, Some(sessions));
     envelope.diagnostics.extend(hint);
-    Ok(envelope)
+    Ok(index.noting_exclusions(envelope))
 }
 
 pub fn entries(
@@ -67,18 +77,26 @@ fn entries_in(
     emit: &mut dyn FnMut(Entry) -> Result<()>,
 ) -> Result<Envelope<Session>> {
     if refresh.mode == crate::RefreshMode::Query {
-        return IndexSession::open(ctx)?.exact_entries(key, bounds, emit);
+        return IndexSession::open_observed(ctx, refresh.observer)?
+            .exact_entries(key, bounds, emit);
     }
     let (index, refreshed) = prepared(ctx, &BTreeSet::from([key.agent]), refresh)?;
+    ctx.exclusions.check(key)?;
     if !refreshed.available {
-        return Ok(with_data(refreshed.status, None));
+        return Ok(index.noting_exclusions(with_data(refreshed.status, None)));
     }
     let status = refreshed.status;
     let session = lookup(&index, key, status.incomplete)?;
     if session.is_some() {
         index.visit_entries_in(key, bounds, emit)?;
     }
-    Ok(with_data(status, session))
+    let found = session.is_some();
+    let envelope = with_data(status, session);
+    Ok(if found {
+        index.noting_unmatched(envelope)
+    } else {
+        index.noting_exclusions(envelope)
+    })
 }
 
 pub fn tail(
@@ -129,7 +147,7 @@ fn search_result<Snippet: From<SearchSnippet>>(
     emit: &mut crate::search::Emit<'_, Snippet>,
 ) -> Result<Envelope<SearchResultWithSnippets<Snippet>>> {
     let pattern = crate::search::pattern(options)?;
-    let mut index = IndexSession::open(ctx)?;
+    let mut index = IndexSession::open_observed(ctx, refresh.observer)?;
     let crate::search::SearchOutcome {
         result,
         diagnostics,
@@ -161,6 +179,7 @@ fn search_result<Snippet: From<SearchSnippet>>(
         &options.filter.kinds,
     ));
     envelope.diagnostics.extend(hint);
+    let envelope = index.noting_exclusions(envelope);
     index.finish_search(&dirty_agents, refresh.observer);
     Ok(envelope)
 }
@@ -236,7 +255,7 @@ pub fn timeline(
             sessions: Vec::new(),
             daily_active_ms: BTreeMap::new(),
         };
-        return Ok(with_data(refreshed.status, Some(empty)));
+        return Ok(index.noting_exclusions(with_data(refreshed.status, Some(empty))));
     }
     let mut status = refreshed.status;
     let (result, diagnostics) = crate::timeline::run(ctx, &index, options, &zone)?;
@@ -249,7 +268,7 @@ pub fn timeline(
     status.incomplete |= !diagnostics.is_empty();
     status.diagnostics.extend(diagnostics);
     status.diagnostics.extend(hint);
-    Ok(with_data(status, Some(result)))
+    Ok(index.noting_exclusions(with_data(status, Some(result))))
 }
 
 fn prepared(
@@ -257,7 +276,7 @@ fn prepared(
     agents: &BTreeSet<Agent>,
     refresh: &RefreshOptions<'_>,
 ) -> Result<(IndexSession, Refreshed)> {
-    let mut index = IndexSession::open(ctx)?;
+    let mut index = IndexSession::open_observed(ctx, refresh.observer)?;
     let refreshed = index.refresh_gated(&selected(agents), refresh)?;
     if refreshed.available {
         index.pin()?;
@@ -268,7 +287,7 @@ fn prepared(
 fn lookup(index: &IndexSession, key: &SessionKey, incomplete: bool) -> Result<Option<Session>> {
     let session = index.session(key)?;
     if session.is_none() && !incomplete {
-        return Err(Error::InvalidArgument("session not found".into()));
+        return Err(crate::index::not_found(index.left_out()));
     }
     Ok(session)
 }

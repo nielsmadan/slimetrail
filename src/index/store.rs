@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::{ControlFlow, RangeInclusive},
+    path::PathBuf,
     sync::LazyLock,
 };
 
@@ -410,6 +411,42 @@ pub(super) fn remove_unlisted(
     )? as u64)
 }
 
+pub(super) fn delete_source(
+    connection: &Connection,
+    namespace: &str,
+    agent: Agent,
+    source: &str,
+) -> Result<()> {
+    connection.execute(
+        "DELETE FROM sources WHERE namespace=?1 AND agent=?2 AND source=?3",
+        params![namespace, agent.as_str(), source],
+    )?;
+    Ok(())
+}
+
+pub(super) fn retain_diagnostics(
+    connection: &Connection,
+    keep: impl Fn(&str, &Diagnostic) -> Result<bool>,
+) -> Result<()> {
+    let runs = connection
+        .prepare("SELECT namespace,agent,diagnostics FROM refresh_runs")?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+        .collect::<std::result::Result<Vec<(String, String, String)>, _>>()?;
+    for (namespace, agent, stored) in runs {
+        let mut kept = Vec::new();
+        for diagnostic in decode::<Vec<Diagnostic>>(&stored)? {
+            if keep(&namespace, &diagnostic)? {
+                kept.push(diagnostic);
+            }
+        }
+        connection.execute(
+            "UPDATE refresh_runs SET diagnostics=?1 WHERE namespace=?2 AND agent=?3",
+            params![encode(&kept)?, namespace, agent],
+        )?;
+    }
+    Ok(())
+}
+
 pub(super) fn publish_run(
     connection: &Connection,
     namespace: &str,
@@ -445,16 +482,23 @@ pub(super) fn source(
     Ok(())
 }
 
+/// Whether the rows it deleted include those of another file or another session.
 pub(super) fn delete_session(
     connection: &Connection,
     namespace: &str,
     raw: &RawSession,
-) -> Result<()> {
+) -> Result<bool> {
+    let session = params![namespace, raw.key.agent.as_str(), raw.key.id, raw.source];
+    let replaces = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sessions WHERE namespace=?1 AND agent=?2 AND (id=?3)<>(source=?4))",
+        session,
+        |row| row.get(0),
+    )?;
     connection.execute(
         "DELETE FROM sessions WHERE namespace=?1 AND agent=?2 AND (id=?3 OR source=?4)",
-        params![namespace, raw.key.agent.as_str(), raw.key.id, raw.source],
+        session,
     )?;
-    Ok(())
+    Ok(replaces)
 }
 
 #[derive(Clone, Copy)]
@@ -798,12 +842,14 @@ impl IndexSession {
                 "index must be refreshed by this index session before querying".into(),
             ));
         }
-        let sql = format!("SELECT x.metadata FROM sessions x {VISIBLE} ORDER BY x.agent,x.id");
+        let sql = format!(
+            "SELECT x.metadata,s.dependencies FROM sessions x {VISIBLE} ORDER BY x.agent,x.id"
+        );
         let mut statement = self.connection.prepare(&sql)?;
         let mut rows = statement.query([&self.namespace])?;
         while let Some(row) = rows.next()? {
             let session: Session = decode(&row.get::<_, String>(0)?)?;
-            if self.readable(session.key.agent) {
+            if self.readable(session.key.agent) && !self.withholds(&session.key, row, 1)? {
                 emit(session)?;
             }
         }
@@ -812,12 +858,33 @@ impl IndexSession {
 
     pub fn session(&self, key: &SessionKey) -> Result<Option<Session>> {
         self.ready(key.agent)?;
-        let sql = format!("SELECT x.metadata FROM sessions x {VISIBLE} AND x.agent=?2 AND x.id=?3");
+        let sql = format!(
+            "SELECT x.metadata,s.dependencies FROM sessions x {VISIBLE} AND x.agent=?2 AND x.id=?3"
+        );
         let mut statement = self.connection.prepare(&sql)?;
         let mut rows = statement.query((&self.namespace, key.agent.to_string(), &key.id))?;
-        rows.next()?
-            .map(|r| decode(&r.get::<_, String>(0)?))
-            .transpose()
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        if self.withholds(key, row, 1)? {
+            return Ok(None);
+        }
+        decode(&row.get::<_, String>(0)?).map(Some)
+    }
+
+    /// Covers rows another process added without this session's exclusions.
+    fn withholds(&self, key: &SessionKey, row: &Row<'_>, dependencies: usize) -> Result<bool> {
+        if self.context.exclusions.is_empty() {
+            return Ok(false);
+        }
+        let dependencies: Vec<PathBuf> = decode(&row.get::<_, String>(dependencies)?)?;
+        let withheld = self.guard.excludes(key, &dependencies);
+        self.note_excluded(withheld);
+        Ok(withheld)
+    }
+
+    fn unreadable(&self, key: &SessionKey) -> Result<bool> {
+        Ok(!self.context.exclusions.is_empty() && self.session(key)?.is_none())
     }
 
     pub fn visit_entries(
@@ -835,6 +902,9 @@ impl IndexSession {
         emit: &mut dyn FnMut(Entry) -> Result<()>,
     ) -> Result<()> {
         self.ready(key.agent)?;
+        if self.unreadable(key)? {
+            return Ok(());
+        }
         let (predicate, sqlite_bounds) = if let Some(bounds) = bounds {
             let Ok(start) = i64::try_from(*bounds.start()) else {
                 return Ok(());
@@ -871,6 +941,9 @@ impl IndexSession {
         emit: &mut dyn FnMut(Event) -> Result<()>,
     ) -> Result<()> {
         self.ready(key.agent)?;
+        if self.unreadable(key)? {
+            return Ok(());
+        }
         let sql = format!(
             "SELECT x.timestamp,x.role='user' AND x.kind='message' AND NOT x.automated FROM entries x {VISIBLE} AND x.agent=?2 AND x.id=?3 AND (x.timestamp IS NULL OR (x.timestamp>=?4 AND x.timestamp<?5)) ORDER BY x.entry_index"
         );
@@ -898,6 +971,9 @@ impl IndexSession {
         emit: &mut dyn FnMut(Document) -> Result<()>,
     ) -> Result<()> {
         self.ready(key.agent)?;
+        if self.unreadable(key)? {
+            return Ok(());
+        }
         self.matching_documents(std::slice::from_ref(key), candidate_literal, emit)
     }
 

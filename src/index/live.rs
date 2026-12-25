@@ -171,6 +171,7 @@ impl<T: Default> Inventory<T> {
             ));
             return Ok(pending);
         };
+        index.note_discovery(agent, &discovery);
         let mut complete =
             discovery.complete_agents.contains(&agent) && discovery.diagnostics.is_empty();
         if !complete && discovery.diagnostics.is_empty() {

@@ -40,3 +40,5 @@ Rejected alternatives:
   synchronous refresh to live source reconciliation with a background index update.
 - Narrowed for single-session reads by [0007](0007-tail-reads-without-the-index.md): `tail`'s
   completeness covers the transcripts it reads.
+- Sessions on an exclusion list are left out with an informational note
+  ([0008](0008-scrub-excluded-sessions-by-rewriting-the-index.md)).

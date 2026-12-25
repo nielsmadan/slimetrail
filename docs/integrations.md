@@ -75,8 +75,8 @@ present, search can still return a complete result by scanning the sources. Run 
 to finish an interrupted coverage rebuild. Pass `--format json` for scripted use.
 
 An unreadable or malformed Codex title index adds a shared `source_unavailable` or
-`malformed_metadata` diagnostic. `search_coverage`, `coverage_excluded`, `coverage_mismatch` and
-`siblings_scope` are informational. An empty search in siblings scope can report both
+`malformed_metadata` diagnostic. `search_coverage`, `coverage_excluded`, `coverage_mismatch`,
+`siblings_scope` and `sessions_excluded` are informational. An empty search in siblings scope can report both
 `siblings_scope` and `coverage_rebuild_pending` after a successful source scan. Use `--scope all`
 when the conversation may have started elsewhere.
 

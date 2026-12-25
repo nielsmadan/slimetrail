@@ -3,29 +3,38 @@ pub mod estimate;
 mod exact;
 mod live;
 mod lock;
+mod postings;
 mod refresh;
 mod schema;
+mod scrub;
 #[doc(hidden)]
 pub mod search_refresh;
 mod store;
 mod tail;
 
+pub(crate) use exact::not_found;
 pub(crate) use live::Live;
 pub use schema::{DATABASE, VERSION};
+pub(crate) use scrub::forget;
 pub use store::Document;
 pub(crate) use store::{CandidateTerms, Prefilter};
 pub(crate) use tail::tail;
 
 use crate::{
     Agent, Context, Coverage, Diagnostic, Envelope, IndexStats, Observer, RefreshEvent,
-    RefreshMode, RefreshOptions, Result, sources::Source,
+    RefreshMode, RefreshOptions, Result,
+    exclude::{self, Guard, Matches},
+    sources::{Discovery, Source},
 };
 use rusqlite::Connection;
 use std::{
+    cell::{Cell, RefCell},
     collections::BTreeSet,
     fs::File,
     time::{Duration, Instant},
 };
+
+const STAGING: &str = "staging";
 
 struct Writer {
     connection: Connection,
@@ -33,6 +42,8 @@ struct Writer {
     stored: Option<Coverage>,
     pending: Option<Coverage>,
     locked: bool,
+    cleared: scrub::Cleared,
+    dropped: bool,
     _lock: File,
 }
 
@@ -53,7 +64,10 @@ pub struct IndexSession {
     staging: lock::Staging,
     refreshed: BTreeSet<Agent>,
     stale: BTreeSet<Agent>,
-    _lease: lock::Lease,
+    guard: Guard,
+    excluded: Cell<bool>,
+    matches: RefCell<Matches>,
+    lease: lock::Lease,
 }
 
 pub(crate) struct Refreshed {
@@ -76,13 +90,26 @@ impl IndexSession {
     }
 
     pub fn open_with_timeout(ctx: &Context, timeout: Duration) -> Result<Self> {
+        Self::open_within(ctx, timeout, None)
+    }
+
+    pub(crate) fn open_observed(ctx: &Context, observer: Option<&dyn Observer>) -> Result<Self> {
+        Self::open_within(ctx, RefreshOptions::QUERY.wait, observer)
+    }
+
+    fn open_within(
+        ctx: &Context,
+        timeout: Duration,
+        observer: Option<&dyn Observer>,
+    ) -> Result<Self> {
         let (namespace, roots) = lock::namespace(ctx)?;
         let directory = lock::validate(ctx)?;
         schema::preflight(&directory)?;
-        let staging = directory.join("staging");
+        let staging = directory.join(STAGING);
         if std::fs::symlink_metadata(&staging).is_ok() {
             lock::directory(&staging)?;
         }
+        let cleared = scrub::ensure(ctx, &directory, timeout, observer)?;
         let lease = lock::Lease::acquire(&directory, timeout, || {
             schema::prune(&directory)?;
             lock::cleanup(&staging)
@@ -108,15 +135,19 @@ impl IndexSession {
         }
         context.roots = serde_json::from_value(reader_roots)?;
         context.index_dir = directory;
+        let guard = Guard::of(&context);
         Ok(Self {
             connection,
             namespace,
             roots,
             context,
+            guard,
+            excluded: Cell::new(false),
+            matches: RefCell::new(cleared),
             staging: owned,
             refreshed: BTreeSet::new(),
             stale: BTreeSet::new(),
-            _lease: lease,
+            lease,
         })
     }
 
@@ -137,7 +168,43 @@ impl IndexSession {
         agents: &BTreeSet<Agent>,
         options: &RefreshOptions<'_>,
     ) -> Result<Envelope<IndexStats>> {
-        Ok(self.refresh_gated(agents, options)?.status)
+        let status = self.refresh_gated(agents, options)?.status;
+        Ok(self.noting_exclusions(status))
+    }
+
+    pub(crate) const fn left_out(&self) -> bool {
+        self.excluded.get()
+    }
+
+    fn note_excluded(&self, excluded: bool) {
+        self.excluded.set(self.excluded.get() || excluded);
+    }
+
+    fn note_discovery(&self, agent: Agent, discovery: &Discovery) {
+        self.note_excluded(discovery.excluded);
+        let mut matches = self.matches.borrow_mut();
+        matches.add(&discovery.matches);
+        if !discovery.diagnostics.iter().any(leaves_sessions_unseen) {
+            matches.add_store(agent);
+        }
+    }
+
+    pub(crate) fn noting_exclusions<T>(&self, envelope: Envelope<T>) -> Envelope<T> {
+        self.noting(self.excluded.get(), envelope)
+    }
+
+    pub(crate) fn noting_unmatched<T>(&self, envelope: Envelope<T>) -> Envelope<T> {
+        self.noting(false, envelope)
+    }
+
+    fn noting<T>(&self, left_out: bool, mut envelope: Envelope<T>) -> Envelope<T> {
+        if !self.context.exclusions.is_empty() {
+            let mut matches = self.matches.borrow_mut();
+            matches.add(&self.guard.met());
+            let message = matches.describe(left_out, &self.context);
+            envelope.diagnostics.extend(message.map(exclude::note));
+        }
+        envelope
     }
 
     pub(crate) fn refresh_gated(
@@ -211,7 +278,12 @@ impl IndexSession {
             return Ok(Refreshed::available(skipped(vec![busy], started)));
         };
         writer.persist_coverage()?;
-        let published = store::published(&writer.connection, &self.namespace, agents, since)?;
+        // A run published by another process may not have had the same exclusions.
+        let published = if self.context.exclusions.is_empty() {
+            store::published(&writer.connection, &self.namespace, agents, since)?
+        } else {
+            None
+        };
         let result = if let Some(diagnostics) = published {
             for &agent in agents {
                 self.mark_refreshed(agent);
@@ -220,7 +292,7 @@ impl IndexSession {
         } else {
             refresh::write(self, &mut writer, agents, readers, options, Instant::now())?
         };
-        self.publish(writer, true)?;
+        self.publish(writer, true, options.observer)?;
         Ok(result)
     }
 
@@ -251,12 +323,15 @@ impl IndexSession {
             return Ok(None);
         };
         let effective = schema::effective_coverage(&connection, self.context.coverage)?;
+        let cleared = scrub::Cleared::open(&self.context, &connection)?;
         Ok(Some(Writer {
             connection,
             coverage: effective.coverage,
             stored: effective.stored,
             pending: effective.pending,
             locked: effective.locked,
+            cleared,
+            dropped: false,
             _lock: lock,
         }))
     }
@@ -281,11 +356,25 @@ impl IndexSession {
         self.stale.insert(agent);
     }
 
-    fn publish(&mut self, writer: Writer, pin: bool) -> Result<()> {
+    fn publish(
+        &mut self,
+        writer: Writer,
+        pin: bool,
+        observer: Option<&dyn Observer>,
+    ) -> Result<()> {
         let _ = writer.connection.busy_timeout(Duration::ZERO);
         let _ = writer
             .connection
             .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+        let writer = if writer.dropped && !self.context.exclusions.is_empty() {
+            drop(writer);
+            self.connection = Connection::open_in_memory()?;
+            let wait = RefreshOptions::QUERY.wait;
+            scrub::again(&self.context, &self.lease, &self.staging, wait, observer)?;
+            None
+        } else {
+            Some(writer)
+        };
         self.reopen()?;
         if pin {
             self.pin()?;
@@ -313,6 +402,18 @@ impl IndexSession {
             self.connection.execute_batch("ROLLBACK")?;
         }
         Ok(())
+    }
+}
+
+/// A store that does not exist holds no session, so not finding one there is an answer.
+fn leaves_sessions_unseen(diagnostic: &Diagnostic) -> bool {
+    match diagnostic.code.as_str() {
+        "migration_pending" | "unsupported_legacy_store" => true,
+        code if code.ends_with("_unavailable") => diagnostic
+            .source
+            .as_ref()
+            .is_none_or(|source| std::fs::symlink_metadata(source).is_ok()),
+        _ => false,
     }
 }
 
@@ -457,6 +558,27 @@ mod tests {
             id: "two".into(),
         };
         assert_eq!(waiting.session(&two).unwrap().unwrap().key, two);
+    }
+
+    #[test]
+    fn a_query_with_a_list_does_not_reuse_a_run_that_may_have_had_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, _db) = devin_fixture(dir.path());
+        let list = br#"{"version": 1, "sessions": ["devin:other"], "paths": []}"#;
+        let ctx = ctx.with_exclusions(crate::Exclusions::parse(list).unwrap());
+        let agents = BTreeSet::from([Agent::Devin]);
+        let mut waiting = IndexSession::open(&ctx).unwrap();
+        waiting.refresh(&agents, &RefreshOptions::QUERY).unwrap();
+        let since = waiting.current_seq().unwrap();
+        let unlisted = ctx.with_exclusions(crate::Exclusions::default());
+        let mut other = IndexSession::open(&unlisted).unwrap();
+        other.refresh(&agents, &RefreshOptions::QUERY).unwrap();
+        let readers = sources::registry_in(&waiting.context, &waiting.staging.path);
+        let refreshed = waiting
+            .prepare_since(&agents, &RefreshOptions::QUERY, readers, since)
+            .unwrap()
+            .status;
+        assert_eq!(refreshed.data.unwrap().discovered, 1);
     }
 
     #[derive(Default)]

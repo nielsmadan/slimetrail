@@ -1,10 +1,13 @@
-use super::lock::{check_file, io};
+use super::{
+    lock::{self, check_file, io},
+    postings,
+};
 use crate::{Coverage, Error, Result};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use std::{
     fs::{self, OpenOptions},
     os::unix::fs::OpenOptionsExt,
-    path::Path,
+    path::{Path, PathBuf},
     time::Duration,
 };
 
@@ -142,12 +145,7 @@ pub(super) fn open(
     configure(&connection)?;
     if version(&connection)? == 0 {
         connection.execute_batch("PRAGMA auto_vacuum=INCREMENTAL;")?;
-        let mode: String = connection.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
-        if mode != "wal" {
-            return Err(Error::InvalidArgument(
-                "index database could not enter WAL mode".into(),
-            ));
-        }
+        enter_wal(&connection)?;
     }
     let transaction =
         connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -179,25 +177,12 @@ fn unbuilt() -> Result<Connection> {
 }
 
 pub(super) fn read(directory: &Path, namespace: &str, roots: &str) -> Result<Connection> {
-    let path = directory.join(DATABASE);
     preflight(directory)?;
-    if !path.exists() {
+    let Some(connection) = existing(directory)? else {
         return unbuilt();
-    }
-    let connection = Connection::open_with_flags(
-        &path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
-    configure(&connection)?;
-    match version(&connection)? {
-        0 => unbuilt(),
-        VERSION => {
-            check_layout(&connection)?;
-            check_namespace(&connection, namespace, roots)?;
-            Ok(connection)
-        }
-        _ => Err(version_mismatch()),
-    }
+    };
+    check_namespace(&connection, namespace, roots)?;
+    Ok(connection)
 }
 
 pub(super) fn refresh_seq(connection: &Connection) -> Result<i64> {
@@ -290,7 +275,7 @@ fn read_only(path: &Path) -> Result<Connection> {
     Ok(connection)
 }
 
-fn outdated(path: &Path) -> Result<bool> {
+pub(super) fn outdated(path: &Path) -> Result<bool> {
     if !check_file(path)? {
         return Ok(false);
     }
@@ -316,54 +301,147 @@ fn holds_data(path: &Path) -> bool {
     visible().unwrap_or(false)
 }
 
-fn remove(path: &Path) -> Result<()> {
+pub(super) fn remove(path: &Path) -> Result<()> {
     if check_file(path)? {
         fs::remove_file(path).map_err(|e| io(path, e))?;
     }
     Ok(())
 }
 
-fn remove_database(directory: &Path, name: &str) -> Result<()> {
-    for suffix in SIDECARS {
-        remove(&directory.join(format!("{name}{suffix}")))?;
-    }
-    remove(&directory.join(name))
+fn database_files(directory: &Path) -> impl Iterator<Item = PathBuf> {
+    SIDECARS
+        .into_iter()
+        .chain([""])
+        .map(|suffix| directory.join(format!("{DATABASE}{suffix}")))
 }
 
-fn older(name: &str) -> bool {
-    let Some((digits, suffix)) = name
+pub(super) fn leftover(directory: &Path) -> Result<bool> {
+    for path in database_files(directory) {
+        if check_file(&path)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub(super) fn remove_database(directory: &Path) -> Result<()> {
+    database_files(directory).try_for_each(|path| remove(&path))
+}
+
+pub(super) fn is_index_file(name: &str) -> bool {
+    file_version(name) == Some(VERSION)
+}
+
+fn file_version(name: &str) -> Option<u32> {
+    let (digits, suffix) = name
         .strip_prefix("index-v")
-        .and_then(|rest| rest.split_once(".sqlite3"))
-    else {
-        return false;
-    };
-    digits.parse::<u32>().is_ok_and(|version| {
-        version < VERSION
-            && digits == version.to_string()
-            && (suffix.is_empty() || SIDECARS.contains(&suffix))
+        .and_then(|rest| rest.split_once(".sqlite3"))?;
+    digits.parse().ok().filter(|version: &u32| {
+        digits == version.to_string() && (suffix.is_empty() || SIDECARS.contains(&suffix))
     })
+}
+
+fn files(directory: &Path, wanted: impl Fn(u32) -> bool) -> Result<Vec<PathBuf>> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(directory).map_err(|e| io(directory, e))? {
+        let entry = entry.map_err(|e| io(directory, e))?;
+        if file_version(&entry.file_name().to_string_lossy()).is_some_and(&wanted) {
+            found.push(entry.path());
+        }
+    }
+    found.sort_by_key(|path| path.to_string_lossy().ends_with(".sqlite3"));
+    Ok(found)
+}
+
+pub(super) fn others(directory: &Path) -> Result<Vec<PathBuf>> {
+    files(directory, |version| version != VERSION)
+}
+
+fn flagged(directory: &Path, flag: OpenFlags) -> Result<Option<Connection>> {
+    let path = directory.join(DATABASE);
+    if !check_file(&path)? {
+        return Ok(None);
+    }
+    let connection = Connection::open_with_flags(&path, flag | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+    configure(&connection)?;
+    match version(&connection)? {
+        0 => Ok(None),
+        VERSION => check_layout(&connection).map(|()| Some(connection)),
+        _ => Err(version_mismatch()),
+    }
+}
+
+pub(super) fn existing(directory: &Path) -> Result<Option<Connection>> {
+    flagged(directory, OpenFlags::SQLITE_OPEN_READ_ONLY)
+}
+
+pub(super) fn editable(directory: &Path) -> Result<Option<Connection>> {
+    flagged(directory, OpenFlags::SQLITE_OPEN_READ_WRITE)
+}
+
+/// The caller must be the only process using the index.
+pub(super) fn replace_with_copy(
+    connection: Connection,
+    directory: &Path,
+    staging: &Path,
+) -> Result<()> {
+    let path = directory.join(DATABASE);
+    let workspace = lock::workspace(staging)?;
+    let copy = workspace.path().join(DATABASE);
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&copy)
+        .map_err(|e| io(&copy, e))?;
+    let target = copy
+        .to_str()
+        .ok_or_else(|| Error::InvalidArgument("index directory path is not valid UTF-8".into()))?;
+    // Emptied before the copy to save its space, and because a log beside the new file would be replayed into it.
+    connection.busy_timeout(Duration::from_secs(1))?;
+    let busy: bool = connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+    if busy {
+        return Err(Error::ExclusionsBusy);
+    }
+    connection.execute("VACUUM INTO ?1", [target])?;
+    connection.close().map_err(|(_, error)| error)?;
+    let fresh = Connection::open_with_flags(
+        &copy,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    enter_wal(&fresh)?;
+    postings::check(&fresh)?;
+    fresh.close().map_err(|(_, error)| error)?;
+    fs::File::open(&copy)
+        .and_then(|file| file.sync_all())
+        .map_err(|e| io(&copy, e))?;
+    for suffix in SIDECARS {
+        remove(&directory.join(format!("{DATABASE}{suffix}")))?;
+    }
+    fs::rename(&copy, &path).map_err(|e| io(&path, e))
+}
+
+fn enter_wal(connection: &Connection) -> Result<()> {
+    let mode: String = connection.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
+    if mode != "wal" {
+        return Err(Error::InvalidArgument(
+            "index database could not enter WAL mode".into(),
+        ));
+    }
+    Ok(())
 }
 
 pub(super) fn prune(directory: &Path) -> Result<()> {
     let current = directory.join(DATABASE);
     if outdated(&current)? {
-        remove_database(directory, DATABASE)?;
+        remove_database(directory)?;
     }
     if !holds_data(&current) {
         return Ok(());
     }
-    let mut stale = Vec::new();
-    for entry in fs::read_dir(directory).map_err(|e| io(directory, e))? {
-        let entry = entry.map_err(|e| io(directory, e))?;
-        if older(&entry.file_name().to_string_lossy()) {
-            stale.push(entry.path());
-        }
-    }
-    stale.sort_by_key(|path| path.to_string_lossy().ends_with(".sqlite3"));
-    stale.iter().try_for_each(|path| {
-        check_file(path)?;
-        fs::remove_file(path).map_err(|e| io(path, e))
-    })
+    files(directory, |version| version < VERSION)?
+        .iter()
+        .try_for_each(|path| remove(path))
 }
 
 #[cfg(test)]

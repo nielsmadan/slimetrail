@@ -1,11 +1,14 @@
 pub mod config;
 pub mod dto;
 pub mod error;
+pub mod exclude;
 pub mod index;
 mod model;
+mod paths;
 pub mod roots;
 
 pub use error::{Error, Result};
+pub use exclude::Exclusions;
 pub use model::*;
 pub use roots::resolve_roots;
 pub mod api;
@@ -16,7 +19,7 @@ pub mod sources;
 #[cfg(test)]
 mod testing;
 mod timeline;
-pub use api::{entries, read, refresh, search, search_each, sessions, tail, timeline};
+pub use api::{entries, forget, read, refresh, search, search_each, sessions, tail, timeline};
 pub(crate) use sources::{
     AppendState, CachedSource, Discovery, DiscoveryCache, Fingerprint, ParsedSession,
     PrivateSnapshot, RawSession, SourceState,

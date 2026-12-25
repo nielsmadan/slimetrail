@@ -1,9 +1,14 @@
-use crate::{Context, Error, Result, hex::hex, model::SourceRoot};
+use crate::{
+    Context, Error, Result,
+    hex::hex,
+    model::SourceRoot,
+    paths::{canonical, source_identity},
+};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -12,47 +17,6 @@ pub(super) fn io(path: &Path, source: std::io::Error) -> Error {
         path: path.into(),
         source,
     }
-}
-
-pub(super) fn canonical(path: &Path, cwd: &Path) -> Result<PathBuf> {
-    canonical_path(path, cwd, false)
-}
-
-fn source_identity(path: &Path, cwd: &Path) -> Result<PathBuf> {
-    canonical_path(path, cwd, true)
-}
-
-fn canonical_path(path: &Path, cwd: &Path, source: bool) -> Result<PathBuf> {
-    let absolute = if path.is_absolute() {
-        path.to_owned()
-    } else {
-        cwd.join(path)
-    };
-    let mut resolved = PathBuf::new();
-    for component in absolute.components() {
-        match component {
-            Component::ParentDir => {
-                resolved.pop();
-            }
-            Component::CurDir => {}
-            component => {
-                resolved.push(component);
-                match fs::canonicalize(&resolved) {
-                    Ok(path) => resolved = path,
-                    Err(e)
-                        if e.kind() == std::io::ErrorKind::NotFound
-                            || source
-                                && matches!(
-                                    e.kind(),
-                                    std::io::ErrorKind::PermissionDenied
-                                        | std::io::ErrorKind::NotADirectory
-                                ) => {}
-                    Err(e) => return Err(io(&resolved, e)),
-                }
-            }
-        }
-    }
-    Ok(resolved)
 }
 
 pub(super) fn namespace(ctx: &Context) -> Result<(String, String)> {
@@ -210,37 +174,76 @@ pub(super) fn exclusive(path: &Path, timeout: Duration) -> Result<Option<File>> 
     Ok(poll(&file, path, &Mode::Exclusive, timeout)?.then_some(file))
 }
 
+pub(super) const LIFECYCLE: &str = "lifecycle.lock";
+
+pub(super) fn alone(directory: &Path, timeout: Duration) -> Result<Option<File>> {
+    exclusive(&directory.join(LIFECYCLE), timeout)
+}
+
 pub(super) struct Lease {
-    _file: File,
+    file: File,
 }
 
 impl Lease {
+    pub(super) fn shared(directory: &Path, timeout: Duration) -> Result<Self> {
+        let path = directory.join(LIFECYCLE);
+        Self::share(lock_file(&path)?, &path, timeout)
+    }
+
+    fn share(file: File, path: &Path, timeout: Duration) -> Result<Self> {
+        if poll(&file, path, &Mode::Shared, timeout)? {
+            Ok(Self { file })
+        } else {
+            Err(Error::IndexBusy)
+        }
+    }
+
+    /// Runs `work` as the only process using the index, or returns `None` when others stay.
+    pub(super) fn alone<T>(
+        &self,
+        directory: &Path,
+        timeout: Duration,
+        work: impl FnOnce() -> Result<T>,
+    ) -> Result<Option<T>> {
+        let path = directory.join(LIFECYCLE);
+        self.file.unlock().map_err(|e| io(&path, e))?;
+        let done = if poll(&self.file, &path, &Mode::Exclusive, timeout)? {
+            let done = work();
+            self.file.unlock().map_err(|e| io(&path, e))?;
+            Some(done?)
+        } else {
+            None
+        };
+        if !poll(&self.file, &path, &Mode::Shared, timeout)? {
+            return Err(Error::IndexBusy);
+        }
+        Ok(done)
+    }
+
     pub(super) fn acquire(
         directory: &Path,
         timeout: Duration,
         alone: impl FnOnce() -> Result<()>,
     ) -> Result<Self> {
-        let path = directory.join("lifecycle.lock");
+        let path = directory.join(LIFECYCLE);
         let file = lock_file(&path)?;
         if poll(&file, &path, &Mode::Exclusive, Duration::ZERO)? {
             let cleaned = alone();
             file.unlock().map_err(|e| io(&path, e))?;
             cleaned?;
         }
-        if poll(&file, &path, &Mode::Shared, timeout)? {
-            Ok(Self { _file: file })
-        } else {
-            Err(Error::IndexBusy)
-        }
+        Self::share(file, &path, timeout)
     }
 }
+
+pub(super) const WRITER: &str = "writer.lock";
 
 pub(super) fn writer(
     directory: &Path,
     timeout: Duration,
     waiting: impl FnOnce(),
 ) -> Result<Option<File>> {
-    let path = directory.join("writer.lock");
+    let path = directory.join(WRITER);
     let file = lock_file(&path)?;
     if poll(&file, &path, &Mode::Exclusive, Duration::ZERO)? {
         return Ok(Some(file));
@@ -288,6 +291,27 @@ pub(super) fn cleanup(staging: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The caller must be the only process using the index.
+pub(super) fn clear(staging: &Path, own: Option<&Path>) -> Result<()> {
+    directory(staging)?;
+    for path in entries(staging, "")? {
+        if Some(path.as_path()) == own {
+            continue;
+        }
+        private_entry(&path)?;
+        remove_tree(&path)?;
+    }
+    Ok(())
+}
+
+pub(super) fn sweep_existing(staging: &Path) -> Result<()> {
+    if fs::symlink_metadata(staging).is_ok() {
+        directory(staging)?;
+        sweep(staging, staging)?;
+    }
+    Ok(())
+}
+
 pub(super) fn sweep(staging: &Path, own: &Path) -> Result<()> {
     sweep_listed(entries(staging, "proc-")?, own)
 }
@@ -320,6 +344,18 @@ fn sweep_listed(listed: Vec<PathBuf>, own: &Path) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn workspace(staging: &Path) -> Result<tempfile::TempDir> {
+    let created = tempfile::Builder::new()
+        .prefix("tmp-")
+        .rand_bytes(16)
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(staging)
+        .map_err(|e| io(staging, e))?;
+    fs::set_permissions(created.path(), fs::Permissions::from_mode(0o700))
+        .map_err(|e| io(created.path(), e))?;
+    Ok(created)
+}
+
 const OWNER: &str = "owner.lock";
 
 pub(super) struct Staging {
@@ -330,14 +366,7 @@ pub(super) struct Staging {
 impl Staging {
     pub(super) fn create(staging: &Path) -> Result<Self> {
         directory(staging)?;
-        let temporary = tempfile::Builder::new()
-            .prefix("tmp-")
-            .rand_bytes(16)
-            .permissions(fs::Permissions::from_mode(0o700))
-            .tempdir_in(staging)
-            .map_err(|e| io(staging, e))?;
-        fs::set_permissions(temporary.path(), fs::Permissions::from_mode(0o700))
-            .map_err(|e| io(temporary.path(), e))?;
+        let temporary = workspace(staging)?;
         let owner = temporary.path().join(OWNER);
         let file = OpenOptions::new()
             .read(true)

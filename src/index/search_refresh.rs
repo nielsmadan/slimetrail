@@ -1,5 +1,7 @@
 use super::{COVERAGE_REBUILD_PENDING, IndexSession, REFRESH_IN_PROGRESS, lock};
-use crate::{Agent, Context, Coverage, Error, RefreshOptions, Result, Roots, Timestamp};
+use crate::{
+    Agent, Context, Coverage, Error, Exclusions, RefreshOptions, Result, Roots, Timestamp,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -14,7 +16,9 @@ use std::{
     time::Duration,
 };
 
-const LEASE: &str = "search-refresh.lock";
+pub(super) const LEASE: &str = "search-refresh.lock";
+pub(super) const QUEUE_LOCK: &str = "search-refresh-queue.lock";
+pub(super) const QUEUE: &str = "search-refresh-queue.json";
 const SUBMIT_WAIT: Duration = Duration::from_millis(100);
 const WORKER_WAIT: Duration = Duration::from_secs(5);
 
@@ -33,10 +37,26 @@ struct Job {
     coverage: Coverage,
     coverage_explicit: bool,
     agents: BTreeMap<Agent, u64>,
+    exclusions: Exclusions,
+}
+
+#[derive(PartialEq, Eq)]
+enum JobOutcome {
+    Done,
+    Superseded,
 }
 
 impl Job {
-    fn refresh(&self, directory: &Path) -> Result<()> {
+    /// Whether the queue still asks for this job with the same exclusions.
+    fn current(&self, directory: &Path, namespace: &str) -> Result<bool> {
+        Ok(Queue::open(directory, WORKER_WAIT)?
+            .pending
+            .jobs
+            .get(namespace)
+            .is_some_and(|job| job.exclusions == self.exclusions))
+    }
+
+    fn refresh(&self, directory: &Path, namespace: &str) -> Result<JobOutcome> {
         let cwd = OsString::from_vec(self.cwd.clone()).into();
         let context = Context::new(
             self.roots.clone(),
@@ -45,9 +65,15 @@ impl Job {
             self.now_ms,
             self.time_zone.clone(),
         )
-        .with_coverage(self.coverage, self.coverage_explicit);
+        .with_coverage(self.coverage, self.coverage_explicit)
+        .with_exclusions(self.exclusions.clone());
         let agents = self.agents.keys().copied().collect();
-        let outcome = IndexSession::open_with_timeout(&context, WORKER_WAIT)?.refresh(
+        let mut index = IndexSession::open_with_timeout(&context, WORKER_WAIT)?;
+        // Exclusions are added to queued jobs while no index session is open.
+        if !self.current(directory, namespace)? {
+            return Ok(JobOutcome::Superseded);
+        }
+        let outcome = index.refresh(
             &agents,
             &RefreshOptions {
                 wait: WORKER_WAIT,
@@ -62,7 +88,7 @@ impl Job {
         }) {
             return Err(Error::IndexBusy);
         }
-        Ok(())
+        Ok(JobOutcome::Done)
     }
 }
 
@@ -74,11 +100,13 @@ struct Queue {
 
 impl Queue {
     fn open(directory: &Path, timeout: Duration) -> Result<Self> {
-        let lock = lock::exclusive(&directory.join("search-refresh-queue.lock"), timeout)?
-            .ok_or(Error::IndexBusy)?;
-        let path = directory.join("search-refresh-queue.json");
+        let lock =
+            lock::exclusive(&directory.join(QUEUE_LOCK), timeout)?.ok_or(Error::IndexBusy)?;
+        let path = directory.join(QUEUE);
         let pending = if lock::check_file(&path)? {
-            serde_json::from_slice(&fs::read(&path).map_err(|error| lock::io(&path, error))?)?
+            let bytes = fs::read(&path).map_err(|error| lock::io(&path, error))?;
+            // Older versions queue jobs without exclusions. Search finds what a dropped job would index.
+            serde_json::from_slice(&bytes).unwrap_or_default()
         } else {
             Pending::default()
         };
@@ -104,11 +132,11 @@ impl Queue {
             Error::InvalidArgument("search refresh request count exceeds its limit".into())
         })?;
         self.pending.generation = generation;
-        let mut queued = self
+        let (mut queued, exclusions) = self
             .pending
             .jobs
             .remove(&namespace)
-            .map_or_else(BTreeMap::new, |job| job.agents);
+            .map_or_else(Default::default, |job| (job.agents, job.exclusions));
         queued.extend(agents.iter().map(|&agent| (agent, generation)));
         self.pending.jobs.insert(
             namespace,
@@ -120,6 +148,7 @@ impl Queue {
                 coverage: ctx.coverage,
                 coverage_explicit: ctx.coverage_explicit,
                 agents: queued,
+                exclusions: exclusions.union(ctx.exclusions.clone()),
             },
         );
         self.save()
@@ -143,6 +172,18 @@ impl Queue {
         }
         self.save()
     }
+}
+
+/// The caller must be the only process using the index.
+pub(super) fn restrict(directory: &Path, exclusions: &Exclusions) -> Result<()> {
+    if !lock::check_file(&directory.join(QUEUE))? {
+        return Ok(());
+    }
+    let mut queue = Queue::open(directory, WORKER_WAIT)?;
+    for job in queue.pending.jobs.values_mut() {
+        job.exclusions = std::mem::take(&mut job.exclusions).union(exclusions.clone());
+    }
+    queue.save()
 }
 
 pub fn submit(ctx: &Context, agents: &BTreeSet<Agent>) -> Result<Option<File>> {
@@ -188,8 +229,9 @@ pub fn run(directory: &Path, lease: &File) -> Result<()> {
             return lease.unlock().map_err(|error| lock::io(&path, error));
         };
         drop(queue);
-        match job.refresh(directory) {
-            Err(Error::IndexBusy) => retry_later = true,
+        match job.refresh(directory, &namespace) {
+            Ok(JobOutcome::Superseded) => {}
+            Err(Error::IndexBusy | Error::ExclusionsBusy) => retry_later = true,
             _ => completed = Some((namespace, job)),
         }
     }
@@ -252,6 +294,88 @@ mod tests {
             first_namespace
         );
         run(&index, &recovered).unwrap();
+        assert!(
+            Queue::open(&index, Duration::ZERO)
+                .unwrap()
+                .next()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_job_queued_without_exclusions_is_dropped() {
+        let directory = tempfile::tempdir().unwrap();
+        let index = directory.path().join("index");
+        let ctx = context(directory.path(), &index);
+        submit(&ctx, &BTreeSet::from([Agent::Claude])).unwrap();
+        let queue = index.join(QUEUE);
+        let text = fs::read_to_string(&queue).unwrap();
+        let exclusions = serde_json::to_string(&Exclusions::default()).unwrap();
+        let older = text.replace(&format!(",\"exclusions\":{exclusions}"), "");
+        assert_ne!(older, text);
+        fs::write(&queue, older).unwrap();
+        let queued = Queue::open(&index, Duration::ZERO).unwrap();
+        assert!(queued.next().is_none());
+    }
+
+    #[test]
+    fn forget_adds_its_list_to_queued_jobs() {
+        let directory = tempfile::tempdir().unwrap();
+        let index = directory.path().join("index");
+        let ctx = context(directory.path(), &index);
+        drop(submit(&ctx, &BTreeSet::from([Agent::Claude])).unwrap());
+        let list = br#"{"version": 1, "sessions": ["claude:one"], "paths": []}"#;
+        let exclusions = Exclusions::parse(list).unwrap();
+        let options = crate::ForgetOptions {
+            wait: WORKER_WAIT,
+            observer: None,
+        };
+        let forgotten =
+            crate::index::forget(&ctx.with_exclusions(exclusions.clone()), &options).unwrap();
+        assert_eq!(forgotten.unrecognized_files, [] as [String; 0]);
+        let queue = Queue::open(&index, Duration::ZERO).unwrap();
+        assert_eq!(queue.next().unwrap().1.exclusions, exclusions);
+    }
+
+    #[test]
+    fn exclusions_reach_jobs_that_were_queued_without_them() {
+        let directory = tempfile::tempdir().unwrap();
+        let index = directory.path().join("index");
+        let ctx = context(directory.path(), &index);
+        let exclusions = |id: &str| {
+            let list = serde_json::json!({"version": 1, "sessions": [id], "paths": []});
+            Exclusions::parse(list.to_string().as_bytes()).unwrap()
+        };
+        let (namespace, _) = lock::namespace(&ctx).unwrap();
+        let agents = BTreeSet::from([Agent::Claude]);
+        let queued = || {
+            Queue::open(&index, Duration::ZERO)
+                .unwrap()
+                .next()
+                .unwrap()
+                .1
+        };
+
+        let lease = submit(&ctx, &agents).unwrap().unwrap();
+        let taken = queued();
+        assert!(taken.current(&index, &namespace).unwrap());
+        restrict(&index, &exclusions("claude:one")).unwrap();
+        assert!(taken.refresh(&index, &namespace).unwrap() == JobOutcome::Superseded);
+        assert_eq!(queued().exclusions, exclusions("claude:one"));
+
+        let second = ctx.with_exclusions(exclusions("claude:two"));
+        assert!(submit(&second, &agents).unwrap().is_none());
+        assert_eq!(
+            queued().exclusions,
+            exclusions("claude:one").union(exclusions("claude:two"))
+        );
+
+        let reader = File::open(index.join("lifecycle.lock")).unwrap();
+        reader.lock_shared().unwrap();
+        run(&index, &lease).unwrap();
+        assert_eq!(queued().agents.len(), 1);
+        reader.unlock().unwrap();
+        run(&index, &lease).unwrap();
         assert!(
             Queue::open(&index, Duration::ZERO)
                 .unwrap()

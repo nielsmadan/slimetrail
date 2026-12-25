@@ -90,11 +90,15 @@ coverage = "full"
 Both coverages keep all text readable with `read` and `entries`. On large histories, compact builds
 run several times faster and produce much smaller indexes; see [performance](../performance.md).
 
-The file accepts only `coverage`. Any other key, another value or invalid TOML is a fatal error
-(exit 2) that names the file.
+The file accepts only `coverage` and [`exclude_file`](excluding.md). Any other key, another value or
+invalid TOML is a fatal error (exit 2) that names the file. So is a file that `SLIMETRAIL_CONFIG`
+names but that does not exist, or a `config.toml` that is a symlink to nothing: it might have named
+an exclusion list. Without a `config.toml` in the default place, the defaults apply.
 
 `slimetrail index --coverage full` (or `compact`) saves the setting, writing through a symlinked
-config to its target. It replaces invalid contents and drops comments. It then rebuilds the
+config to its target. It keeps `exclude_file` and drops comments. It replaces an invalid value of
+`coverage`, but only in a file that is valid TOML and has no other key. Any other invalid file might
+name an exclusion list, so it leaves the file alone and exits 2. It then rebuilds the
 searchable text from what is already indexed, without rereading transcripts, and refreshes the
 selected stores.
 
@@ -120,7 +124,7 @@ Version 8 rebuilds the index because adding the Antigravity CLI store root chang
 for each set of roots. Search can scan the stores while the v8 index builds. An older
 index stays on disk until v8 holds at least one published session and a later run can take the
 exclusive lifecycle lock to remove it, so for a while both can take space. Newer index versions are
-never removed.
+removed only when slimetrail [clears excluded sessions](excluding.md) from the index.
 
 The index holds the original entry text plus search postings. On one large history it was 0.09–1.45
 × the size of each agent's sessions in compact coverage and 0.09–3.15 × in full; check free space

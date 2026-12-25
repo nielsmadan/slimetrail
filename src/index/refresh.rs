@@ -116,7 +116,10 @@ fn ingest_once(
     let coverage = writer.coverage;
     let transaction = writer.connection.savepoint()?;
     let resume = raw.resume.as_ref().map(|resume| resume.state.entries);
-    prepare_rows(&transaction, &index.namespace, raw, resume, generation)?;
+    if prepare_rows(&transaction, &index.namespace, raw, resume, generation)? {
+        writer.dropped = true;
+        writer.cleared.distrust(&index.context)?;
+    }
     let mut write_failed = false;
     let mut expected_index = resume.unwrap_or(0);
     let parsed = source.parse(raw, &mut |entry| {
@@ -172,7 +175,7 @@ fn prepare_rows(
     raw: &RawSession,
     resume: Option<u64>,
     generation: i64,
-) -> Result<()> {
+) -> Result<bool> {
     store::source(
         connection,
         namespace,
@@ -184,7 +187,7 @@ fn prepare_rows(
     )?;
     resume.map_or_else(
         || store::delete_session(connection, namespace, raw),
-        |entries| store::truncate(connection, namespace, raw, entries),
+        |entries| store::truncate(connection, namespace, raw, entries).map(|()| false),
     )
 }
 
@@ -260,7 +263,7 @@ pub(super) fn full(
         writer.pending = None;
     }
     let result = write(index, &mut writer, agents, readers, options, started)?;
-    index.publish(writer, false)?;
+    index.publish(writer, false, options.observer)?;
     Ok(result)
 }
 
@@ -300,7 +303,7 @@ enum Step {
 }
 
 enum Inventory {
-    Ready(Discovery, Vec<Step>),
+    Ready(Box<Discovery>, Vec<Step>),
     Released,
     Unavailable,
 }
@@ -435,8 +438,9 @@ fn plan_agent(
     let inventory = source.discover(&index.context, &cached.discovery).map_or(
         Inventory::Unavailable,
         |mut discovery| {
+            index.note_discovery(agent, &discovery);
             let steps = steps(source.as_ref(), &mut discovery, &cached, &recheck, mode);
-            Inventory::Ready(discovery, steps)
+            Inventory::Ready(Box::new(discovery), steps)
         },
     );
     let parsed: Vec<Work> = match &inventory {
@@ -510,6 +514,13 @@ pub(super) fn write(
 ) -> Result<Refreshed> {
     let coverage = writer.coverage;
     let seq = store::begin_run(&writer.connection)?;
+    writer.cleared.advance(seq)?;
+    // A run that left sessions out must not answer for one that would not have.
+    let seq = if index.context.exclusions.is_empty() {
+        seq
+    } else {
+        0
+    };
     let planned = plan(index, &writer.connection, agents, readers, options.mode)?;
     let estimates: Vec<_> = planned.iter().map(|p| p.estimate.clone()).collect();
     let decision = estimate::gate(&estimates, coverage, options.build, &mut |agent| {
@@ -608,15 +619,10 @@ fn refresh_agent(
         return Ok((failed, IndexStats::default()));
     };
     let generation = store::next_generation(&writer.connection, &index.namespace, agent)?;
-    let run = ingest_agent(index, writer, source, discovery, steps, generation, tracker)?;
-    publish_agent(
-        &mut writer.connection,
-        &index.namespace,
-        agent,
-        (generation, seq),
-        writer.coverage,
-        run,
-    )
+    let run = ingest_agent(
+        index, writer, source, *discovery, steps, generation, tracker,
+    )?;
+    publish_agent(index, writer, agent, (generation, seq), run)
 }
 
 const fn combined(total: &IndexStats, run: &IndexStats) -> IndexStats {
@@ -727,6 +733,9 @@ fn attempt(
     generation: i64,
 ) -> Result<Attempt> {
     let timer = Instant::now();
+    writer
+        .cleared
+        .admit(&index.context, &raw.key, &raw.dependencies)?;
     let (outcome, resumed) = ingest(index, writer, source, raw, generation)?;
     Ok(Attempt {
         outcome,
@@ -867,17 +876,23 @@ fn ingest_agent(
 }
 
 fn publish_agent(
-    connection: &mut Connection,
-    namespace: &str,
+    index: &IndexSession,
+    writer: &mut Writer,
     agent: Agent,
     (generation, seq): (i64, i64),
-    coverage: Coverage,
     run: AgentRun,
 ) -> Result<(Vec<Diagnostic>, IndexStats)> {
-    let transaction = connection.transaction()?;
+    let namespace = &index.namespace;
+    let coverage = writer.coverage;
+    let transaction = writer.connection.transaction()?;
     store::keep_reused(&transaction, namespace, agent, generation, &run.reused)?;
     let removed = if run.enumeration_complete {
-        store::remove_unlisted(&transaction, namespace, agent, generation)?
+        let removed = store::remove_unlisted(&transaction, namespace, agent, generation)?;
+        if removed > 0 {
+            writer.dropped = true;
+            writer.cleared.distrust(&index.context)?;
+        }
+        removed
     } else {
         store::carry_forward(&transaction, namespace, agent, generation, &run.seen)?;
         0

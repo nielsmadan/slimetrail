@@ -783,7 +783,7 @@ fn help_selection_scope_and_environment_are_honored() {
     assert!(help.status.success());
     let text = String::from_utf8(help.stdout).unwrap();
     for command in [
-        "search", "read", "timeline", "index", "sessions", "entries", "tail",
+        "search", "read", "timeline", "index", "forget", "sessions", "entries", "tail",
     ] {
         let row = text
             .lines()

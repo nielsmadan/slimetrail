@@ -108,7 +108,7 @@ slimetrail timeline --days 7 --time-zone Europe/Berlin
 Without a window, `read` shows messages by default. `--mode full` adds metadata and reasoning, and
 `--mode log` adds tool calls and output. To jump to a search match labelled `[entry 42]`, pass its
 ref and `--around-entry 42`. The window includes up to two neighbors on either side and uses log
-mode by default. `tail` returns a session's last entries without opening or creating the index.
+mode by default. `tail` returns a session's last entries without building or searching the index.
 `timeline` groups activity into spans and daily active minutes. See [reading and listing
 sessions](docs/user/sessions.md).
 
@@ -130,6 +130,23 @@ Search coverage is `compact` by default: reasoning is not searched, and only the
 tool result is. Everything stays readable. Set `coverage = "full"` in
 `~/.config/slimetrail/config.toml`, or run `slimetrail index --coverage full`, to search all of it.
 See [the index and configuration](docs/user/index.md).
+
+## Keep sessions out
+
+To keep slimetrail away from transcripts that must not be opened or copied, list them in a JSON file
+and pass it with `--exclude-file`, or set `exclude_file` in the config file:
+
+```json
+{"version": 1, "sessions": ["claude:SESSION_ID"], "paths": ["/absolute/file-or-folder"]}
+```
+
+```sh
+slimetrail forget --exclude-file held.json
+slimetrail search 'connection refused' --exclude-file held.json
+```
+
+`forget` deletes the listed sessions' text from the index. See [keeping sessions
+out](docs/user/excluding.md) for what a list matches and its limits.
 
 ## Scripts and exit codes
 
