@@ -24,13 +24,13 @@ rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"] }
 regex = "1.10"
 regex-automata = "0.4"
 regex-syntax = "0.8"
-slugline = { version = "0.5.0", git = "https://github.com/nielsmadan/slugline", rev = "adb258a0921dd890cb7d05596a8faa0789e07b9a" }
+slugline = { version = "0.5.0", git = "https://github.com/nielsmadan/slugline", rev = "2fea0d91f96c304e75e8146270a1512ac8b4d6db" }
 rustix = { version = "1.1.6", features = ["process"] }
 toml = "=1.2.3"
 
 [dev-dependencies]
 ruzstd = "0.9.1"
-slugline = { version = "0.5.0", git = "https://github.com/nielsmadan/slugline", rev = "adb258a0921dd890cb7d05596a8faa0789e07b9a", features = ["test-hooks"] }
+slugline = { version = "0.5.0", git = "https://github.com/nielsmadan/slugline", rev = "2fea0d91f96c304e75e8146270a1512ac8b4d6db", features = ["test-hooks"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 rustix = { version = "1.1.6", features = ["fs"] }

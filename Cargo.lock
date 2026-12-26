@@ -599,7 +599,7 @@ dependencies = [
 [[package]]
 name = "slugline"
 version = "0.5.0"
-source = "git+https://github.com/nielsmadan/slugline?rev=adb258a0921dd890cb7d05596a8faa0789e07b9a#adb258a0921dd890cb7d05596a8faa0789e07b9a"
+source = "git+https://github.com/nielsmadan/slugline?rev=2fea0d91f96c304e75e8146270a1512ac8b4d6db#2fea0d91f96c304e75e8146270a1512ac8b4d6db"
 dependencies = [
  "jiff",
  "rusqlite",
