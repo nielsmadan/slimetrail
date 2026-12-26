@@ -1,0 +1,266 @@
+{
+  "after_search": {
+    "data": {
+      "agents": [
+        "antigravity",
+        "claude",
+        "codex",
+        "cursor",
+        "devin",
+        "droid",
+        "opencode",
+        "pi"
+      ],
+      "count": 1,
+      "query": "new needle",
+      "results": [
+        {
+          "agent": "claude",
+          "archived": false,
+          "branch": "feature",
+          "by_kind": {
+            "message": 1
+          },
+          "cwd": "/fixture/project",
+          "first_match_ts": "2026-08-10T10:27:00Z",
+          "first_ts": "2026-08-10T10:03:00Z",
+          "id": "claude-canonical",
+          "last_ts": "2026-08-10T10:27:00Z",
+          "matches": 1,
+          "parent_ref": null,
+          "ref": "claude:claude-canonical",
+          "score": 3,
+          "snippets": [
+            "[user/message] new needle completed"
+          ],
+          "source": "/fixture/store/claude/projects/project/claude-canonical.jsonl",
+          "title": "Native title"
+        }
+      ],
+      "sort": "score"
+    },
+    "diagnostics": [],
+    "incomplete": false,
+    "version": 1
+  },
+  "after_tail": {
+    "data": {
+      "entries": [
+        {
+          "automated": false,
+          "index": 6,
+          "kind": "message",
+          "role": "user",
+          "source_id": "stdout:0",
+          "subtype": null,
+          "text": "<local-command-stdout>needle local output</local-command-stdout>",
+          "timestamp": "2026-08-10T10:16:00Z",
+          "timestamp_ms": 1786356960000,
+          "tool_name": null
+        },
+        {
+          "automated": false,
+          "index": 7,
+          "kind": "message",
+          "role": "user",
+          "source_id": "append:0",
+          "subtype": null,
+          "text": "new needle completed",
+          "timestamp": "2026-08-10T10:27:00Z",
+          "timestamp_ms": 1786357620000,
+          "tool_name": null
+        }
+      ],
+      "session": {
+        "agent": "claude",
+        "archived": false,
+        "branch": "feature",
+        "cwd": "/fixture/project",
+        "first_ts": "2026-08-10T10:03:00Z",
+        "id": "claude-canonical",
+        "last_ts": "2026-08-10T10:27:00Z",
+        "parent_ref": null,
+        "ref": "claude:claude-canonical",
+        "source": "/fixture/store/claude/projects/project/claude-canonical.jsonl",
+        "title": "Native title"
+      }
+    },
+    "diagnostics": [],
+    "incomplete": false,
+    "version": 1
+  },
+  "append_index": {
+    "data": {
+      "discovered": 11,
+      "elapsed_ms": 0,
+      "failed": 0,
+      "removed": 0,
+      "reparsed": 1,
+      "reused": 10
+    },
+    "diagnostics": [],
+    "incomplete": false,
+    "version": 1
+  },
+  "before_search": {
+    "data": {
+      "agents": [
+        "antigravity",
+        "claude",
+        "codex",
+        "cursor",
+        "devin",
+        "droid",
+        "opencode",
+        "pi"
+      ],
+      "count": 0,
+      "query": "new needle",
+      "results": [],
+      "sort": "score"
+    },
+    "diagnostics": [
+      {
+        "agent": "claude",
+        "code": "malformed_records",
+        "message": "1 nonempty records were not valid JSON objects",
+        "source": "/fixture/store/claude/projects/project/claude-canonical.jsonl"
+      }
+    ],
+    "incomplete": true,
+    "version": 1
+  },
+  "torn_entries": {
+    "data": {
+      "entries": [
+        {
+          "automated": false,
+          "index": 0,
+          "kind": "message",
+          "role": "user",
+          "source_id": "u1:0",
+          "subtype": null,
+          "text": "Unicode café 🐌\nsecond line  ",
+          "timestamp": "2026-08-10T12:03:00+02:00",
+          "timestamp_ms": 1786356180000,
+          "tool_name": null
+        },
+        {
+          "automated": false,
+          "index": 1,
+          "kind": "tool",
+          "role": "user",
+          "source_id": "u1:1",
+          "subtype": null,
+          "text": "Shell\n{\"command\": \"echo needle\", \"cwd\": \"/fixture\"}\nresult needle",
+          "timestamp": "2026-08-10T12:03:00+02:00",
+          "timestamp_ms": 1786356180000,
+          "tool_name": "Shell"
+        },
+        {
+          "automated": false,
+          "index": 2,
+          "kind": "message",
+          "role": "assistant",
+          "source_id": "record:2:0",
+          "subtype": null,
+          "text": "Done",
+          "timestamp": "2026-08-10T12:03:00+02:00",
+          "timestamp_ms": 1786356180000,
+          "tool_name": null
+        },
+        {
+          "automated": true,
+          "index": 3,
+          "kind": "message",
+          "role": "user",
+          "source_id": "record:4:0",
+          "subtype": null,
+          "text": "Automated reminder",
+          "timestamp": "2026-08-10T12:03:00+02:00",
+          "timestamp_ms": 1786356180000,
+          "tool_name": null
+        },
+        {
+          "automated": false,
+          "index": 4,
+          "kind": "message",
+          "role": "user",
+          "source_id": "reminder:0",
+          "subtype": null,
+          "text": "<system-reminder>needle reminder text</system-reminder>\nPlease find the needle.",
+          "timestamp": "2026-08-10T10:14:00Z",
+          "timestamp_ms": 1786356840000,
+          "tool_name": null
+        },
+        {
+          "automated": false,
+          "index": 5,
+          "kind": "message",
+          "role": "user",
+          "source_id": "command:0",
+          "subtype": null,
+          "text": "<command-name>/example</command-name>\n<command-message>example</command-message>\n<command-args>needle args</command-args>",
+          "timestamp": "2026-08-10T10:15:00Z",
+          "timestamp_ms": 1786356900000,
+          "tool_name": null
+        },
+        {
+          "automated": false,
+          "index": 6,
+          "kind": "message",
+          "role": "user",
+          "source_id": "stdout:0",
+          "subtype": null,
+          "text": "<local-command-stdout>needle local output</local-command-stdout>",
+          "timestamp": "2026-08-10T10:16:00Z",
+          "timestamp_ms": 1786356960000,
+          "tool_name": null
+        }
+      ],
+      "session": {
+        "agent": "claude",
+        "archived": false,
+        "branch": "feature",
+        "cwd": "/fixture/project",
+        "first_ts": "2026-08-10T10:03:00Z",
+        "id": "claude-canonical",
+        "last_ts": "2026-08-10T10:16:00Z",
+        "parent_ref": null,
+        "ref": "claude:claude-canonical",
+        "source": "/fixture/store/claude/projects/project/claude-canonical.jsonl",
+        "title": "Native title"
+      }
+    },
+    "diagnostics": [
+      {
+        "agent": "claude",
+        "code": "malformed_records",
+        "message": "1 nonempty records were not valid JSON objects",
+        "source": "/fixture/store/claude/projects/project/claude-canonical.jsonl"
+      }
+    ],
+    "incomplete": true,
+    "version": 1
+  },
+  "torn_index": {
+    "data": {
+      "discovered": 11,
+      "elapsed_ms": 0,
+      "failed": 1,
+      "removed": 0,
+      "reparsed": 1,
+      "reused": 10
+    },
+    "diagnostics": [
+      {
+        "agent": "claude",
+        "code": "malformed_records",
+        "message": "1 nonempty records were not valid JSON objects",
+        "source": "/fixture/store/claude/projects/project/claude-canonical.jsonl"
+      }
+    ],
+    "incomplete": true,
+    "version": 1
+  }
+}

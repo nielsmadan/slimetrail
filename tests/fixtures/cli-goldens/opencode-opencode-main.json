@@ -1,0 +1,95 @@
+{
+  "entries": {
+    "data": {
+      "entries": [
+        {
+          "automated": false,
+          "index": 0,
+          "kind": "message",
+          "role": "user",
+          "source_id": "oc-message",
+          "subtype": null,
+          "text": "needle opencode café 🦀",
+          "timestamp": "2026-08-10T10:15:01Z",
+          "timestamp_ms": 1786356901000,
+          "tool_name": null
+        }
+      ],
+      "session": {
+        "agent": "opencode",
+        "archived": false,
+        "branch": null,
+        "cwd": "/fixture/project",
+        "first_ts": "2026-08-10T10:15:00Z",
+        "id": "opencode-main",
+        "last_ts": "2026-08-10T10:20:00Z",
+        "parent_ref": null,
+        "ref": "opencode:opencode-main",
+        "source": "/fixture/store/data/opencode/opencode.db#session=opencode-main",
+        "title": "OpenCode title"
+      }
+    },
+    "diagnostics": [],
+    "incomplete": false,
+    "version": 1
+  },
+  "read": {
+    "data": {
+      "agent": "opencode",
+      "archived": false,
+      "body": "2026-08-10T10:15:01Z [user/message]\nneedle opencode café 🦀\n\n",
+      "branch": null,
+      "cwd": "/fixture/project",
+      "first_ts": "2026-08-10T10:15:00Z",
+      "id": "opencode-main",
+      "last_ts": "2026-08-10T10:20:00Z",
+      "mode": "full",
+      "next_offset": null,
+      "offset": 0,
+      "parent_ref": null,
+      "ref": "opencode:opencode-main",
+      "returned_chars": 60,
+      "source": "/fixture/store/data/opencode/opencode.db#session=opencode-main",
+      "title": "OpenCode title",
+      "total_chars": 60,
+      "truncated": false
+    },
+    "diagnostics": [],
+    "incomplete": false,
+    "version": 1
+  },
+  "tail": {
+    "data": {
+      "entries": [
+        {
+          "automated": false,
+          "index": 0,
+          "kind": "message",
+          "role": "user",
+          "source_id": "oc-message",
+          "subtype": null,
+          "text": "needle opencode café 🦀",
+          "timestamp": "2026-08-10T10:15:01Z",
+          "timestamp_ms": 1786356901000,
+          "tool_name": null
+        }
+      ],
+      "session": {
+        "agent": "opencode",
+        "archived": false,
+        "branch": null,
+        "cwd": "/fixture/project",
+        "first_ts": "2026-08-10T10:15:00Z",
+        "id": "opencode-main",
+        "last_ts": "2026-08-10T10:20:00Z",
+        "parent_ref": null,
+        "ref": "opencode:opencode-main",
+        "source": "/fixture/store/data/opencode/opencode.db#session=opencode-main",
+        "title": "OpenCode title"
+      }
+    },
+    "diagnostics": [],
+    "incomplete": false,
+    "version": 1
+  }
+}

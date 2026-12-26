@@ -1,0 +1,95 @@
+{
+  "entries": {
+    "data": {
+      "entries": [
+        {
+          "automated": false,
+          "index": 0,
+          "kind": "message",
+          "role": "user",
+          "source_id": "step:0:0",
+          "subtype": null,
+          "text": "needle antigravity café 🦀",
+          "timestamp": "2026-08-10T10:00:00Z",
+          "timestamp_ms": 1786356000000,
+          "tool_name": null
+        }
+      ],
+      "session": {
+        "agent": "antigravity",
+        "archived": false,
+        "branch": null,
+        "cwd": "/fixture/project",
+        "first_ts": "2026-08-10T10:00:00Z",
+        "id": "agy-main",
+        "last_ts": "2026-08-10T10:00:00Z",
+        "parent_ref": null,
+        "ref": "antigravity:agy-main",
+        "source": "/fixture/store/antigravity/conversations/agy-main.pb",
+        "title": "Antigravity title"
+      }
+    },
+    "diagnostics": [],
+    "incomplete": false,
+    "version": 1
+  },
+  "read": {
+    "data": {
+      "agent": "antigravity",
+      "archived": false,
+      "body": "2026-08-10T10:00:00Z [user/message]\nneedle antigravity café 🦀\n\n",
+      "branch": null,
+      "cwd": "/fixture/project",
+      "first_ts": "2026-08-10T10:00:00Z",
+      "id": "agy-main",
+      "last_ts": "2026-08-10T10:00:00Z",
+      "mode": "full",
+      "next_offset": null,
+      "offset": 0,
+      "parent_ref": null,
+      "ref": "antigravity:agy-main",
+      "returned_chars": 63,
+      "source": "/fixture/store/antigravity/conversations/agy-main.pb",
+      "title": "Antigravity title",
+      "total_chars": 63,
+      "truncated": false
+    },
+    "diagnostics": [],
+    "incomplete": false,
+    "version": 1
+  },
+  "tail": {
+    "data": {
+      "entries": [
+        {
+          "automated": false,
+          "index": 0,
+          "kind": "message",
+          "role": "user",
+          "source_id": "step:0:0",
+          "subtype": null,
+          "text": "needle antigravity café 🦀",
+          "timestamp": "2026-08-10T10:00:00Z",
+          "timestamp_ms": 1786356000000,
+          "tool_name": null
+        }
+      ],
+      "session": {
+        "agent": "antigravity",
+        "archived": false,
+        "branch": null,
+        "cwd": "/fixture/project",
+        "first_ts": "2026-08-10T10:00:00Z",
+        "id": "agy-main",
+        "last_ts": "2026-08-10T10:00:00Z",
+        "parent_ref": null,
+        "ref": "antigravity:agy-main",
+        "source": "/fixture/store/antigravity/conversations/agy-main.pb",
+        "title": "Antigravity title"
+      }
+    },
+    "diagnostics": [],
+    "incomplete": false,
+    "version": 1
+  }
+}

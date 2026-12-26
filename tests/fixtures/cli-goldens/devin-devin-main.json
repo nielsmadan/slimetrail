@@ -1,0 +1,95 @@
+{
+  "entries": {
+    "data": {
+      "entries": [
+        {
+          "automated": false,
+          "index": 0,
+          "kind": "message",
+          "role": "user",
+          "source_id": "node:1:0",
+          "subtype": null,
+          "text": "needle devin café 🦀",
+          "timestamp": "2026-08-10T10:11:00Z",
+          "timestamp_ms": 1786356660000,
+          "tool_name": null
+        }
+      ],
+      "session": {
+        "agent": "devin",
+        "archived": false,
+        "branch": null,
+        "cwd": "/fixture/project",
+        "first_ts": "2026-08-10T10:10:00Z",
+        "id": "devin-main",
+        "last_ts": "2026-08-10T10:15:00Z",
+        "parent_ref": null,
+        "ref": "devin:devin-main",
+        "source": "/fixture/store/devin/cli/sessions.db#session=devin-main",
+        "title": "Devin title"
+      }
+    },
+    "diagnostics": [],
+    "incomplete": false,
+    "version": 1
+  },
+  "read": {
+    "data": {
+      "agent": "devin",
+      "archived": false,
+      "body": "2026-08-10T10:11:00Z [user/message]\nneedle devin café 🦀\n\n",
+      "branch": null,
+      "cwd": "/fixture/project",
+      "first_ts": "2026-08-10T10:10:00Z",
+      "id": "devin-main",
+      "last_ts": "2026-08-10T10:15:00Z",
+      "mode": "full",
+      "next_offset": null,
+      "offset": 0,
+      "parent_ref": null,
+      "ref": "devin:devin-main",
+      "returned_chars": 57,
+      "source": "/fixture/store/devin/cli/sessions.db#session=devin-main",
+      "title": "Devin title",
+      "total_chars": 57,
+      "truncated": false
+    },
+    "diagnostics": [],
+    "incomplete": false,
+    "version": 1
+  },
+  "tail": {
+    "data": {
+      "entries": [
+        {
+          "automated": false,
+          "index": 0,
+          "kind": "message",
+          "role": "user",
+          "source_id": "node:1:0",
+          "subtype": null,
+          "text": "needle devin café 🦀",
+          "timestamp": "2026-08-10T10:11:00Z",
+          "timestamp_ms": 1786356660000,
+          "tool_name": null
+        }
+      ],
+      "session": {
+        "agent": "devin",
+        "archived": false,
+        "branch": null,
+        "cwd": "/fixture/project",
+        "first_ts": "2026-08-10T10:10:00Z",
+        "id": "devin-main",
+        "last_ts": "2026-08-10T10:15:00Z",
+        "parent_ref": null,
+        "ref": "devin:devin-main",
+        "source": "/fixture/store/devin/cli/sessions.db#session=devin-main",
+        "title": "Devin title"
+      }
+    },
+    "diagnostics": [],
+    "incomplete": false,
+    "version": 1
+  }
+}

@@ -1,0 +1,131 @@
+{
+  "entries": {
+    "data": {
+      "entries": [
+        {
+          "automated": false,
+          "index": 0,
+          "kind": "message",
+          "role": "user",
+          "source_id": "line:1:0",
+          "subtype": null,
+          "text": "needle cursor café 🦀",
+          "timestamp": "2026-08-10T10:07:00Z",
+          "timestamp_ms": 1786356420000,
+          "tool_name": null
+        },
+        {
+          "automated": false,
+          "index": 1,
+          "kind": "message",
+          "role": "assistant",
+          "source_id": "line:2:0",
+          "subtype": null,
+          "text": "looking",
+          "timestamp": null,
+          "timestamp_ms": null,
+          "tool_name": null
+        },
+        {
+          "automated": false,
+          "index": 2,
+          "kind": "tool",
+          "role": "assistant",
+          "source_id": "line:2:1",
+          "subtype": null,
+          "text": "Shell\n{\"command\": \"grep needle-in-cursor-tool\"}",
+          "timestamp": "2026-08-10T10:08:00Z",
+          "timestamp_ms": 1786356480000,
+          "tool_name": "Shell"
+        }
+      ],
+      "session": {
+        "agent": "cursor",
+        "archived": false,
+        "branch": null,
+        "cwd": "/fixture/project",
+        "first_ts": "2026-08-10T10:06:00Z",
+        "id": "cursor-main",
+        "last_ts": "2026-08-10T10:08:00Z",
+        "parent_ref": null,
+        "ref": "cursor:cursor-main",
+        "source": "/fixture/store/cursor/projects/project/agent-transcripts/cursor-main/cursor-main.jsonl",
+        "title": "Cursor title"
+      }
+    },
+    "diagnostics": [],
+    "incomplete": false,
+    "version": 1
+  },
+  "read": {
+    "data": {
+      "agent": "cursor",
+      "archived": false,
+      "body": "2026-08-10T10:07:00Z [user/message]\nneedle cursor café 🦀\n\n[assistant/message]\nlooking\n\n",
+      "branch": null,
+      "cwd": "/fixture/project",
+      "first_ts": "2026-08-10T10:06:00Z",
+      "id": "cursor-main",
+      "last_ts": "2026-08-10T10:08:00Z",
+      "mode": "full",
+      "next_offset": null,
+      "offset": 0,
+      "parent_ref": null,
+      "ref": "cursor:cursor-main",
+      "returned_chars": 87,
+      "source": "/fixture/store/cursor/projects/project/agent-transcripts/cursor-main/cursor-main.jsonl",
+      "title": "Cursor title",
+      "total_chars": 87,
+      "truncated": false
+    },
+    "diagnostics": [],
+    "incomplete": false,
+    "version": 1
+  },
+  "tail": {
+    "data": {
+      "entries": [
+        {
+          "automated": false,
+          "index": 1,
+          "kind": "message",
+          "role": "assistant",
+          "source_id": "line:2:0",
+          "subtype": null,
+          "text": "looking",
+          "timestamp": null,
+          "timestamp_ms": null,
+          "tool_name": null
+        },
+        {
+          "automated": false,
+          "index": 2,
+          "kind": "tool",
+          "role": "assistant",
+          "source_id": "line:2:1",
+          "subtype": null,
+          "text": "Shell\n{\"command\": \"grep needle-in-cursor-tool\"}",
+          "timestamp": "2026-08-10T10:08:00Z",
+          "timestamp_ms": 1786356480000,
+          "tool_name": "Shell"
+        }
+      ],
+      "session": {
+        "agent": "cursor",
+        "archived": false,
+        "branch": null,
+        "cwd": "/fixture/project",
+        "first_ts": "2026-08-10T10:06:00Z",
+        "id": "cursor-main",
+        "last_ts": "2026-08-10T10:08:00Z",
+        "parent_ref": null,
+        "ref": "cursor:cursor-main",
+        "source": "/fixture/store/cursor/projects/project/agent-transcripts/cursor-main/cursor-main.jsonl",
+        "title": "Cursor title"
+      }
+    },
+    "diagnostics": [],
+    "incomplete": false,
+    "version": 1
+  }
+}

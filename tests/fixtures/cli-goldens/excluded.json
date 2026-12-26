@@ -1,0 +1,186 @@
+{
+  "before_search": {
+    "data": {
+      "agents": [
+        "antigravity",
+        "claude",
+        "codex",
+        "cursor",
+        "devin",
+        "droid",
+        "opencode",
+        "pi"
+      ],
+      "count": 1,
+      "query": "excludedphrase",
+      "results": [
+        {
+          "agent": "claude",
+          "archived": false,
+          "branch": null,
+          "by_kind": {
+            "message": 1
+          },
+          "cwd": "/fixture/project",
+          "first_match_ts": "2026-08-10T10:23:00Z",
+          "first_ts": "2026-08-10T10:23:00Z",
+          "id": "held",
+          "last_ts": "2026-08-10T10:23:00Z",
+          "matches": 1,
+          "parent_ref": null,
+          "ref": "claude:held",
+          "score": 3,
+          "snippets": [
+            "[user/message] needle excludedphrase"
+          ],
+          "source": "/fixture/store/claude/projects/project/held.jsonl",
+          "title": "needle excludedphrase"
+        }
+      ],
+      "sort": "score"
+    },
+    "diagnostics": [],
+    "incomplete": false,
+    "version": 1
+  },
+  "index": {
+    "data": {
+      "discovered": 2,
+      "elapsed_ms": 0,
+      "failed": 0,
+      "removed": 0,
+      "reparsed": 0,
+      "reused": 2
+    },
+    "diagnostics": [
+      {
+        "agent": null,
+        "code": "sessions_excluded",
+        "message": "Sessions or files on the exclusion list were left out",
+        "source": null
+      }
+    ],
+    "incomplete": false,
+    "version": 1
+  },
+  "read": {
+    "data": null,
+    "diagnostics": [
+      {
+        "agent": null,
+        "code": "fatal",
+        "message": "invalid argument: session claude:held is on the exclusion list",
+        "source": null
+      }
+    ],
+    "incomplete": true,
+    "version": 1
+  },
+  "search": {
+    "data": {
+      "agents": [
+        "claude"
+      ],
+      "count": 0,
+      "query": "excludedphrase",
+      "results": [],
+      "sort": "score"
+    },
+    "diagnostics": [
+      {
+        "agent": null,
+        "code": "sessions_excluded",
+        "message": "Sessions or files on the exclusion list were left out",
+        "source": null
+      }
+    ],
+    "incomplete": false,
+    "version": 1
+  },
+  "sessions": {
+    "data": {
+      "count": 2,
+      "sessions": [
+        {
+          "agent": "claude",
+          "archived": false,
+          "branch": "feature",
+          "cwd": "/fixture/project",
+          "first_ts": "2026-08-10T10:03:00Z",
+          "id": "claude-canonical",
+          "last_ts": "2026-08-10T10:16:00Z",
+          "parent_ref": null,
+          "ref": "claude:claude-canonical",
+          "source": "/fixture/store/claude/projects/project/claude-canonical.jsonl",
+          "title": "Native title"
+        },
+        {
+          "agent": "claude",
+          "archived": false,
+          "branch": null,
+          "cwd": "/fixture/project",
+          "first_ts": "2026-08-10T10:22:00Z",
+          "id": "worker",
+          "last_ts": "2026-08-10T10:22:00Z",
+          "parent_ref": "claude:claude-canonical",
+          "ref": "claude:worker",
+          "source": "/fixture/store/claude/projects/project/claude-canonical/subagents/agent-worker.jsonl",
+          "title": "needle child prompt"
+        }
+      ]
+    },
+    "diagnostics": [
+      {
+        "agent": null,
+        "code": "sessions_excluded",
+        "message": "Sessions or files on the exclusion list were left out",
+        "source": null
+      }
+    ],
+    "incomplete": false,
+    "version": 1
+  },
+  "timeline": {
+    "data": {
+      "daily_active_minutes": {
+        "2026-08-10": 13.0
+      },
+      "sessions": [
+        {
+          "active_minutes": 13.0,
+          "agent": "claude",
+          "archived": false,
+          "branch": "feature",
+          "cwd": "/fixture/project",
+          "end": "2026-08-10T10:16:00Z",
+          "first_ts": "2026-08-10T10:03:00Z",
+          "id": "claude-canonical",
+          "last_ts": "2026-08-10T10:16:00Z",
+          "parent_ref": null,
+          "ref": "claude:claude-canonical",
+          "source": "/fixture/store/claude/projects/project/claude-canonical.jsonl",
+          "spans": [
+            {
+              "end": "2026-08-10T10:16:00Z",
+              "minutes": 13.0,
+              "prompts": 4,
+              "start": "2026-08-10T10:03:00Z"
+            }
+          ],
+          "start": "2026-08-10T10:03:00Z",
+          "title": "Native title"
+        }
+      ]
+    },
+    "diagnostics": [
+      {
+        "agent": null,
+        "code": "sessions_excluded",
+        "message": "Sessions or files on the exclusion list were left out",
+        "source": null
+      }
+    ],
+    "incomplete": false,
+    "version": 1
+  }
+}

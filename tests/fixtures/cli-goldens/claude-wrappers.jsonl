@@ -1,0 +1,3 @@
+{"type":"user","uuid":"reminder","timestamp":"2026-08-10T10:14:00Z","message":{"content":"<system-reminder>needle reminder text</system-reminder>\nPlease find the needle."}}
+{"type":"user","uuid":"command","timestamp":"2026-08-10T10:15:00Z","message":{"content":"<command-name>/example</command-name>\n<command-message>example</command-message>\n<command-args>needle args</command-args>"}}
+{"type":"user","uuid":"stdout","timestamp":"2026-08-10T10:16:00Z","message":{"content":"<local-command-stdout>needle local output</local-command-stdout>"}}

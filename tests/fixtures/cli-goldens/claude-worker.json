@@ -1,0 +1,95 @@
+{
+  "entries": {
+    "data": {
+      "entries": [
+        {
+          "automated": true,
+          "index": 0,
+          "kind": "message",
+          "role": "user",
+          "source_id": "worker-prompt:0",
+          "subtype": null,
+          "text": "needle child prompt",
+          "timestamp": "2026-08-10T10:22:00Z",
+          "timestamp_ms": 1786357320000,
+          "tool_name": null
+        }
+      ],
+      "session": {
+        "agent": "claude",
+        "archived": false,
+        "branch": null,
+        "cwd": "/fixture/project",
+        "first_ts": "2026-08-10T10:22:00Z",
+        "id": "worker",
+        "last_ts": "2026-08-10T10:22:00Z",
+        "parent_ref": "claude:claude-canonical",
+        "ref": "claude:worker",
+        "source": "/fixture/store/claude/projects/project/claude-canonical/subagents/agent-worker.jsonl",
+        "title": "needle child prompt"
+      }
+    },
+    "diagnostics": [],
+    "incomplete": false,
+    "version": 1
+  },
+  "read": {
+    "data": {
+      "agent": "claude",
+      "archived": false,
+      "body": "2026-08-10T10:22:00Z [user/message]\nneedle child prompt\n\n",
+      "branch": null,
+      "cwd": "/fixture/project",
+      "first_ts": "2026-08-10T10:22:00Z",
+      "id": "worker",
+      "last_ts": "2026-08-10T10:22:00Z",
+      "mode": "full",
+      "next_offset": null,
+      "offset": 0,
+      "parent_ref": "claude:claude-canonical",
+      "ref": "claude:worker",
+      "returned_chars": 57,
+      "source": "/fixture/store/claude/projects/project/claude-canonical/subagents/agent-worker.jsonl",
+      "title": "needle child prompt",
+      "total_chars": 57,
+      "truncated": false
+    },
+    "diagnostics": [],
+    "incomplete": false,
+    "version": 1
+  },
+  "tail": {
+    "data": {
+      "entries": [
+        {
+          "automated": true,
+          "index": 0,
+          "kind": "message",
+          "role": "user",
+          "source_id": "worker-prompt:0",
+          "subtype": null,
+          "text": "needle child prompt",
+          "timestamp": "2026-08-10T10:22:00Z",
+          "timestamp_ms": 1786357320000,
+          "tool_name": null
+        }
+      ],
+      "session": {
+        "agent": "claude",
+        "archived": false,
+        "branch": null,
+        "cwd": "/fixture/project",
+        "first_ts": "2026-08-10T10:22:00Z",
+        "id": "worker",
+        "last_ts": "2026-08-10T10:22:00Z",
+        "parent_ref": "claude:claude-canonical",
+        "ref": "claude:worker",
+        "source": "/fixture/store/claude/projects/project/claude-canonical/subagents/agent-worker.jsonl",
+        "title": "needle child prompt"
+      }
+    },
+    "diagnostics": [],
+    "incomplete": false,
+    "version": 1
+  }
+}
