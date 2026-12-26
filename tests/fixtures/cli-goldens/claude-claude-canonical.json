@@ -1,0 +1,179 @@
+{
+  "entries": {
+    "data": {
+      "entries": [
+        {
+          "automated": false,
+          "index": 0,
+          "kind": "message",
+          "role": "user",
+          "source_id": "u1:0",
+          "subtype": null,
+          "text": "Unicode café 🐌\nsecond line  ",
+          "timestamp": "2026-08-10T12:03:00+02:00",
+          "timestamp_ms": 1786356180000,
+          "tool_name": null
+        },
+        {
+          "automated": false,
+          "index": 1,
+          "kind": "tool",
+          "role": "user",
+          "source_id": "u1:1",
+          "subtype": null,
+          "text": "Shell\n{\"command\": \"echo needle\", \"cwd\": \"/fixture\"}\nresult needle",
+          "timestamp": "2026-08-10T12:03:00+02:00",
+          "timestamp_ms": 1786356180000,
+          "tool_name": "Shell"
+        },
+        {
+          "automated": false,
+          "index": 2,
+          "kind": "message",
+          "role": "assistant",
+          "source_id": "record:2:0",
+          "subtype": null,
+          "text": "Done",
+          "timestamp": "2026-08-10T12:03:00+02:00",
+          "timestamp_ms": 1786356180000,
+          "tool_name": null
+        },
+        {
+          "automated": true,
+          "index": 3,
+          "kind": "message",
+          "role": "user",
+          "source_id": "record:4:0",
+          "subtype": null,
+          "text": "Automated reminder",
+          "timestamp": "2026-08-10T12:03:00+02:00",
+          "timestamp_ms": 1786356180000,
+          "tool_name": null
+        },
+        {
+          "automated": false,
+          "index": 4,
+          "kind": "message",
+          "role": "user",
+          "source_id": "reminder:0",
+          "subtype": null,
+          "text": "<system-reminder>needle reminder text</system-reminder>\nPlease find the needle.",
+          "timestamp": "2026-08-10T10:14:00Z",
+          "timestamp_ms": 1786356840000,
+          "tool_name": null
+        },
+        {
+          "automated": false,
+          "index": 5,
+          "kind": "message",
+          "role": "user",
+          "source_id": "command:0",
+          "subtype": null,
+          "text": "<command-name>/example</command-name>\n<command-message>example</command-message>\n<command-args>needle args</command-args>",
+          "timestamp": "2026-08-10T10:15:00Z",
+          "timestamp_ms": 1786356900000,
+          "tool_name": null
+        },
+        {
+          "automated": false,
+          "index": 6,
+          "kind": "message",
+          "role": "user",
+          "source_id": "stdout:0",
+          "subtype": null,
+          "text": "<local-command-stdout>needle local output</local-command-stdout>",
+          "timestamp": "2026-08-10T10:16:00Z",
+          "timestamp_ms": 1786356960000,
+          "tool_name": null
+        }
+      ],
+      "session": {
+        "agent": "claude",
+        "archived": false,
+        "branch": "feature",
+        "cwd": "/fixture/project",
+        "first_ts": "2026-08-10T10:03:00Z",
+        "id": "claude-canonical",
+        "last_ts": "2026-08-10T10:16:00Z",
+        "parent_ref": null,
+        "ref": "claude:claude-canonical",
+        "source": "/fixture/store/claude/projects/project/claude-canonical.jsonl",
+        "title": "Native title"
+      }
+    },
+    "diagnostics": [],
+    "incomplete": false,
+    "version": 1
+  },
+  "read": {
+    "data": {
+      "agent": "claude",
+      "archived": false,
+      "body": "2026-08-10T12:03:00+02:00 [user/message]\nUnicode café 🐌\nsecond line\n\n2026-08-10T12:03:00+02:00 [assistant/message]\nDone\n\n2026-08-10T12:03:00+02:00 [user/message]\nAutomated reminder\n\n2026-08-10T10:14:00Z [user/message]\n<system-reminder>needle reminder text</system-reminder>\nPlease find the needle.\n\n2026-08-10T10:15:00Z [user/message]\n<command-name>/example</command-name>\n<command-message>example</command-message>\n<command-args>needle args</command-args>\n\n2026-08-10T10:16:00Z [user/message]\n<local-command-stdout>needle local output</local-command-stdout>\n\n",
+      "branch": "feature",
+      "cwd": "/fixture/project",
+      "first_ts": "2026-08-10T10:03:00Z",
+      "id": "claude-canonical",
+      "last_ts": "2026-08-10T10:16:00Z",
+      "mode": "full",
+      "next_offset": null,
+      "offset": 0,
+      "parent_ref": null,
+      "ref": "claude:claude-canonical",
+      "returned_chars": 560,
+      "source": "/fixture/store/claude/projects/project/claude-canonical.jsonl",
+      "title": "Native title",
+      "total_chars": 560,
+      "truncated": false
+    },
+    "diagnostics": [],
+    "incomplete": false,
+    "version": 1
+  },
+  "tail": {
+    "data": {
+      "entries": [
+        {
+          "automated": false,
+          "index": 5,
+          "kind": "message",
+          "role": "user",
+          "source_id": "command:0",
+          "subtype": null,
+          "text": "<command-name>/example</command-name>\n<command-message>example</command-message>\n<command-args>needle args</command-args>",
+          "timestamp": "2026-08-10T10:15:00Z",
+          "timestamp_ms": 1786356900000,
+          "tool_name": null
+        },
+        {
+          "automated": false,
+          "index": 6,
+          "kind": "message",
+          "role": "user",
+          "source_id": "stdout:0",
+          "subtype": null,
+          "text": "<local-command-stdout>needle local output</local-command-stdout>",
+          "timestamp": "2026-08-10T10:16:00Z",
+          "timestamp_ms": 1786356960000,
+          "tool_name": null
+        }
+      ],
+      "session": {
+        "agent": "claude",
+        "archived": false,
+        "branch": "feature",
+        "cwd": "/fixture/project",
+        "first_ts": "2026-08-10T10:03:00Z",
+        "id": "claude-canonical",
+        "last_ts": "2026-08-10T10:16:00Z",
+        "parent_ref": null,
+        "ref": "claude:claude-canonical",
+        "source": "/fixture/store/claude/projects/project/claude-canonical.jsonl",
+        "title": "Native title"
+      }
+    },
+    "diagnostics": [],
+    "incomplete": false,
+    "version": 1
+  }
+}

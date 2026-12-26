@@ -1,0 +1,119 @@
+{
+  "entries": {
+    "data": {
+      "entries": [
+        {
+          "automated": true,
+          "index": 0,
+          "kind": "message",
+          "role": "user",
+          "source_id": "node:21:0",
+          "subtype": null,
+          "text": "dbcase devin task",
+          "timestamp": "2026-08-10T10:13:00Z",
+          "timestamp_ms": 1786356780000,
+          "tool_name": null
+        },
+        {
+          "automated": true,
+          "index": 1,
+          "kind": "message",
+          "role": "assistant",
+          "source_id": "node:22:1",
+          "subtype": null,
+          "text": "dbcase devin reply",
+          "timestamp": "2026-08-10T10:14:00Z",
+          "timestamp_ms": 1786356840000,
+          "tool_name": null
+        }
+      ],
+      "session": {
+        "agent": "devin",
+        "archived": false,
+        "branch": null,
+        "cwd": "/fixture/project",
+        "first_ts": "2026-08-10T10:13:00Z",
+        "id": "devin-main/helper",
+        "last_ts": "2026-08-10T10:14:00Z",
+        "parent_ref": "devin:devin-main",
+        "ref": "devin:devin-main/helper",
+        "source": "/fixture/store/devin/cli/sessions.db#session=devin-main/helper",
+        "title": "dbcase devin task"
+      }
+    },
+    "diagnostics": [],
+    "incomplete": false,
+    "version": 1
+  },
+  "read": {
+    "data": {
+      "agent": "devin",
+      "archived": false,
+      "body": "2026-08-10T10:13:00Z [user/message]\ndbcase devin task\n\n2026-08-10T10:14:00Z [assistant/message]\ndbcase devin reply\n\n",
+      "branch": null,
+      "cwd": "/fixture/project",
+      "first_ts": "2026-08-10T10:13:00Z",
+      "id": "devin-main/helper",
+      "last_ts": "2026-08-10T10:14:00Z",
+      "mode": "full",
+      "next_offset": null,
+      "offset": 0,
+      "parent_ref": "devin:devin-main",
+      "ref": "devin:devin-main/helper",
+      "returned_chars": 116,
+      "source": "/fixture/store/devin/cli/sessions.db#session=devin-main/helper",
+      "title": "dbcase devin task",
+      "total_chars": 116,
+      "truncated": false
+    },
+    "diagnostics": [],
+    "incomplete": false,
+    "version": 1
+  },
+  "tail": {
+    "data": {
+      "entries": [
+        {
+          "automated": true,
+          "index": 0,
+          "kind": "message",
+          "role": "user",
+          "source_id": "node:21:0",
+          "subtype": null,
+          "text": "dbcase devin task",
+          "timestamp": "2026-08-10T10:13:00Z",
+          "timestamp_ms": 1786356780000,
+          "tool_name": null
+        },
+        {
+          "automated": true,
+          "index": 1,
+          "kind": "message",
+          "role": "assistant",
+          "source_id": "node:22:1",
+          "subtype": null,
+          "text": "dbcase devin reply",
+          "timestamp": "2026-08-10T10:14:00Z",
+          "timestamp_ms": 1786356840000,
+          "tool_name": null
+        }
+      ],
+      "session": {
+        "agent": "devin",
+        "archived": false,
+        "branch": null,
+        "cwd": "/fixture/project",
+        "first_ts": "2026-08-10T10:13:00Z",
+        "id": "devin-main/helper",
+        "last_ts": "2026-08-10T10:14:00Z",
+        "parent_ref": "devin:devin-main",
+        "ref": "devin:devin-main/helper",
+        "source": "/fixture/store/devin/cli/sessions.db#session=devin-main/helper",
+        "title": "dbcase devin task"
+      }
+    },
+    "diagnostics": [],
+    "incomplete": false,
+    "version": 1
+  }
+}

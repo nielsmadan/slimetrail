@@ -1,0 +1,131 @@
+{
+  "entries": {
+    "data": {
+      "entries": [
+        {
+          "automated": false,
+          "index": 0,
+          "kind": "message",
+          "role": "user",
+          "source_id": "m1:0",
+          "subtype": null,
+          "text": "Unicode café 🐌\nsecond line  ",
+          "timestamp": "2026-08-10T12:03:00+02:00",
+          "timestamp_ms": 1786356180000,
+          "tool_name": null
+        },
+        {
+          "automated": false,
+          "index": 1,
+          "kind": "tool",
+          "role": "user",
+          "source_id": "m1:1",
+          "subtype": null,
+          "text": "Shell\n{\"command\": \"echo needle\", \"cwd\": \"/fixture\"}\nresult needle",
+          "timestamp": "2026-08-10T12:03:00+02:00",
+          "timestamp_ms": 1786356180000,
+          "tool_name": "Shell"
+        },
+        {
+          "automated": false,
+          "index": 2,
+          "kind": "message",
+          "role": "assistant",
+          "source_id": "record:3:0",
+          "subtype": null,
+          "text": "Done",
+          "timestamp": "2026-08-10T12:03:00+02:00",
+          "timestamp_ms": 1786356180000,
+          "tool_name": null
+        }
+      ],
+      "session": {
+        "agent": "droid",
+        "archived": false,
+        "branch": null,
+        "cwd": "/fixture/project",
+        "first_ts": "2026-08-10T10:03:00Z",
+        "id": "droid-canonical",
+        "last_ts": "2026-08-10T10:03:00Z",
+        "parent_ref": null,
+        "ref": "droid:droid-canonical",
+        "source": "/fixture/store/.factory/sessions/project/droid-canonical.jsonl",
+        "title": "Native title"
+      }
+    },
+    "diagnostics": [],
+    "incomplete": false,
+    "version": 1
+  },
+  "read": {
+    "data": {
+      "agent": "droid",
+      "archived": false,
+      "body": "2026-08-10T12:03:00+02:00 [user/message]\nUnicode café 🐌\nsecond line\n\n2026-08-10T12:03:00+02:00 [assistant/message]\nDone\n\n",
+      "branch": null,
+      "cwd": "/fixture/project",
+      "first_ts": "2026-08-10T10:03:00Z",
+      "id": "droid-canonical",
+      "last_ts": "2026-08-10T10:03:00Z",
+      "mode": "full",
+      "next_offset": null,
+      "offset": 0,
+      "parent_ref": null,
+      "ref": "droid:droid-canonical",
+      "returned_chars": 121,
+      "source": "/fixture/store/.factory/sessions/project/droid-canonical.jsonl",
+      "title": "Native title",
+      "total_chars": 121,
+      "truncated": false
+    },
+    "diagnostics": [],
+    "incomplete": false,
+    "version": 1
+  },
+  "tail": {
+    "data": {
+      "entries": [
+        {
+          "automated": false,
+          "index": 1,
+          "kind": "tool",
+          "role": "user",
+          "source_id": "m1:1",
+          "subtype": null,
+          "text": "Shell\n{\"command\": \"echo needle\", \"cwd\": \"/fixture\"}\nresult needle",
+          "timestamp": "2026-08-10T12:03:00+02:00",
+          "timestamp_ms": 1786356180000,
+          "tool_name": "Shell"
+        },
+        {
+          "automated": false,
+          "index": 2,
+          "kind": "message",
+          "role": "assistant",
+          "source_id": "record:3:0",
+          "subtype": null,
+          "text": "Done",
+          "timestamp": "2026-08-10T12:03:00+02:00",
+          "timestamp_ms": 1786356180000,
+          "tool_name": null
+        }
+      ],
+      "session": {
+        "agent": "droid",
+        "archived": false,
+        "branch": null,
+        "cwd": "/fixture/project",
+        "first_ts": "2026-08-10T10:03:00Z",
+        "id": "droid-canonical",
+        "last_ts": "2026-08-10T10:03:00Z",
+        "parent_ref": null,
+        "ref": "droid:droid-canonical",
+        "source": "/fixture/store/.factory/sessions/project/droid-canonical.jsonl",
+        "title": "Native title"
+      }
+    },
+    "diagnostics": [],
+    "incomplete": false,
+    "version": 1
+  }
+}

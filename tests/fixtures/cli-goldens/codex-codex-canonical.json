@@ -1,0 +1,155 @@
+{
+  "entries": {
+    "data": {
+      "entries": [
+        {
+          "automated": true,
+          "index": 0,
+          "kind": "message",
+          "role": "user",
+          "source_id": "record:2:0",
+          "subtype": null,
+          "text": "Unicode café 🐌\nsecond line  ",
+          "timestamp": "2026-08-10T12:03:00+02:00",
+          "timestamp_ms": 1786356180000,
+          "tool_name": null
+        },
+        {
+          "automated": true,
+          "index": 1,
+          "kind": "tool",
+          "role": "function_call",
+          "source_id": "record:3:0",
+          "subtype": "function_call",
+          "text": "exec\n{\"cmd\":\"echo needle\"}",
+          "timestamp": "2026-08-10T12:03:00+02:00",
+          "timestamp_ms": 1786356180000,
+          "tool_name": "exec"
+        },
+        {
+          "automated": true,
+          "index": 2,
+          "kind": "tool",
+          "role": "function_call_output",
+          "source_id": "record:4:0",
+          "subtype": "function_call_output",
+          "text": "needle result",
+          "timestamp": "2026-08-10T12:03:00+02:00",
+          "timestamp_ms": 1786356180000,
+          "tool_name": null
+        },
+        {
+          "automated": true,
+          "index": 3,
+          "kind": "meta",
+          "role": "reasoning",
+          "source_id": "record:5:0",
+          "subtype": "reasoning",
+          "text": "Consider paths",
+          "timestamp": "2026-08-10T12:03:00+02:00",
+          "timestamp_ms": 1786356180000,
+          "tool_name": null
+        },
+        {
+          "automated": true,
+          "index": 4,
+          "kind": "meta",
+          "role": "summary",
+          "source_id": "record:6:0",
+          "subtype": null,
+          "text": "A summary",
+          "timestamp": "2026-08-10T12:03:00+02:00",
+          "timestamp_ms": 1786356180000,
+          "tool_name": null
+        }
+      ],
+      "session": {
+        "agent": "codex",
+        "archived": false,
+        "branch": "feature",
+        "cwd": "/fixture/project",
+        "first_ts": "2026-08-10T10:03:00Z",
+        "id": "codex-canonical",
+        "last_ts": "2026-08-10T10:03:00Z",
+        "parent_ref": "codex:root-thread",
+        "ref": "codex:codex-canonical",
+        "source": "/fixture/store/codex/sessions/2026/08/10/rollout-child.jsonl.zst",
+        "title": "Unicode café 🐌 second line"
+      }
+    },
+    "diagnostics": [],
+    "incomplete": false,
+    "version": 1
+  },
+  "read": {
+    "data": {
+      "agent": "codex",
+      "archived": false,
+      "body": "2026-08-10T12:03:00+02:00 [user/message]\nUnicode café 🐌\nsecond line\n\n2026-08-10T12:03:00+02:00 [reasoning/meta]\nConsider paths\n\n2026-08-10T12:03:00+02:00 [summary/meta]\nA summary\n\n",
+      "branch": "feature",
+      "cwd": "/fixture/project",
+      "first_ts": "2026-08-10T10:03:00Z",
+      "id": "codex-canonical",
+      "last_ts": "2026-08-10T10:03:00Z",
+      "mode": "full",
+      "next_offset": null,
+      "offset": 0,
+      "parent_ref": "codex:root-thread",
+      "ref": "codex:codex-canonical",
+      "returned_chars": 180,
+      "source": "/fixture/store/codex/sessions/2026/08/10/rollout-child.jsonl.zst",
+      "title": "Unicode café 🐌 second line",
+      "total_chars": 180,
+      "truncated": false
+    },
+    "diagnostics": [],
+    "incomplete": false,
+    "version": 1
+  },
+  "tail": {
+    "data": {
+      "entries": [
+        {
+          "automated": true,
+          "index": 3,
+          "kind": "meta",
+          "role": "reasoning",
+          "source_id": "record:5:0",
+          "subtype": "reasoning",
+          "text": "Consider paths",
+          "timestamp": "2026-08-10T12:03:00+02:00",
+          "timestamp_ms": 1786356180000,
+          "tool_name": null
+        },
+        {
+          "automated": true,
+          "index": 4,
+          "kind": "meta",
+          "role": "summary",
+          "source_id": "record:6:0",
+          "subtype": null,
+          "text": "A summary",
+          "timestamp": "2026-08-10T12:03:00+02:00",
+          "timestamp_ms": 1786356180000,
+          "tool_name": null
+        }
+      ],
+      "session": {
+        "agent": "codex",
+        "archived": false,
+        "branch": "feature",
+        "cwd": "/fixture/project",
+        "first_ts": "2026-08-10T10:03:00Z",
+        "id": "codex-canonical",
+        "last_ts": "2026-08-10T10:03:00Z",
+        "parent_ref": "codex:root-thread",
+        "ref": "codex:codex-canonical",
+        "source": "/fixture/store/codex/sessions/2026/08/10/rollout-child.jsonl.zst",
+        "title": "Unicode café 🐌 second line"
+      }
+    },
+    "diagnostics": [],
+    "incomplete": false,
+    "version": 1
+  }
+}

@@ -1,0 +1,271 @@
+{
+  "before_search": {
+    "data": {
+      "agents": [
+        "devin",
+        "opencode"
+      ],
+      "count": 4,
+      "patterns": [
+        "dbcase",
+        "needle"
+      ],
+      "query": "dbcase",
+      "results": [
+        {
+          "agent": "devin",
+          "archived": false,
+          "branch": null,
+          "by_kind": {
+            "message": 2
+          },
+          "cwd": "/fixture/project",
+          "first_match_ts": "2026-08-10T10:13:00Z",
+          "first_ts": "2026-08-10T10:13:00Z",
+          "id": "devin-main/helper",
+          "last_ts": "2026-08-10T10:14:00Z",
+          "matches": 2,
+          "parent_ref": "devin:devin-main",
+          "ref": "devin:devin-main/helper",
+          "score": 6,
+          "snippets": [
+            "[user/message] dbcase devin task",
+            "[assistant/message] dbcase devin reply"
+          ],
+          "source": "/fixture/store/devin/cli/sessions.db#session=devin-main/helper",
+          "title": "dbcase devin task"
+        },
+        {
+          "agent": "opencode",
+          "archived": false,
+          "branch": null,
+          "by_kind": {
+            "message": 1
+          },
+          "cwd": "/fixture/project",
+          "first_match_ts": "2026-08-10T10:15:01Z",
+          "first_ts": "2026-08-10T10:15:00Z",
+          "id": "opencode-main",
+          "last_ts": "2026-08-10T10:20:00Z",
+          "matches": 1,
+          "parent_ref": null,
+          "ref": "opencode:opencode-main",
+          "score": 3,
+          "snippets": [
+            "[user/message] needle opencode café 🦀"
+          ],
+          "source": "/fixture/store/data/opencode/opencode.db#session=opencode-main",
+          "title": "OpenCode title"
+        },
+        {
+          "agent": "opencode",
+          "archived": false,
+          "branch": null,
+          "by_kind": {
+            "message": 1
+          },
+          "cwd": "/fixture/project",
+          "first_match_ts": "2026-08-10T10:16:01Z",
+          "first_ts": "2026-08-10T10:16:00Z",
+          "id": "opencode-child",
+          "last_ts": "2026-08-10T10:17:00Z",
+          "matches": 1,
+          "parent_ref": "opencode:opencode-main",
+          "ref": "opencode:opencode-child",
+          "score": 3,
+          "snippets": [
+            "[user/message] dbcase opencode child"
+          ],
+          "source": "/fixture/store/data/opencode/opencode.db#session=opencode-child",
+          "title": "Child title"
+        },
+        {
+          "agent": "devin",
+          "archived": false,
+          "branch": null,
+          "by_kind": {
+            "message": 1
+          },
+          "cwd": "/fixture/project",
+          "first_match_ts": "2026-08-10T10:11:00Z",
+          "first_ts": "2026-08-10T10:10:00Z",
+          "id": "devin-main",
+          "last_ts": "2026-08-10T10:15:00Z",
+          "matches": 1,
+          "parent_ref": null,
+          "ref": "devin:devin-main",
+          "score": 3,
+          "snippets": [
+            "[user/message] needle devin café 🦀"
+          ],
+          "source": "/fixture/store/devin/cli/sessions.db#session=devin-main",
+          "title": "Devin title"
+        }
+      ],
+      "sort": "score"
+    },
+    "diagnostics": [],
+    "incomplete": false,
+    "version": 1
+  },
+  "index": {
+    "data": {
+      "discovered": 2,
+      "elapsed_ms": 0,
+      "failed": 0,
+      "removed": 0,
+      "reparsed": 1,
+      "reused": 1
+    },
+    "diagnostics": [
+      {
+        "agent": null,
+        "code": "sessions_excluded",
+        "message": "Sessions or files on the exclusion list were left out",
+        "source": null
+      }
+    ],
+    "incomplete": false,
+    "version": 1
+  },
+  "read_devin": {
+    "data": null,
+    "diagnostics": [
+      {
+        "agent": null,
+        "code": "fatal",
+        "message": "invalid argument: session devin:devin-main/helper is on the exclusion list",
+        "source": null
+      }
+    ],
+    "incomplete": true,
+    "version": 1
+  },
+  "read_opencode": {
+    "data": null,
+    "diagnostics": [
+      {
+        "agent": null,
+        "code": "fatal",
+        "message": "invalid argument: session opencode:opencode-child is on the exclusion list",
+        "source": null
+      }
+    ],
+    "incomplete": true,
+    "version": 1
+  },
+  "search": {
+    "data": {
+      "agents": [
+        "devin",
+        "opencode"
+      ],
+      "count": 2,
+      "patterns": [
+        "dbcase",
+        "needle"
+      ],
+      "query": "dbcase",
+      "results": [
+        {
+          "agent": "opencode",
+          "archived": false,
+          "branch": null,
+          "by_kind": {
+            "message": 1
+          },
+          "cwd": "/fixture/project",
+          "first_match_ts": "2026-08-10T10:15:01Z",
+          "first_ts": "2026-08-10T10:15:00Z",
+          "id": "opencode-main",
+          "last_ts": "2026-08-10T10:20:00Z",
+          "matches": 1,
+          "parent_ref": null,
+          "ref": "opencode:opencode-main",
+          "score": 3,
+          "snippets": [
+            "[user/message] needle opencode café 🦀"
+          ],
+          "source": "/fixture/store/data/opencode/opencode.db#session=opencode-main",
+          "title": "OpenCode title"
+        },
+        {
+          "agent": "devin",
+          "archived": false,
+          "branch": null,
+          "by_kind": {
+            "message": 1
+          },
+          "cwd": "/fixture/project",
+          "first_match_ts": "2026-08-10T10:11:00Z",
+          "first_ts": "2026-08-10T10:10:00Z",
+          "id": "devin-main",
+          "last_ts": "2026-08-10T10:15:00Z",
+          "matches": 1,
+          "parent_ref": null,
+          "ref": "devin:devin-main",
+          "score": 3,
+          "snippets": [
+            "[user/message] needle devin café 🦀"
+          ],
+          "source": "/fixture/store/devin/cli/sessions.db#session=devin-main",
+          "title": "Devin title"
+        }
+      ],
+      "sort": "score"
+    },
+    "diagnostics": [
+      {
+        "agent": null,
+        "code": "sessions_excluded",
+        "message": "Sessions or files on the exclusion list were left out",
+        "source": null
+      }
+    ],
+    "incomplete": false,
+    "version": 1
+  },
+  "sessions": {
+    "data": {
+      "count": 2,
+      "sessions": [
+        {
+          "agent": "devin",
+          "archived": false,
+          "branch": null,
+          "cwd": "/fixture/project",
+          "first_ts": "2026-08-10T10:10:00Z",
+          "id": "devin-main",
+          "last_ts": "2026-08-10T10:15:00Z",
+          "parent_ref": null,
+          "ref": "devin:devin-main",
+          "source": "/fixture/store/devin/cli/sessions.db#session=devin-main",
+          "title": "Devin title"
+        },
+        {
+          "agent": "opencode",
+          "archived": false,
+          "branch": null,
+          "cwd": "/fixture/project",
+          "first_ts": "2026-08-10T10:15:00Z",
+          "id": "opencode-main",
+          "last_ts": "2026-08-10T10:20:00Z",
+          "parent_ref": null,
+          "ref": "opencode:opencode-main",
+          "source": "/fixture/store/data/opencode/opencode.db#session=opencode-main",
+          "title": "OpenCode title"
+        }
+      ]
+    },
+    "diagnostics": [
+      {
+        "agent": null,
+        "code": "sessions_excluded",
+        "message": "Sessions or files on the exclusion list were left out",
+        "source": null
+      }
+    ],
+    "incomplete": false,
+    "version": 1
+  }
+}

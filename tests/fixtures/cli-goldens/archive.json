@@ -1,0 +1,302 @@
+{
+  "archived": {
+    "entries": {
+      "data": {
+        "entries": [
+          {
+            "automated": false,
+            "index": 0,
+            "kind": "message",
+            "role": "user",
+            "source_id": "archive-prompt:0",
+            "subtype": null,
+            "text": "archivecase standalone transcript",
+            "timestamp": "2026-08-10T10:24:00Z",
+            "timestamp_ms": 1786357440000,
+            "tool_name": null
+          }
+        ],
+        "session": {
+          "agent": "claude",
+          "archived": true,
+          "branch": null,
+          "cwd": "/fixture/project",
+          "first_ts": "2026-08-10T10:24:00Z",
+          "id": "claude-archived",
+          "last_ts": "2026-08-10T10:24:00Z",
+          "parent_ref": null,
+          "ref": "claude:claude-archived",
+          "source": "/fixture/store/data/ringleader/archive/project/claude-archived.jsonl",
+          "title": "archivecase standalone transcript"
+        }
+      },
+      "diagnostics": [],
+      "incomplete": false,
+      "version": 1
+    },
+    "read": {
+      "data": {
+        "agent": "claude",
+        "archived": true,
+        "body": "2026-08-10T10:24:00Z [user/message]\narchivecase standalone transcript\n\n",
+        "branch": null,
+        "cwd": "/fixture/project",
+        "first_ts": "2026-08-10T10:24:00Z",
+        "id": "claude-archived",
+        "last_ts": "2026-08-10T10:24:00Z",
+        "mode": "full",
+        "next_offset": null,
+        "offset": 0,
+        "parent_ref": null,
+        "ref": "claude:claude-archived",
+        "returned_chars": 71,
+        "source": "/fixture/store/data/ringleader/archive/project/claude-archived.jsonl",
+        "title": "archivecase standalone transcript",
+        "total_chars": 71,
+        "truncated": false
+      },
+      "diagnostics": [],
+      "incomplete": false,
+      "version": 1
+    },
+    "tail": {
+      "data": {
+        "entries": [
+          {
+            "automated": false,
+            "index": 0,
+            "kind": "message",
+            "role": "user",
+            "source_id": "archive-prompt:0",
+            "subtype": null,
+            "text": "archivecase standalone transcript",
+            "timestamp": "2026-08-10T10:24:00Z",
+            "timestamp_ms": 1786357440000,
+            "tool_name": null
+          }
+        ],
+        "session": {
+          "agent": "claude",
+          "archived": true,
+          "branch": null,
+          "cwd": "/fixture/project",
+          "first_ts": "2026-08-10T10:24:00Z",
+          "id": "claude-archived",
+          "last_ts": "2026-08-10T10:24:00Z",
+          "parent_ref": null,
+          "ref": "claude:claude-archived",
+          "source": "/fixture/store/data/ringleader/archive/project/claude-archived.jsonl",
+          "title": "archivecase standalone transcript"
+        }
+      },
+      "diagnostics": [],
+      "incomplete": false,
+      "version": 1
+    }
+  },
+  "duplicate_resolution": {
+    "data": {
+      "entries": [
+        {
+          "automated": false,
+          "index": 0,
+          "kind": "message",
+          "role": "user",
+          "source_id": "u1:0",
+          "subtype": null,
+          "text": "Unicode café 🐌\nsecond line  ",
+          "timestamp": "2026-08-10T12:03:00+02:00",
+          "timestamp_ms": 1786356180000,
+          "tool_name": null
+        },
+        {
+          "automated": false,
+          "index": 1,
+          "kind": "tool",
+          "role": "user",
+          "source_id": "u1:1",
+          "subtype": null,
+          "text": "Shell\n{\"command\": \"echo needle\", \"cwd\": \"/fixture\"}\nresult needle",
+          "timestamp": "2026-08-10T12:03:00+02:00",
+          "timestamp_ms": 1786356180000,
+          "tool_name": "Shell"
+        },
+        {
+          "automated": false,
+          "index": 2,
+          "kind": "message",
+          "role": "assistant",
+          "source_id": "record:2:0",
+          "subtype": null,
+          "text": "Done",
+          "timestamp": "2026-08-10T12:03:00+02:00",
+          "timestamp_ms": 1786356180000,
+          "tool_name": null
+        },
+        {
+          "automated": true,
+          "index": 3,
+          "kind": "message",
+          "role": "user",
+          "source_id": "record:4:0",
+          "subtype": null,
+          "text": "Automated reminder",
+          "timestamp": "2026-08-10T12:03:00+02:00",
+          "timestamp_ms": 1786356180000,
+          "tool_name": null
+        },
+        {
+          "automated": false,
+          "index": 4,
+          "kind": "message",
+          "role": "user",
+          "source_id": "reminder:0",
+          "subtype": null,
+          "text": "<system-reminder>needle reminder text</system-reminder>\nPlease find the needle.",
+          "timestamp": "2026-08-10T10:14:00Z",
+          "timestamp_ms": 1786356840000,
+          "tool_name": null
+        },
+        {
+          "automated": false,
+          "index": 5,
+          "kind": "message",
+          "role": "user",
+          "source_id": "command:0",
+          "subtype": null,
+          "text": "<command-name>/example</command-name>\n<command-message>example</command-message>\n<command-args>needle args</command-args>",
+          "timestamp": "2026-08-10T10:15:00Z",
+          "timestamp_ms": 1786356900000,
+          "tool_name": null
+        },
+        {
+          "automated": false,
+          "index": 6,
+          "kind": "message",
+          "role": "user",
+          "source_id": "stdout:0",
+          "subtype": null,
+          "text": "<local-command-stdout>needle local output</local-command-stdout>",
+          "timestamp": "2026-08-10T10:16:00Z",
+          "timestamp_ms": 1786356960000,
+          "tool_name": null
+        }
+      ],
+      "session": {
+        "agent": "claude",
+        "archived": false,
+        "branch": "feature",
+        "cwd": "/fixture/project",
+        "first_ts": "2026-08-10T10:03:00Z",
+        "id": "claude-canonical",
+        "last_ts": "2026-08-10T10:16:00Z",
+        "parent_ref": null,
+        "ref": "claude:claude-canonical",
+        "source": "/fixture/store/claude/projects/project/claude-canonical.jsonl",
+        "title": "Native title"
+      }
+    },
+    "diagnostics": [],
+    "incomplete": false,
+    "version": 1
+  },
+  "search": {
+    "data": {
+      "agents": [
+        "claude"
+      ],
+      "count": 2,
+      "patterns": [
+        "archivecase",
+        "Please find the needle"
+      ],
+      "query": "archivecase",
+      "results": [
+        {
+          "agent": "claude",
+          "archived": true,
+          "branch": null,
+          "by_kind": {
+            "message": 1
+          },
+          "cwd": "/fixture/project",
+          "first_match_ts": "2026-08-10T10:24:00Z",
+          "first_ts": "2026-08-10T10:24:00Z",
+          "id": "claude-archived",
+          "last_ts": "2026-08-10T10:24:00Z",
+          "matches": 1,
+          "parent_ref": null,
+          "ref": "claude:claude-archived",
+          "score": 3,
+          "snippets": [
+            "[user/message] archivecase standalone transcript"
+          ],
+          "source": "/fixture/store/data/ringleader/archive/project/claude-archived.jsonl",
+          "title": "archivecase standalone transcript"
+        },
+        {
+          "agent": "claude",
+          "archived": false,
+          "branch": "feature",
+          "by_kind": {
+            "message": 1
+          },
+          "cwd": "/fixture/project",
+          "first_match_ts": "2026-08-10T10:14:00Z",
+          "first_ts": "2026-08-10T10:03:00Z",
+          "id": "claude-canonical",
+          "last_ts": "2026-08-10T10:16:00Z",
+          "matches": 1,
+          "parent_ref": null,
+          "ref": "claude:claude-canonical",
+          "score": 3,
+          "snippets": [
+            "[user/message] <system-reminder>needle reminder text</system-reminder> Please find the needle."
+          ],
+          "source": "/fixture/store/claude/projects/project/claude-canonical.jsonl",
+          "title": "Native title"
+        }
+      ],
+      "sort": "score"
+    },
+    "diagnostics": [],
+    "incomplete": false,
+    "version": 1
+  },
+  "sessions": {
+    "data": {
+      "count": 2,
+      "sessions": [
+        {
+          "agent": "claude",
+          "archived": true,
+          "branch": null,
+          "cwd": "/fixture/project",
+          "first_ts": "2026-08-10T10:24:00Z",
+          "id": "claude-archived",
+          "last_ts": "2026-08-10T10:24:00Z",
+          "parent_ref": null,
+          "ref": "claude:claude-archived",
+          "source": "/fixture/store/data/ringleader/archive/project/claude-archived.jsonl",
+          "title": "archivecase standalone transcript"
+        },
+        {
+          "agent": "claude",
+          "archived": false,
+          "branch": "feature",
+          "cwd": "/fixture/project",
+          "first_ts": "2026-08-10T10:03:00Z",
+          "id": "claude-canonical",
+          "last_ts": "2026-08-10T10:16:00Z",
+          "parent_ref": null,
+          "ref": "claude:claude-canonical",
+          "source": "/fixture/store/claude/projects/project/claude-canonical.jsonl",
+          "title": "Native title"
+        }
+      ]
+    },
+    "diagnostics": [],
+    "incomplete": false,
+    "version": 1
+  }
+}
