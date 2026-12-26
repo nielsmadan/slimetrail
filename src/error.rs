@@ -3,6 +3,8 @@ use std::path::PathBuf;
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
+    #[error(transparent)]
+    Reader(slugline::Error),
     #[error("index is busy: lock deadline exceeded")]
     IndexBusy,
     #[error(
@@ -32,3 +34,16 @@ pub enum Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+impl From<slugline::Error> for Error {
+    fn from(error: slugline::Error) -> Self {
+        match error {
+            slugline::Error::InvalidArgument(reason) => Self::InvalidArgument(reason),
+            slugline::Error::Callback(inner) => match inner.downcast::<Self>() {
+                Ok(local) => *local,
+                Err(other) => Self::Reader(slugline::Error::Callback(other)),
+            },
+            other => Self::Reader(other),
+        }
+    }
+}

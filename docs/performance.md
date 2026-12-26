@@ -67,12 +67,13 @@ Antigravity reads its shared summary database and workspace metadata once during
 Only changed conversations need individual database snapshots and transcript scans. The reader
 keeps transcript offsets in memory and loads records as their native steps are processed.
 
-A changed plain Claude, Codex, Droid or Pi transcript that only grew parses just its new tail. A
-query refresh first hashes at most 3 MiB of the already-indexed prefix (its first 1 MiB chunk and
-the chunks overlapping its last 1 MiB) to check for changes there. `slimetrail index` hashes the
-whole prefix. Cursor transcripts, compressed Codex rollouts, and rewritten, truncated or replaced
-files are reread fully. An unchanged malformed file is reused with its stored diagnostics and stays
-incomplete. A source stored for recheck, such as a final line still being written or an unreadable
+A growing plain Claude, Codex, Droid or Pi transcript can resume at the last indexed newline.
+Slugline checks the header first. A late or missing header can require a full scan. A query hashes
+at most 3 MiB of the indexed prefix, covering the first 1 MiB chunk and the chunks overlapping its
+last 1 MiB. `slimetrail index` hashes the whole prefix on resume. The estimate counts bytes hashed
+separately from the appended text. Cursor transcripts, compressed Codex rollouts and rejected
+checkpoints require a full read. An unchanged malformed file is reused with its stored diagnostics
+and stays incomplete. A source stored for recheck, such as a final line being written or an unreadable
 Codex title index or Cursor database, is reread on every refresh. A warm run over live or unhealthy
 stores may therefore still parse data. Queries sharing one index read concurrently. Refreshes
 serialize under an exclusive writer lock, and synchronous query commands that wait more than 5 s for

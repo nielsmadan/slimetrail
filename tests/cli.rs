@@ -1178,6 +1178,7 @@ fn antigravity_selectors_and_root_override_reach_every_read_path() {
     let run = |args: &[&str]| {
         let output = fixture
             .command()
+            .env("ANTIGRAVITY_APP_DATA_DIR", fixture.root().join("unrelated"))
             .env("ANTIGRAVITY_DATA_DIR", &ctx.roots.antigravity_data)
             .env("AGENT_HARNESS", "Antigravity")
             .args(["--format", "json"])

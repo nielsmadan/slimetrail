@@ -8,9 +8,9 @@ and manual test records.
 | --- | --- |
 | Install slimetrail, search, read sessions, or configure coverage | [User guides](user/overview.md) |
 | Parse slimetrail's JSON from another tool | [JSON output](user/json.md) |
-| Change refresh, indexing, matching or snapshots | [Architecture and privacy](architecture.md) |
+| Change indexing, search or how Slimetrail uses Slugline | [Architecture and privacy](architecture.md) |
 | Check how an agent stores sessions and what slimetrail reads | [Native session stores](reference/overview.md) |
-| Add support for another agent | the `add-harness` skill in `.claude/skills/` |
+| Add support for another agent | [Add a harness](../.claude/skills/add-harness/SKILL.md) |
 | Migrate a consumer such as ringleader to slimetrail | [Consumers and migration](integrations.md) |
 | Understand build cost, search latency and estimates | [Performance](performance.md) |
 | Measure search performance and compare with earlier runs | [Search performance procedure](tests/search-performance/README.md) |
@@ -21,8 +21,8 @@ and manual test records.
 ## Maintenance
 
 - User and builder guides describe current behavior and follow code changes.
-- `reference/` tracks the agents' stores. Preserve evidence dates and versions; update them only
-  after rechecking the store or a probe.
+- `reference/` tracks agent stores and Slugline's handling of them. Check the reader at the pinned
+  revision when updating the dependency. Change probe dates and agent versions only after a new probe.
 - `decisions/` records accepted choices. Supersede an ADR with a new record rather than rewriting
   it.
 - `tests/` holds manual procedures and their recorded runs. Update the procedure; never rewrite a

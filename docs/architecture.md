@@ -14,20 +14,27 @@
 - [Database change keys](#database-change-keys)
 - [Security boundary](#security-boundary)
 
-The CLI captures environment, current directory, clock and IANA time zone once. Core functions
-receive a `Context` and explicit options. Refreshes take `RefreshOptions`: a mode
-(`RefreshMode::Query` or `Full`), the writer-lock wait, a build policy and an optional `Observer`
-that receives `RefreshEvent`s (waiting, rebuild progress, ingest progress). The library writes
-nothing to stderr; the CLI renders those events. The CLI resolves `--agent` values, including
-`current` from `AGENT_HARNESS`, into the `Filter`'s agent set; an empty set means every agent in
-`Agent::ALL`, the one list the library and CLI derive their agent sets and names from. With
-`--session` and no `--agent`, the CLI fills the agent set from the refs instead. The removed 0.1.0
-agent flags are recognised only from clap's own unknown-argument error, so option values and
-`--help` keep clap's normal handling. Library callers choose `CaseMode::Smart`, `Sensitive` or
-`Insensitive` in `SearchOptions`; the CLI's case flags map onto it, and the library resolves smart
-case before choosing candidates. The Rust library is an implementation seam; the external
-compatibility boundary is [CLI JSON v1](user/json.md), not serialized internal models. There is no
-Python import API.
+[Slugline](https://github.com/nielsmadan/slugline) owns discovery, parsing, exclusions and private
+database snapshots. Slimetrail owns the CLI, index, search and timeline. `src/lib.rs` re-exports
+Slugline's `sources` and `src/model.rs` re-exports types such as `Agent`, `SessionKey`, `Session`,
+`Entry` and `EntryOrigin`. The external contract is [CLI JSON v1](user/json.md). `src/dto.rs`
+projects the shared types onto that contract, including `automated` for entries.
+
+The CLI captures environment, current directory, clock and IANA time zone once. `src/roots.rs`
+passes Slimetrail's `ANTIGRAVITY_DATA_DIR` to Slugline as `ANTIGRAVITY_APP_DATA_DIR` and delegates
+root resolution. `Context::discovery` resolves relative roots against the working directory. It
+sets exclusions and indexing mode for every reader, including `tail`, so Antigravity reads
+reconcile whole conversations.
+
+Refresh options include the mode (`RefreshMode::Query` or `Full`), writer-lock wait, build policy
+and an optional `Observer`. The CLI renders `RefreshEvent`s for waits, rebuilds and ingest progress.
+
+The CLI resolves `--agent` values, including `current` from `AGENT_HARNESS`, into the `Filter`'s
+agent set. An empty set selects every agent in `Agent::ALL`. With `--session` and no `--agent`,
+the CLI fills the agent set from the refs. The removed 0.1.0 agent flags are recognised only from
+clap's own unknown-argument error, so option values and `--help` keep clap's normal handling.
+Library callers choose `CaseMode::Smart`, `Sensitive` or `Insensitive` in `SearchOptions`. The CLI's
+case flags map onto it, and the library resolves smart case before choosing candidates.
 
 ## Decisions
 
@@ -47,10 +54,9 @@ For sessions and timeline, `src/api.rs` opens one `IndexSession`, refreshes sele
 queries from the same session. Every session holds the non-versioned `lifecycle.lock` shared for its
 lifetime, so concurrent invocations read side by side. Opening first tries the lock exclusively,
 once and without waiting. If it succeeds, it checks for older index files to prune and removes
-legacy `staging/slimetrail-snapshot-*` and stray `staging/tmp-*` directories before taking the
-shared lock. Index v3 sessions also hold a shared lease. Index v2 sessions hold an exclusive lease.
-Without a writer, the index database is opened read-only, and an index that does not exist yet reads
-as empty.
+stray `staging/slugline-snapshot-*`, legacy `staging/slimetrail-snapshot-*` and `staging/tmp-*`
+directories before taking the shared lock. Without a writer, the index database is opened read-only,
+and an index that does not exist yet reads as empty.
 
 Writes need the exclusive `writer.lock`, a 0600 file with the same checks as the lifecycle lock. The
 refresh code takes it itself and holds it only for discovery and writes; the read-write connection
@@ -73,8 +79,8 @@ excluded sessions is reported as `RefreshEvent::Clearing`, which the CLI prints 
 (`RefreshMode::Full`, used by `slimetrail index`) do not pin a snapshot themselves; every query API
 pins one after its refresh, whichever mode it used, as do `IndexSession::visit_documents` and
 `visit_search_documents`. Apart from that wait timing out, an index-busy error can only come from
-the 5 s shared `lifecycle.lock` wait at open, which a v2 session or startup cleanup can cause by
-holding the lock exclusively.
+the 5 s shared `lifecycle.lock` wait at open, which startup cleanup can cause by holding the lock
+exclusively.
 
 Each session stages its private snapshots in its own directory: it creates `staging/tmp-<random>/`
 (0700), creates and exclusively locks `owner.lock` (0600) inside it, then renames the directory to
@@ -83,54 +89,29 @@ nothing but `owner.lock`; otherwise it is left for a later sweep. At open, a `pr
 whose `owner.lock` can be locked belongs to a dead process and is removed; one without `owner.lock`
 is left alone. Different indexes have independent snapshot staging.
 
-`src/sources/` discovers identities before emitting entries. Native header/row identity wins over a
-filename guess. Each `Entry` has a dense display index and a `source_id` based on a native identity
-plus emitted-item ordinal, or physical-record ordinal plus emitted-item ordinal. These are stable on
-unchanged reread and append, not across arbitrary rewrites. Parent provenance is optional when the
-store only establishes automation/subagent status.
+Slimetrail supplies its private staging directory to `slugline::sources::registry_in` or
+`source_for_in`. `Source::inventory` returns the discovered sessions, diagnostics, advisories
+and exclusion matches. A `RawSession` carries a key, source path, dependencies, fingerprint and
+optional snapshot. Native header or row identity takes precedence over a filename guess.
 
-Discovery includes native archives and child sessions. Codex discovery also reads the
-`<name>.jsonl.zst` rollouts Codex compresses when idle, decoding every zstd frame while reading; a
-plain `<name>.jsonl` beside one is the session and the compressed copy is ignored. Duplicate session
-identities prefer the live source, then newer source mtime, then deterministic path order. Every
-JSONL reader walks the shared ringleader archive and keeps only transcripts whose positive format
-marker names its own agent (Codex `session_meta`, Droid `session_start`, Pi `session`, Cursor
-untyped records with a top-level `role` and a `message` object, Claude message/title records), so
-one label folder can mix agents without mislabelling. An archived Cursor transcript reads its
-metadata only from the chat directory named after it (`<id>/meta.json`, `<id>/store.db`), so a
-Claude companion directory is never consulted as a Cursor chat. A file whose first identifying
-record is foreign but names no agent, or that is ambiguous/malformed, is diagnosed once, by the
-Claude reader (by the Codex reader for a compressed `.jsonl.zst`, which only Codex reads), and never
-attributed.
+Each `Entry` has a dense display index and a source-specific ID. A split record can produce several
+entries. The `--human-only` filter and timeline prompt counts use `role=user`, `kind=message` and
+`automated=false`. See [native session stores](reference/overview.md) for identity and archive rules.
 
-The index fingerprints file dependencies using device, inode, size, nanosecond mtime and ctime,
-including companion-file presence. Droid settings, Cursor metadata and database sidecars
-participate. Devin and OpenCode use per-session change keys, not file metadata. Codex title
-records are parsed once per observed title-file fingerprint into a shared immutable final-title
-map; later records, including empty titles, win. A Codex session's fingerprint covers its own
-transcript and a hash of only its own final title (a separate `title_mark` field), not the title file's
-stat, so a new thread appended to `session_index.jsonl` leaves every other Codex session reusable,
-and a rename invalidates only the renamed session. A title file that cannot be read is read once
-more; if that also fails, each session keeps the title hash from its cached fingerprint (sessions
-without one get an unavailable marker), so nothing is invalidated, and discovery adds one
-`source_unavailable` diagnostic for the agent; sessions reparsed meanwhile may lack titles and are
-stored for recheck (see [append mode](#append-mode)). Malformed title records are likewise reported
-once per refresh as an agent-level `malformed_metadata` diagnostic, not on each session, so the run
-stays incomplete while they persist. Available root prefixes are canonicalized; missing or
-inaccessible suffixes retain their lexical identity. All roots are serialized and SHA-256 hashed
-into a namespace. Source availability is diagnosed only for selected agents, so an inaccessible
-unselected store does not abort healthy queries. Every source/session/entry/document relationship
-includes namespace and owning source, so identical IDs from different roots cannot mix. Namespace
-garbage collection is deferred; removing the index remains a full reset.
+Slugline fingerprints file dependencies by device, inode, size, nanosecond mtime and ctime,
+including companion-file presence. Devin and OpenCode use [per-session change keys](#database-change-keys).
+Codex adds a digest of each session's final title to its transcript fingerprint. An unreadable
+title index produces an agent-level `source_unavailable` diagnostic. Unchanged sessions can keep
+their previous titles. A session parsed during the outage gets a recheck.
 
-Antigravity discovers explicit conversation IDs from a private summary database snapshot and
-the native conversation and transcript directories. It resolves workspace, parent, title, archive
-status and expected step count once per discovery, carrying immutable per-conversation metadata in
-each `RawSession`. The fingerprint covers the conversation database and its SQLite sidecars, the
-two transcript exports and annotation, plus a hash of the resolved metadata and per-session
-metadata diagnostics in `title_mark`. Changes to unrelated summary rows leave healthy sessions
-reusable. Optional history and cache failures are discovery advisories, so deletion reconciliation
-can proceed and repairing those files clears the advisory on the next discovery.
+Antigravity combines the summary inventory with conversation files and transcript directories.
+Its fingerprint includes local files and a digest of resolved metadata and diagnostics. Unrelated
+summary changes can leave a session reusable. History and cache failures can appear as advisories.
+Slimetrail reports them as incomplete and can still reconcile deletions from a complete inventory.
+
+The index hashes the serialized roots into a namespace. Available prefixes are canonicalized.
+Missing or inaccessible suffixes retain their lexical identity. Every source, session, entry and
+document belongs to one namespace, so identical IDs from different roots stay separate.
 
 Refresh covers the selected agents before cwd/date/kind filtering. It discovers all of them first
 and estimates each agent's pending work (see [build estimates](performance.md#build-estimates)); the
@@ -157,124 +138,106 @@ table under the coverage the ingest ran at, when at least 1 MiB was parsed; a fa
 source adds nothing, and a rejected append resume that fell back to a full parse counts the whole
 transcript. The coverage a build uses is decided in one place: the index's stored coverage once any
 agent has a published generation, any source is stored or a coverage rebuild is pending, and
-otherwise the caller's coverage, so the first build's coverage choice applies. Unchanged sources
-reuse parsed entries. Changed sources are reparsed one at a time, streaming into a transactional
-savepoint; a transcript whose reader stored an append state and that only grew resumes where its
-last parse stopped (see [append mode](#append-mode)). A source is reused only when its cached
-identity, dependency list and fingerprint equal the ones discovery just observed and discovery
-attached no private snapshot to it, since an attached snapshot is a reader's request to reparse; the
-live dependencies are not fingerprinted again. A source stored for recheck is never reused, and
-`slimetrail index` also rechecks an append source whose prefix a query refresh only spot-checked. A
-partial source with an unchanged fingerprint is reused like a fresh one and its stored diagnostics
-are replayed, so the result stays incomplete until the source changes. Database dependencies are
-trusted at ingest, because the private snapshot's acquisition checks are their consistency boundary.
-A reader names its live transcript through `Source::transcript` (the JSONL readers for Claude,
-Codex, Cursor, Droid and Pi do), and that file is still checked: it is stat'ed just before and just
-after the parse, and is stable only if its device and inode are unchanged and it either grew or kept
-the same size, mtime and ctime. A same-size in-place rewrite, a truncation, a replacement or a
-removal is a change, as is a parse whose identity differs from discovery's when `Source::drifted`
-reports that the source's dependencies changed since discovery; otherwise such a parse fails.
-Cursor's transcript is checked even though its database is snapshotted. Antigravity also checks
-its per-conversation fingerprint before and after parsing, covering both exports, the database
-sidecars and annotation. A change retries once, at
-the same source path or else at the rediscovered source of the same identity (so a Codex rollout
-decompressed mid-refresh is reread from its plain file); repeated churn rolls back and marks
-coverage incomplete. A transcript appended during its parse is stored as stable with the
-discovery-time fingerprint, so the next refresh picks up the rest. Stable malformed sources may
-publish their good entries with persistent diagnostics. Failed old rows are retained for recovery
-but excluded from current query results.
+otherwise the caller's coverage, so the first build's coverage choice applies.
+
+`src/index/cache.rs` supplies Slugline with a `DiscoveryLookup` for the current namespace and
+exclusion policy. Reuse requires the same source, key, dependencies and fingerprint, with no
+pending recheck or attached snapshot. A stable partial parse can be reused. Slimetrail replays
+its diagnostics and the result stays incomplete. Full refreshes also verify database content
+hashes and revisit [spot-checked prefixes](#append-mode).
+
+`src/index/refresh.rs` streams each changed source into a savepoint. `parse_verified` checks the
+key, source and consecutive entry indexes. The file named by `Source::transcript` must keep its
+device and inode and either grow or keep its size, mtime and ctime across the parse. For a growing
+file, retaining the discovery fingerprint lets the next refresh pick up later writes. Database
+readers use the consistency checks on their snapshots. Antigravity also checks its dependencies
+before and after parsing.
+
+On a rejected resume, inconsistent parse or source change, Slimetrail discards provisional
+output, rediscovers without a cache lookup and retries from the start once. Refresh tries the
+same path first and then the same key. If several resumes fail, refresh and live search can share
+a complete retry inventory for files with no separate title mark. Each later retry checks the key,
+source, dependencies, fingerprint and reader's drift test before using that inventory. Sessions
+with title marks get fresh discovery. A changed identity or source drift, such as a
+Codex rollout decompressing during refresh, can produce `source_changed` and another inventory
+check on the next run. Repeated failure gives `source_unavailable` and hides the previous entries.
+Callback failures such as index write errors propagate directly.
 
 ## Excluded sessions
 
-`Context::exclusions` holds the parsed [exclusion list](user/excluding.md). Every reader builds an
-`exclude::Guard` from it and asks it about a path before opening or listing that path; shared
-databases filter listed IDs in SQL. A reader that left something out sets `Discovery::excluded`,
-which travels apart from diagnostics because those make a result incomplete. The API adds
-`sessions_excluded` after it has computed `incomplete`, and the note is never stored. The guard also
-records which entries it matched. A reader hands them on in `Discovery::matches`, and
-`exclude::Matches` works out which entries matched nothing in the stores the run enumerated. As a second
-line, `src/sources/mod.rs` wraps every reader when there is a list and drops excluded sessions the
-reader still found.
+`Context::exclusions` holds the [exclusion list](user/excluding.md) parsed by Slugline. Readers
+check paths and companion files before opening them and filter listed session payloads in shared
+databases. `IndexSession` also applies Slugline's `ExclusionMatcher` to discovered keys and
+dependencies. `Inventory.matches` reports omissions separately from coverage diagnostics.
+`src/exclude.rs` tracks which stores the run examined and which list entries matched. The API
+adds the informational `sessions_excluded` note after computing completeness.
 
-`src/index/scrub.rs` clears the index. `IndexSession::open` calls it before taking its shared lock,
-as does `tail` when an index exists, and `slimetrail forget` runs it for any list that is not
-empty, even if the index is already clear. It holds
-`lifecycle.lock` exclusively, so no other session, snapshot or background job is using the index
-while it deletes the rows in every namespace and their paths in stored diagnostics, merges the FTS5
-segments, and replaces the file with a `VACUUM INTO` copy. `src/index/postings.rs` merges and checks
-the copy. The write-ahead log is checkpointed and removed before the rename, since one
-left beside the new file would be replayed into it. It also adds the exclusions to every queued
-background job; a worker that took a job before then rechecks the queue after opening the index and
-starts over with the new exclusions.
+Each `sources.policy` value is the SHA-256 digest of the serialized effective list, including
+path aliases. A change to the list invalidates reuse and resume for sources indexed under another
+policy. The matcher also checks admitted sources and stored keys and dependencies before reads,
+including rows added by a concurrent process.
 
-The last step writes the exclusions to `exclusions.json`, with the index's current `refresh_seq`. An
-open whose list that file covers only checks that there are no matching rows. Index files of other
-versions are deleted without a rewrite. A writer updates the number after each increment, so a
-version that does not know the file makes it stale, and takes out the entries that match a session
-it is about to index. A refresh that drops any row removes the whole record, since an ordinary delete
-leaves text behind and the row may be a listed file's from before it was moved. With a list,
-`IndexSession::publish` then gives up its shared lock, scrubs, and takes the lock again. Refreshes run
-with a list are published with number 0, so that a process without one does not reuse them. With a list, a query does not reuse a refresh another process
-published either, and rows such a process added are withheld from every read
-([0008](decisions/0008-scrub-excluded-sessions-by-rewriting-the-index.md)).
+`src/index/scrub.rs` clears the index before `IndexSession::open` takes its shared lock. `tail`
+checks an existing index. `slimetrail forget` forces a scrub for a nonempty list. Under an exclusive
+`lifecycle.lock`, the scrub checks each namespace using its stored roots. It removes matching
+sources and diagnostics, using `matching_path` for stored paths and `mentioned_in` for text such as
+a `#session=` locator. It merges FTS5 segments, checks a `VACUUM INTO` copy and removes the
+checkpointed WAL before replacing the file. Other index versions and leftover staging are removed.
+Queued background jobs inherit the exclusions. A worker rechecks the queue after opening the index.
+
+`exclusions.json` records the cleared list and the index's current `refresh_seq`. A later open
+whose list the record covers checks for matching rows. A writer advances the sequence and drops
+any list entries that match a session it is about to index. Removing a stored session invalidates
+the record because a moved file can leave text behind. With a list, `IndexSession::publish` then
+releases its shared lock, scrubs and reacquires the lock. Refreshes with exclusions publish
+sequence 0. A query with a list runs its own refresh. See [ADR 0008](decisions/0008-scrub-excluded-sessions-by-rewriting-the-index.md).
 
 ## Reading without the index
 
-`slimetrail tail` (`api::tail`, in `src/index/tail.rs`) never opens an `IndexSession` and never creates
-the index directory ([0007](decisions/0007-tail-reads-without-the-index.md)). It shares
-`select` and `parse_verified` with exact reads in `src/index/exact.rs`: the same duplicate and
-completeness diagnostics, transcript stat check, identity check and contiguous entry indexes. It
-asks the reader to `Source::locate` the session. The default is a full `discover` with an empty
-cache. The JSONL readers walk the same roots and archives once but read only the headers of files
-whose name contains the id; if none of them is the session, they read every header. Cursor keeps
-only the transcript named after the id, since its id is the file stem. Inventory completeness
-therefore covers only the files read, and duplicate resolution (live, then newer, then path) runs
-among them. The session is parsed from its start, since entry indexes are positions in the whole
-session, keeping only the last N entries of the selected kinds in memory. An unstable parse is
-retried once; a second one returns `source_unavailable` without data. Antigravity, Cursor, Devin and
-OpenCode get staging, a `proc-*` directory with an `owner.lock`, like an index session's, under
-`Context::scratch_dir`, which the CLI sets to `slimetrail-tail-<euid>` under `TMPDIR`. Each such
-call sweeps the directories of dead processes there, so database copies from a killed `tail` are
-removed by the next one. The sweep removes any dead `proc-*` directory it finds, so the scratch
-directory must belong to slimetrail alone and pass the same canonical source-overlap check as an index.
+`slimetrail tail` uses `src/index/tail.rs` to read directly from the store. It checks an existing
+index only to clear excluded sessions. It shares selection and parse verification with exact
+reads. It calls `Source::inventory` with the requested key and no lookup. Claude, Codex, Droid
+and Pi check headers of files whose names contain the ID and fall back to the remaining headers
+when none match. Cursor uses the exact file stem. Completeness covers that lookup and parse.
+
+The reader parses from the start to preserve entry indexes. Slimetrail keeps the last N entries
+of the selected kinds in memory. An inconsistent parse triggers one retry. A second failure
+returns `source_unavailable` without data.
+
+Antigravity, Cursor, Devin and OpenCode use a private `proc-*` directory under
+`Context::scratch_dir`. The CLI sets it to `slimetrail-tail-<euid>` under `TMPDIR`. Each call can
+sweep abandoned copies there. The scratch directory must belong to Slimetrail alone and pass the
+same source-overlap check as an index.
 
 ## Append mode
 
-Append mode applies to uncompressed Claude, Codex, Droid and Pi transcripts, whose shared JSONL
-reader stores a `SourceState::Append` with each parse. It records the length of the transcript's
-complete, newline-terminated prefix, a SHA-256 digest of each 1 MiB chunk of that prefix
-(`PREFIX_CHUNK`), whether the prefix was last only spot-checked, its line, entry and malformed-line
-counts, the file's device and inode, a fingerprint of the companion files whose change forces a full
-reparse (Droid settings), and the session metadata as of that boundary. `sources.state` holds it in
-a versioned envelope; a state that does not decode or has another version means a full reparse. When
-a source with an append state is not reused, refresh hands the state to the reader. The reader opens
-the transcript once and resumes only if the device and inode match, the file is at least as long as
-the prefix, the companion fingerprint is unchanged, and the chunks it checks, read through that
-handle, hash to their stored digests. A query refresh checks the first chunk and the chunks
-overlapping the last 1 MiB of the prefix: a prefix of up to 2 MiB is checked in full, and a longer
-one costs at most 3 MiB of hashing however long the transcript grows. `slimetrail index` checks
-every chunk, and also resumes (with a whole-prefix check) every source whose prefix was only
-spot-checked, even when its fingerprint is unchanged. That is a deliberate trade-off: an in-place
-rewrite confined to the unchecked middle of a prefix longer than 2 MiB, in the same file and not
-shrinking it, is not detected by query refreshes, which keep the entries indexed from the old bytes
-until `slimetrail index` finds the mismatch and reparses the transcript in full. On success the
-reader parses only the tail and numbers entries after the stored count. The index deletes only the
-entries at or after that count and the native-title document, updates the session row in place, and
-writes the new state in the same savepoint. Any mismatch is rejected before an entry is emitted, and
-a resumed parse that fails for any other reason is rejected as well; the savepoint rolls back and
-the source is reparsed in full. A final line without a newline is parsed and indexed but left out of
-the state, so it is reread once completed. A final line without a newline that is not valid JSON is
-skipped while the file was modified less than 10 minutes before the command started
-(`Context.now_ms`), and the parse sets `recheck` without a diagnostic. Readers set `recheck`
-whenever a parse result depends on something outside the session's fingerprinted dependencies:
-besides such a recent torn line, an unreadable Codex title index and unreadable Cursor `store.db`
-metadata. A source stored for recheck is visible but never reused, so each refresh rereads it
-(resuming when it has an append state) until the line is completed or old enough to count as
-malformed, or the metadata is readable again. The torn-line rule also applies to Cursor transcripts
-and, through the title index, to every Codex session parsed while the title index ends in such a
-line. Codex index titles are reapplied on every parse, so a title change resumes with no new bytes.
-Compressed `.jsonl.zst` rollouts and Cursor transcripts always reparse in full: Cursor's last entry
-takes a fallback timestamp from metadata and its `store.db` changes constantly.
+Plain Claude, Codex, Droid and Pi JSONL supports append checkpoints. `sources.state` wraps a
+Slugline `AppendState` or a database content hash in a versioned envelope. The checkpoint stores
+the byte offset through the last newline, line and entry counts, malformed-line count, session
+metadata, file identity, companion fingerprint and SHA-256 digests of 1 MiB chunks. It also
+tracks whether any prefix bytes still need a full check. A zero-byte, undecodable or outdated
+checkpoint starts a fresh read.
+
+Slimetrail pairs `AppendState::options` with `AppendObserver::resume` from the same checkpoint.
+Slugline checks the header before verifying the prefix. A missing or late header can require a
+scan of the entire file. A header first appearing beyond the checkpoint rejects the resume because
+it can change earlier entry origins. File replacement, truncation, changed Droid settings or a
+digest mismatch also trigger a full read.
+
+- `PrefixCheck::Ends` applies to search and query refreshes. It hashes the first chunk and the
+  chunks overlapping the last MiB. This checks up to 2 MiB in full and hashes at most 3 MiB
+  overall. The byte estimate covers hashing alone. An edit confined to the unchecked middle of
+  a longer prefix can survive until an explicit index run.
+- `PrefixCheck::Whole` applies to `slimetrail index` and resumes for `read` and `entries`. An
+  explicit index run also rechecks earlier spot checks even if the fingerprint is unchanged.
+
+A successful resume keeps entries below the checkpoint count and replaces the provisional suffix
+and native title. Slimetrail commits the new state with the rows. A valid final line without a
+newline can appear in results and is reread on resume. An invalid line ending in a newline counts
+as malformed immediately. In a plain file modified less than 10 minutes before `Context.now_ms`,
+an invalid final line without a newline triggers a recheck without a diagnostic. After that it
+counts as malformed. Codex title lookup runs after the checkpoint, so a rename can resume with no
+new transcript bytes. Compressed Codex rollouts, Cursor and Antigravity use full reads when changed.
 
 ## Generations and visibility
 
@@ -290,49 +253,45 @@ deletion of missing sources. When enumeration is incomplete, fresh and partial s
 the run whose generation is at least the published one are moved up to the new generation at the end
 of the agent's run, so a source a partial inventory omitted stays visible. A restart refreshes again
 before querying, so interrupted ingestion does not silently present mixed generations as complete.
-Source modules receive cache metadata and never open the index.
+Slugline receives cache metadata through `DiscoveryLookup`. Slimetrail alone opens the index.
 
 ## Index storage and search
 
-The current file is `index-v8.sqlite3`, created with `auto_vacuum=INCREMENTAL` before any table and
+The current file is `index-v9.sqlite3`, created with `auto_vacuum=INCREMENTAL` before any table and
 kept in WAL mode, so the `-wal` and `-shm` sidecars sit beside it. Every connection uses
 `synchronous=NORMAL` (corruption-safe in WAL, and the index is disposable), `foreign_keys=ON`,
 `secure_delete=FAST`, a 64 MiB `journal_size_limit` and a 30 s busy timeout. `secure_delete=FAST`
 zeroes deleted content on the b-tree pages it occupied when that costs no extra I/O, and every
 refresh that writes ends with `PRAGMA incremental_vacuum`, which removes free pages from the file,
 so deleted transcript text does not linger in the database file's free pages. Deleted postings do
-linger in the FTS5 segments until SQLite merges them. Schema, parser and
-search normalization changes can require a new index version. The index version is independent of
-JSON protocol version 1. Version 8 rebuilds the cache because adding the Antigravity CLI store root
-changes every root namespace. A coverage rebuild decodes persisted
-session metadata to recreate title documents.
+linger in the FTS5 segments until SQLite merges them.
+
+Version 9 rebuilds the cache from native stores for Slugline's entry origins, automation flags and
+titles. It adds `entries.origin` and `sources.policy`. The JSON protocol uses version 1. Schema,
+reader and search normalization changes can require a new index version.
 
 Within a version, `PRAGMA application_id` marks the table layout. An index with the current version
 and an older layout is deleted at open and rebuilt once the process acquires the exclusive lifecycle
 lock. Commands fail with exit 2 if that layout is still present when they try to read it. The
-non-versioned `lifecycle.lock` covers all versions. Slimetrail keeps an older index until v8 holds a
+non-versioned `lifecycle.lock` covers all versions. Slimetrail keeps an older index until v9 holds a
 visible published session and a later open acquires the exclusive lock. Pruning removes only exact
 recognized older index filenames, with sidecars removed before their database. Newer versions are
 preserved, except when [excluded sessions](#excluded-sessions) are cleared.
 
-Entries hold original text, which `read` and `entries` return in full. Each entry also records
-whether it is ordinary text, a tool result, or a duplicate (Claude's string `toolUseResult`
-repeating the same record's `tool_result`). A tool result's text is stored split in two columns
-whatever the coverage: `text` up to its last 2 KB and `text_tail` after it, with `tail_start`
-recording the split; reads concatenate them. That stored text is distinct from the searchable text.
-`src/index/coverage.rs::searchable_start` decides, per coverage, whether an entry is searchable and
-from which byte offset. A search document stores that offset as `text_start`, plus flags for
-non-ASCII/NUL data in the searchable slice `text[text_start..]`, but no copy of the text. Native
-titles produce one search document per session, with `text_start = 0`; derived titles do not. The
-FTS5 table is contentless (`content=''`, `contentless_delete=1`). The writer inserts the
-ASCII-lowercased slice into it directly, so the index holds trigram postings but no normalized copy
-of the searchable text. A delete trigger on search documents removes their postings, including for
-cascaded deletes. `verify_integrity` runs SQLite's integrity, foreign-key and FTS5 integrity checks
-and checks that documents and FTS rows have equal counts. It then takes a deterministic sample of up
-to 100 documents, evenly strided by `document_id`, recomputes each one's searchable slice from its
-entry or title, and checks its non-ASCII and NUL flags, the entry's stored tail split and that its
-first trigram matches. The document child-key index includes entry index, avoiding growing
-per-session scans during deferred foreign-key checks.
+Entries hold normalized text, origin and automation. Slugline's `Searchable` marks ordinary text,
+tool results and duplicates such as Claude's `toolUseResult` repeating a `tool_result`. A tool
+result's text is stored in two columns at every coverage. `text` holds the prefix and `text_tail`
+holds the last 2 KB, with `tail_start` recording the split. Reads concatenate them.
+`src/index/coverage.rs::searchable_start` selects the searchable slice. A search document stores
+its offset `text_start` and whether it contains a NUL. Only native titles get their own search
+document. A coverage rebuild decodes stored session metadata to recreate those documents.
+
+The contentless FTS5 table (`content=''`, `contentless_delete=1`) holds trigram postings over
+folded text. A delete trigger removes postings for deleted search documents, including cascades.
+`verify_integrity` checks SQLite integrity, foreign keys, FTS5 and document counts. It samples up
+to 100 documents by `document_id` to check the NUL flag, tail split and first searchable trigram.
+The document child-key index includes entry index, avoiding growing per-session scans during
+deferred foreign-key checks.
 
 Coverage applies to the whole index and is stored in the one-row `settings` table. A new index takes
 the configured coverage. After that, queries use the index's stored coverage even when the config
@@ -396,14 +355,14 @@ and coverage. Admission uses the merged indexed prefix, live tail and current na
 title. Ranked search reduces complete live hits to the requested top N as sessions finish. Appended
 sessions retain counts and bounded snippets until their indexed prefix is merged.
 
-The CLI and Query-mode API resolve an exact ref against the selected native store. Read and entries
-reuse a current indexed session; changed records are staged privately and validated before the first
-entry is delivered. A read window passes inclusive ordinal bounds through this same visitor:
-SQLite selects the bounded rows, and a live parse validates every emitted ordinal and reaches its
-final status but stages only entries in range. An append clips its verified indexed prefix and
-stages the in-range tail in the same order. Coverage diagnostics still describe the source, not
-just the window. The renderer applies the mode after the bounds and counts characters only in what
-it renders. Anchor presence and visibility are checked separately from source completeness.
+The CLI and Query-mode API resolve an exact ref against the selected agent's full inventory.
+`read` and `entries` reuse current indexed sessions. They stage changed entries privately and
+validate them before delivery. A read window passes inclusive ordinal bounds through this same
+visitor. SQLite selects the bounded rows. A live parse validates every emitted ordinal and reaches
+its final status, staging only entries in range. An append clips its verified indexed prefix and
+stages the in-range tail in the same order. Coverage diagnostics describe the whole source. The
+renderer applies the mode after the bounds and counts characters only in what it renders. Anchor
+presence and visibility are checked separately from source completeness.
 
 After releasing the search snapshot, the CLI schedules maintenance for the agents with pending
 changes. A paused output consumer can hold that snapshot until it finishes reading. Foreground
@@ -453,31 +412,20 @@ Timeline selects event metadata only, retaining in-window events and missing-tim
 
 ## Private SQLite snapshots
 
-Original agent databases are **never opened through SQLite**, even with `mode=ro`: SQLite could
-create or modify native sidecars. Instead `src/sources/sqlite.rs` retains read-only OS handles for
-the DB/WAL and observes SHM/rollback-journal metadata. It captures all pre-copy identities and
-timestamps, then copies the DB and WAL with `std::fs::copy`, which tries an APFS clone
-(`fclonefileat`) on macOS and `copy_file_range` (a reflink on btrfs/XFS) on Linux. A copy whose
-length differs from the captured length is rejected as changed during copy. `fs::copy` reopens the
-source by path, so it is not tied to the retained handles; the post-copy check compares both the
-path's and the retained handles' identities and timestamps with the captured ones, which detects a
-replacement made before or during the copy. Length mismatches, replacements or churn reject the
-attempt; it retries once. Source SHM contents are never copied.
+SQLite can create or modify sidecars even with `mode=ro`. Slugline opens only private copies through
+SQLite. Its `sources::sqlite` captures the DB, WAL, SHM and rollback journal metadata. With
+exclusions, it copies the DB and any WAL from retained handles. Otherwise it uses
+`std::fs::copy`, which can use APFS clones or Linux reflinks. The copy must match the captured
+length. Slugline checks both paths and handles for replacement or churn and retries once on
+failure. It leaves SHM contents behind and rejects nonempty rollback journals.
 
-Accepted copies live in fresh 0700 directories under the session's own staging directory (for
-`tail`, its scratch directory), with 0600 files. `fs::copy` carries the source's mode across, so
-each copy is set to 0600 immediately; the 0700 directory protects it in between. SQLite opens only
-the private copy read-write for WAL recovery, then enables `query_only`; its locks and sidecars stay
-private. Shared snapshot handles let all changed sessions from one backing database use the same
-accepted copy. A snapshot disappears when the last discovery or session holding it is dropped: right
-after the build gate for agents not ingested next (see refresh above), otherwise after the agent's
-ingest. Startup removes only abandoned staging in that index's staging directory (see above), and
-`tail` only in its own `slimetrail-tail-<euid>` directory, never other temporary directories.
+Snapshots live in private 0700 directories under the session's staging directory, with 0600 files.
+Slugline opens the copy read-write for WAL recovery with `trusted_schema=OFF` and then enables
+`query_only`. Sessions from the same database can share a snapshot. The last handle releases the
+copy. Startup sweeps abandoned staging in the index directory. `tail` uses its own scratch space.
 
-Clean rollback-mode databases are supported; a nonempty rollback journal is rejected rather than
-attempting potentially unsafe recovery, including recovery involving original master-journal paths.
-This is metadata-validated quiescence, not an atomic OS snapshot or protection against adversarial
-metadata forgery. A continuously changing source can remain unavailable.
+A snapshot relies on stable file metadata throughout the copy. A continuously changing source
+can remain unavailable.
 
 ## Database change keys
 
@@ -498,13 +446,14 @@ Devin discovery reads a per-session change key from the snapshot in one pass. Th
 session's `message_nodes` row count, maximum `node_id` and maximum `rowid`, plus its `sessions` row
 (title, working directory, creation time, `last_activity_at`, `main_chain_id`). A subagent child
 `ID/AGENT` uses its parent's key plus its `subagent_heads` `chain_node_id` and `updated_at` when
-that column exists. The source fingerprint is the SHA-256 of that key, so only sessions whose key
-changed get the snapshot and are reparsed. Each Devin parse also stores a content hash in
-`sources.state`, covering every `message_nodes` column the parse reads for the rows it loads plus
-the `sessions` row and, for a child, its head row. Query refreshes trust the change key. `slimetrail
-index` additionally recomputes the content hash of every session it would otherwise reuse and
-reparses any whose hash differs, so an in-place edit that leaves the change key unchanged is picked
-up only by `slimetrail index`.
+that column exists. A listed child restricts node counts and hashes to the main chain and visible
+siblings, including their compaction history.
+
+The source fingerprint is the SHA-256 of the change key. Each parse also stores a content hash
+in `sources.state`, covering the columns read for the selected nodes, the `sessions` row and, for
+a child, its head row. Query refreshes trust the change key. `slimetrail index` also recomputes
+the content hash of every session it would otherwise reuse and reparses any whose hash differs.
+This catches in-place edits that leave the change key unchanged.
 
 OpenCode's per-session key covers the fields the reader uses from `session_v2` (including
 `revert`, `title` and `time_updated`), the `session_message` row count, maximum `seq`, maximum

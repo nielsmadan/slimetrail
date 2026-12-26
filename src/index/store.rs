@@ -221,8 +221,8 @@ pub(super) struct Cached {
     pub diagnostics: BTreeMap<String, Vec<Diagnostic>>,
 }
 
-pub(super) fn cache(connection: &Connection, namespace: &str, agent: Agent) -> Result<Cached> {
-    let rows = cached(connection, namespace, agent, false)?;
+pub(super) fn cache(connection: &Connection, index: &IndexSession, agent: Agent) -> Result<Cached> {
+    let rows = cached(connection, index, agent, false)?;
     let diagnostics = rows
         .iter()
         .filter(|(_, (_, diagnostics))| !diagnostics.is_empty())
@@ -242,10 +242,10 @@ pub(super) fn cache(connection: &Connection, namespace: &str, agent: Agent) -> R
 
 pub(super) fn rechecked(
     connection: &Connection,
-    namespace: &str,
+    index: &IndexSession,
     agent: Agent,
 ) -> Result<BTreeMap<String, CachedSource>> {
-    Ok(cached(connection, namespace, agent, true)?
+    Ok(cached(connection, index, agent, true)?
         .into_iter()
         .map(|(source, (cached, _))| (source, cached))
         .collect())
@@ -253,17 +253,18 @@ pub(super) fn rechecked(
 
 fn cached(
     connection: &Connection,
-    namespace: &str,
+    index: &IndexSession,
     agent: Agent,
     recheck: bool,
 ) -> Result<BTreeMap<String, (CachedSource, Vec<Diagnostic>)>> {
-    let mut statement = connection.prepare("SELECT s.id,s.source,s.dependencies,s.fingerprint,s.state,s.diagnostics FROM sources s JOIN sessions t ON t.namespace=s.namespace AND t.agent=s.agent AND t.id=s.id AND t.source=s.source WHERE s.namespace=?1 AND s.agent=?2 AND s.status IN (?3,?4) AND s.recheck=?5")?;
+    let mut statement = connection.prepare("SELECT s.id,s.source,s.dependencies,s.fingerprint,s.state,s.diagnostics FROM sources s JOIN sessions t ON t.namespace=s.namespace AND t.agent=s.agent AND t.id=s.id AND t.source=s.source WHERE s.namespace=?1 AND s.agent=?2 AND s.status IN (?3,?4) AND s.recheck=?5 AND s.policy=?6")?;
     let mut rows = statement.query(params![
-        namespace,
+        index.namespace,
         agent.as_str(),
         SourceStatus::Fresh.as_str(),
         SourceStatus::Partial.as_str(),
-        recheck
+        recheck,
+        index.policy
     ])?;
     let mut by_source = BTreeMap::new();
     while let Some(row) = rows.next()? {
@@ -273,7 +274,6 @@ fn cached(
                 agent,
                 id: row.get(0)?,
             },
-            source: source.clone(),
             dependencies: decode(&row.get::<_, String>(2)?)?,
             fingerprint: decode(&row.get::<_, String>(3)?)?,
             state: row
@@ -470,19 +470,19 @@ pub(super) fn publish_run(
 
 pub(super) fn source(
     connection: &Connection,
-    namespace: &str,
+    index: &IndexSession,
     raw: &RawSession,
     status: SourceStatus,
     diagnostics: &[Diagnostic],
     generation: i64,
     state: Option<&SourceState>,
 ) -> Result<()> {
-    connection.execute("INSERT INTO sources(namespace,agent,source,id,dependencies,fingerprint,status,recheck,diagnostics,generation,state) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11) ON CONFLICT(namespace,agent,source) DO UPDATE SET id=excluded.id,dependencies=excluded.dependencies,fingerprint=excluded.fingerprint,status=excluded.status,recheck=excluded.recheck,diagnostics=excluded.diagnostics,generation=excluded.generation,state=excluded.state",
-        params![namespace,raw.key.agent.as_str(),raw.source,raw.key.id,encode(&raw.dependencies)?,encode(&raw.fingerprint)?,status.as_str(),status.recheck(),encode(&diagnostics)?,generation,state.map(encode_state).transpose()?])?;
+    connection.execute("INSERT INTO sources(namespace,agent,source,id,dependencies,fingerprint,status,recheck,diagnostics,generation,state,policy) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12) ON CONFLICT(namespace,agent,source) DO UPDATE SET id=excluded.id,dependencies=excluded.dependencies,fingerprint=excluded.fingerprint,status=excluded.status,recheck=excluded.recheck,diagnostics=excluded.diagnostics,generation=excluded.generation,state=excluded.state,policy=excluded.policy",
+        params![index.namespace,raw.key.agent.as_str(),raw.source,raw.key.id,encode(&raw.dependencies)?,encode(&raw.fingerprint)?,status.as_str(),status.recheck(),encode(&diagnostics)?,generation,state.map(encode_state).transpose()?,index.policy])?;
     Ok(())
 }
 
-/// Whether the rows it deleted include those of another file or another session.
+/// Returns true if a deleted row matched only the session ID or only the source.
 pub(super) fn delete_session(
     connection: &Connection,
     namespace: &str,
@@ -574,8 +574,8 @@ pub(super) fn entry(
     let (head, tail) = entry
         .text
         .split_at(stored_split(entry.searchable, &entry.text));
-    connection.prepare_cached("INSERT INTO entries(namespace,agent,id,source,entry_index,source_id,timestamp,timestamp_raw,role,kind,subtype,tool_name,automated,searchable,tail_start,text_tail,text) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)")?
-        .execute(params![namespace,owner.agent,owner.id,owner.source,index,entry.source_id,entry.timestamp,entry.timestamp_raw,entry.role,entry.kind.as_str(),entry.subtype,entry.tool_name,entry.automated,searchable_name(entry.searchable),head.len(),tail,head])?;
+    connection.prepare_cached("INSERT INTO entries(namespace,agent,id,source,entry_index,source_id,timestamp,timestamp_raw,role,kind,subtype,tool_name,automated,searchable,tail_start,text_tail,text,origin) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)")?
+        .execute(params![namespace,owner.agent,owner.id,owner.source,index,entry.source_id,entry.timestamp,entry.timestamp_raw,entry.role,entry.kind.as_str(),entry.subtype,entry.tool_name,entry.automated,searchable_name(entry.searchable),head.len(),tail,head,entry.origin.as_str()])?;
     entry_document(
         connection,
         owner,
@@ -847,9 +847,12 @@ impl IndexSession {
         );
         let mut statement = self.connection.prepare(&sql)?;
         let mut rows = statement.query([&self.namespace])?;
+        let matcher = self.matcher();
         while let Some(row) = rows.next()? {
             let session: Session = decode(&row.get::<_, String>(0)?)?;
-            if self.readable(session.key.agent) && !self.withholds(&session.key, row, 1)? {
+            if self.readable(session.key.agent)
+                && !self.withholds(&session.key, row, matcher.as_ref())?
+            {
                 emit(session)?;
             }
         }
@@ -857,6 +860,14 @@ impl IndexSession {
     }
 
     pub fn session(&self, key: &SessionKey) -> Result<Option<Session>> {
+        self.session_with(key, self.matcher().as_ref())
+    }
+
+    fn session_with(
+        &self,
+        key: &SessionKey,
+        matcher: Option<&slugline::ExclusionMatcher<'_>>,
+    ) -> Result<Option<Session>> {
         self.ready(key.agent)?;
         let sql = format!(
             "SELECT x.metadata,s.dependencies FROM sessions x {VISIBLE} AND x.agent=?2 AND x.id=?3"
@@ -866,25 +877,48 @@ impl IndexSession {
         let Some(row) = rows.next()? else {
             return Ok(None);
         };
-        if self.withholds(key, row, 1)? {
+        if self.withholds(key, row, matcher)? {
             return Ok(None);
         }
         decode(&row.get::<_, String>(0)?).map(Some)
     }
 
+    pub(crate) fn matcher(&self) -> Option<slugline::ExclusionMatcher<'_>> {
+        let ctx = &self.context;
+        (!ctx.exclusions.is_empty()).then(|| ctx.exclusions.matcher(&ctx.roots, &ctx.cwd))
+    }
+
     /// Covers rows another process added without this session's exclusions.
-    fn withholds(&self, key: &SessionKey, row: &Row<'_>, dependencies: usize) -> Result<bool> {
-        if self.context.exclusions.is_empty() {
+    fn withholds(
+        &self,
+        key: &SessionKey,
+        row: &Row<'_>,
+        matcher: Option<&slugline::ExclusionMatcher<'_>>,
+    ) -> Result<bool> {
+        let Some(matcher) = matcher else {
             return Ok(false);
-        }
-        let dependencies: Vec<PathBuf> = decode(&row.get::<_, String>(dependencies)?)?;
-        let withheld = self.guard.excludes(key, &dependencies);
+        };
+        let dependencies: Vec<PathBuf> = decode(&row.get::<_, String>(1)?)?;
+        let matching = matcher.matching(key, &dependencies);
+        let withheld = !matching.is_empty();
+        self.matches.borrow_mut().add_entries(&matching);
         self.note_excluded(withheld);
         Ok(withheld)
     }
 
-    fn unreadable(&self, key: &SessionKey) -> Result<bool> {
-        Ok(!self.context.exclusions.is_empty() && self.session(key)?.is_none())
+    fn unreadable(
+        &self,
+        key: &SessionKey,
+        matcher: Option<&slugline::ExclusionMatcher<'_>>,
+    ) -> Result<bool> {
+        if self.context.exclusions.is_empty() {
+            return Ok(false);
+        }
+        let session = match matcher {
+            Some(matcher) => self.session_with(key, Some(matcher))?,
+            None => self.session(key)?,
+        };
+        Ok(session.is_none())
     }
 
     pub fn visit_entries(
@@ -902,7 +936,7 @@ impl IndexSession {
         emit: &mut dyn FnMut(Entry) -> Result<()>,
     ) -> Result<()> {
         self.ready(key.agent)?;
-        if self.unreadable(key)? {
+        if self.unreadable(key, None)? {
             return Ok(());
         }
         let (predicate, sqlite_bounds) = if let Some(bounds) = bounds {
@@ -918,7 +952,7 @@ impl IndexSession {
             ("", None)
         };
         let sql = format!(
-            "SELECT x.entry_index,x.source_id,x.timestamp,x.timestamp_raw,x.role,x.kind,x.subtype,x.tool_name,x.automated,x.text||x.text_tail,x.searchable FROM entries x {VISIBLE} AND x.agent=?2 AND x.id=?3{predicate} ORDER BY x.entry_index"
+            "SELECT x.entry_index,x.source_id,x.timestamp,x.timestamp_raw,x.role,x.kind,x.subtype,x.tool_name,x.automated,x.text||x.text_tail,x.searchable,x.origin FROM entries x {VISIBLE} AND x.agent=?2 AND x.id=?3{predicate} ORDER BY x.entry_index"
         );
         let mut statement = self.connection.prepare(&sql)?;
         let agent = key.agent.to_string();
@@ -938,10 +972,11 @@ impl IndexSession {
         key: &SessionKey,
         since: i64,
         until: i64,
+        matcher: Option<&slugline::ExclusionMatcher<'_>>,
         emit: &mut dyn FnMut(Event) -> Result<()>,
     ) -> Result<()> {
         self.ready(key.agent)?;
-        if self.unreadable(key)? {
+        if self.unreadable(key, matcher)? {
             return Ok(());
         }
         let sql = format!(
@@ -971,7 +1006,7 @@ impl IndexSession {
         emit: &mut dyn FnMut(Document) -> Result<()>,
     ) -> Result<()> {
         self.ready(key.agent)?;
-        if self.unreadable(key)? {
+        if self.unreadable(key, None)? {
             return Ok(());
         }
         self.matching_documents(std::slice::from_ref(key), candidate_literal, emit)
@@ -1296,6 +1331,7 @@ fn read_entry(row: &Row<'_>, key: &SessionKey) -> Result<Entry> {
         subtype: row.get(6)?,
         tool_name: row.get(7)?,
         automated: row.get(8)?,
+        origin: row.get::<_, String>(11)?.parse()?,
         text: row.get(9)?,
         searchable: parse_searchable(&row.get::<_, String>(10)?)?,
     })
@@ -1651,7 +1687,7 @@ mod tests {
         }
         let mut events = Vec::new();
         index
-            .visit_events(&keys[1], 0, i64::MAX, &mut |event| {
+            .visit_events(&keys[1], 0, i64::MAX, None, &mut |event| {
                 events.push(event.timestamp);
                 Ok(())
             })

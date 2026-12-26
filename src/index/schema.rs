@@ -11,8 +11,8 @@ use std::{
     time::Duration,
 };
 
-pub const VERSION: u32 = 8;
-pub const DATABASE: &str = "index-v8.sqlite3";
+pub const VERSION: u32 = 9;
+pub const DATABASE: &str = "index-v9.sqlite3";
 const LAYOUT: i32 = 2;
 const SIDECARS: [&str; 3] = ["-wal", "-shm", "-journal"];
 
@@ -28,7 +28,7 @@ CREATE TABLE refresh_runs(
 );
 CREATE TABLE sources(
  namespace TEXT NOT NULL, agent TEXT NOT NULL, source TEXT NOT NULL,
- id TEXT NOT NULL, dependencies TEXT NOT NULL, fingerprint TEXT NOT NULL,
+ id TEXT NOT NULL, dependencies TEXT NOT NULL, fingerprint TEXT NOT NULL, policy TEXT NOT NULL,
  status TEXT NOT NULL, recheck INTEGER NOT NULL DEFAULT 0, diagnostics TEXT NOT NULL, generation INTEGER NOT NULL, state TEXT,
  PRIMARY KEY(namespace,agent,source),
  FOREIGN KEY(namespace,agent) REFERENCES refresh_runs(namespace,agent)
@@ -42,7 +42,7 @@ CREATE TABLE sessions(
 CREATE TABLE entries(
  namespace TEXT NOT NULL, agent TEXT NOT NULL, id TEXT NOT NULL, source TEXT NOT NULL,
  entry_index INTEGER NOT NULL, source_id TEXT NOT NULL, timestamp INTEGER, timestamp_raw TEXT,
- role TEXT NOT NULL, kind TEXT NOT NULL, subtype TEXT, tool_name TEXT, automated INTEGER NOT NULL,
+ role TEXT NOT NULL, kind TEXT NOT NULL, subtype TEXT, tool_name TEXT, automated INTEGER NOT NULL, origin TEXT NOT NULL,
  searchable TEXT NOT NULL, tail_start INTEGER NOT NULL, text_tail TEXT NOT NULL, text TEXT NOT NULL,
  PRIMARY KEY(namespace,agent,id,source,entry_index),
  FOREIGN KEY(namespace,agent,id,source) REFERENCES sessions(namespace,agent,id,source) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED
@@ -397,7 +397,7 @@ pub(super) fn replace_with_copy(
     let target = copy
         .to_str()
         .ok_or_else(|| Error::InvalidArgument("index directory path is not valid UTF-8".into()))?;
-    // Emptied before the copy to save its space, and because a log beside the new file would be replayed into it.
+    // Truncate the WAL to free space for the copy.
     connection.busy_timeout(Duration::from_secs(1))?;
     let busy: bool = connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
     if busy {
@@ -415,6 +415,7 @@ pub(super) fn replace_with_copy(
     fs::File::open(&copy)
         .and_then(|file| file.sync_all())
         .map_err(|e| io(&copy, e))?;
+    // Remove the old WAL before renaming the copy to prevent replay against the new database.
     for suffix in SIDECARS {
         remove(&directory.join(format!("{DATABASE}{suffix}")))?;
     }

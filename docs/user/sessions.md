@@ -38,9 +38,9 @@ Each call reads the session as it is at that moment. A rewritten transcript can 
 between calls; there is no continuation token pinned to a revision. An offset past the end returns
 an empty page.
 
-`read` and `entries` resolve the ref against the agent's store directly, so a session is readable as
-soon as it exists, even before it is indexed and while another process is updating the index. Scope,
-`--app`, `--days`, `--kind`, `--branch` and `--archived` do not filter an explicit ref, but
+`read` and `entries` check the selected agent's full inventory. They reuse a current indexed
+session or read new and changed sessions from the store, even during an index update. Scope,
+`--app`, `--days`, `--kind`, `--branch` and `--archived` do not filter an explicit ref. When given,
 `--agent` must include its agent.
 
 ## Read an entry window
@@ -77,6 +77,11 @@ text. It writes the entries first and the session metadata and completeness fiel
 consumer must read to the end of the document and check the exit code. See [JSON
 output](json.md#entry).
 
+One record can yield several entries. A Claude system reminder followed by a question yields
+automated metadata and a user message. `read --mode lite` shows the question. `--mode full` also
+shows the reminder. A wrapped slash command appears as command text, with its local output as
+separate metadata.
+
 ## Read the last entries
 
 ```sh
@@ -89,25 +94,32 @@ slimetrail tail claude:SESSION_ID -n 20 --kind message,tool --format json
 --around-entry`. `--kind` keeps only entries of those kinds before counting; text output prints
 each entry's text.
 
-`tail` never creates the index, and opens an existing one only to [clear excluded
-sessions](excluding.md) from it, so it suits an app that bundles slimetrail just to show
-recent context: it reads the session from the agent's store on every call. Without an exclusion list it ignores `--index-dir`,
-and it always ignores every filter flag except `--kind`, and `--agent`, when given, must include the session's agent.
-For Claude, Codex, Droid and Pi it writes nothing. For Antigravity, Cursor, Devin and OpenCode it
-writes private copies of the databases it reads, in a per-user `slimetrail-tail-UID` directory under `TMPDIR` (or
-the system temporary directory). Each call removes its own copies, and the next call removes any
-left by a killed one. To find the session, `tail` checks only transcripts whose file name contains
-the session id, including archived copies; a live transcript still wins over an archived one. For
-Claude, Codex, Droid and Pi, when none of them is the session, `tail` reads the header of every
-transcript in the store, which can take seconds on a large Codex store; Cursor names every
-transcript after its session, so it never needs that. Devin and OpenCode look up the session in
-their database. Antigravity looks up the requested conversation and its parent metadata, then reads
-the corresponding native database and transcript exports. A copy of a session saved under a file
-name without its id is not considered when a transcript named after the id exists.
+`tail` reads the requested session from its store on every call. It opens an existing index only
+to [clear excluded sessions](excluding.md). Without an exclusion list it ignores `--index-dir`.
+Only `--kind` filters the entries. The agent in the requested ref must be among those selected by
+`--agent`. If you omit `--agent`, the refs in `--session` select their agents. For example,
+`tail codex:s --session claude:t` exits 2 because `--session` selects only Claude.
 
-Because only those transcripts are read, a damaged transcript elsewhere in the store does not make
-the result incomplete. An unreadable store or a source that keeps changing while it is read returns
-`session: null` with exit 1; an id the complete store does not contain exits 2.
+For Antigravity, Cursor, Devin and OpenCode, it stages private database copies under
+`slimetrail-tail-UID` in `TMPDIR` or the system temporary directory. Each call removes its own
+copies. The next call clears copies left by an interrupted read.
+
+For Claude, Codex, Droid and Pi, `tail` checks filenames containing the ID, including archived
+copies. A live match wins among those files. If none matches, it checks the remaining headers,
+which can take seconds on a large store. A renamed copy can therefore go unnoticed. Cursor looks
+up the exact file stem. Devin and OpenCode look up the session in their database. Antigravity
+checks the requested conversation and parent metadata, then reads the native steps and available
+exports.
+
+Completeness covers the lookup and the session read. A damaged transcript elsewhere can fall
+outside this scope. A missing ref in a complete inventory gives exit 2. Incomplete results give
+exit 1. For example, if the live Codex directory is missing, `tail` can return a matching archived
+session and its entries with a diagnostic. A partial conversation can return session metadata
+with some or zero entries.
+
+A transcript can grow during parsing and still pass the stability check. If parsing fails,
+`tail` repeats the lookup and tries once more. When an incomplete lookup finds no usable source
+or both parse attempts fail, `tail` exits 1 with `session: null` and an empty `entries` array.
 
 ## List sessions
 
@@ -121,6 +133,11 @@ timestamps, parent session and whether the session is archived — with the same
 `--app`, `--days`, `--session`, `--branch` and `--archived` filters as
 [search](searching.md#narrow-the-sessions-searched). It refreshes the index first; see [refreshes
 before answering](index.md#refreshes-before-answering).
+
+A stored title takes precedence. Otherwise Slugline can derive one from the first eligible user
+message. A Claude reminder, Codex environment context or Droid hook output can precede the
+question that supplies the title. See [native session stores](../reference/overview.md) for
+agent-specific metadata.
 
 ## Summarize activity
 
@@ -138,10 +155,10 @@ slimetrail timeline --since 2026-11-01 --until 2026-11-15 --scope all --time-zon
 - **Time zone.** Values with an explicit offset are absolute instants. Dates and datetimes without
   one use `--time-zone`, then `TZ`, then the system zone. A local time that is ambiguous or skipped
   by a daylight-saving change is rejected; give an explicit offset.
-- **Spans.** A gap between events of at most `--idle-minutes` (default 30) stays in the same span; a
-  longer gap starts a new one. A span ends at its last event, with no idle time added, so a single
-  event lasts zero minutes. A span's prompt count includes only messages a person typed, not
-  automated ones.
+- **Spans.** A gap between events of at most `--idle-minutes` (default 30) stays in the same span.
+  A longer gap starts a new one. A span ends at its last event, with no idle time added, so a single
+  event lasts zero minutes. The prompt count includes each non-automated user message, the same test
+  as `search --human-only`. A reminder and a question in one record count as one prompt.
 - **Daily totals.** Overlapping spans from different sessions are merged before they are split at
   midnight in the selected zone, so the sum of the sessions' totals can exceed a day's total.
 

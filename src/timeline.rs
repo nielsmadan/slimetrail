@@ -1,6 +1,6 @@
 use crate::{
     Agent, Context, Diagnostic, Error, Result, Session, Span, TimelineOptions, TimelineResult,
-    TimelineSession, Timestamp, api::accepts, index::IndexSession, sources::under_subagents,
+    TimelineSession, Timestamp, api::accepts, index::IndexSession,
 };
 use jiff::{Timestamp as Instant, tz::TimeZone};
 use std::{collections::BTreeMap, path::Path};
@@ -15,6 +15,7 @@ pub(crate) fn run(
     let mut filter = options.filter.clone();
     filter.days = None;
     let mut omissions = BTreeMap::<(Agent, String), u64>::new();
+    let matcher = index.matcher();
     index.visit_sessions(&mut |session| {
         if !accepts(ctx, &filter, &session)
             || session
@@ -25,20 +26,26 @@ pub(crate) fn run(
             return Ok(());
         }
         let mut events = Vec::new();
-        index.visit_events(&session.key, options.since, options.until, &mut |entry| {
-            match entry.timestamp {
-                Some(time) if options.since <= time && time < options.until => {
-                    events.push((time, entry.human_prompt));
+        index.visit_events(
+            &session.key,
+            options.since,
+            options.until,
+            matcher.as_ref(),
+            &mut |entry| {
+                match entry.timestamp {
+                    Some(time) if options.since <= time && time < options.until => {
+                        events.push((time, entry.human_prompt));
+                    }
+                    None => {
+                        *omissions
+                            .entry((session.key.agent, session.source.clone()))
+                            .or_default() += 1;
+                    }
+                    _ => {}
                 }
-                None => {
-                    *omissions
-                        .entry((session.key.agent, session.source.clone()))
-                        .or_default() += 1;
-                }
-                _ => {}
-            }
-            Ok(())
-        })?;
+                Ok(())
+            },
+        )?;
         let spans = activity_spans(events, options.idle_ms);
         if !spans.is_empty() {
             let active_ms = spans.iter().map(|span| span.end.abs_diff(span.start)).sum();
@@ -143,4 +150,9 @@ fn daily<'a>(
         }
     }
     Ok(totals)
+}
+
+pub(crate) fn under_subagents(path: &Path) -> bool {
+    path.components()
+        .any(|part| part.as_os_str() == "subagents")
 }

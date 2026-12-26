@@ -46,9 +46,11 @@ scans skip symlinks; the worktree scan excludes private `.local` indexes.
 
 ## Code and tests
 
-Runtime code lives in `src/`; integration tests and synthetic fixtures are under `tests/`, and
-Python tooling with its tests under `scripts/`. Start with [architecture](docs/architecture.md) and
-the [documentation map](docs/overview.md).
+[Slugline](https://github.com/nielsmadan/slugline) reads the native stores. Change readers there
+and update the pinned revision in `Cargo.toml` and `Cargo.lock` here. Slimetrail's index, search
+and CLI live in `src/`. Integration tests and synthetic fixtures are under `tests/`. Python
+tooling and its tests live under `scripts/`. Start with [architecture](docs/architecture.md)
+and the [documentation map](docs/overview.md).
 
 - Clippy enables `pedantic` and `nursery` with warnings denied. Rust forbids unsafe code and warns
   on unreachable public items. Internal APIs allow `missing_errors_doc`, `must_use_candidate` and
@@ -60,7 +62,7 @@ the [documentation map](docs/overview.md).
 - Tests use synthetic fixtures only. Never add a real transcript to the repository.
 - Checks use command deadlines. Coverage has no arbitrary minimum and the benchmark no latency
   threshold; see the [search performance procedure](docs/tests/search-performance/README.md).
-- To support another agent, follow the `add-harness` skill in `.claude/skills/`.
+- To support another agent, follow [add-harness](.claude/skills/add-harness/SKILL.md).
 
 Update the [README](README.md) and the linked [Markdown guides](docs/overview.md) when public
 behavior changes, and keep relative links valid when moving documentation.

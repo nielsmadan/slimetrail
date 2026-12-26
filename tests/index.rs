@@ -3,8 +3,8 @@ mod support;
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::json;
 use slimetrail::{
-    index::{DATABASE, IndexSession, VERSION},
-    sources::{AppendState, SourceState},
+    index::{DATABASE, IndexSession, SourceState, VERSION},
+    sources::AppendState,
     *,
 };
 use std::{
@@ -334,9 +334,9 @@ fn private_file(path: &Path, contents: &str) {
 }
 
 const OLDER: [&str; 3] = [
-    "index-v7.sqlite3",
-    "index-v7.sqlite3-wal",
-    "index-v7.sqlite3-shm",
+    "index-v8.sqlite3",
+    "index-v8.sqlite3-wal",
+    "index-v8.sqlite3-shm",
 ];
 
 fn older_present(ctx: &Context) -> Vec<bool> {
@@ -347,12 +347,17 @@ fn older_present(ctx: &Context) -> Vec<bool> {
 }
 
 #[test]
-fn v7_index_is_kept_until_v8_publishes_a_session() {
+fn v8_index_is_kept_until_v9_publishes_a_session() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = context(dir.path());
     let transcript = claude(&ctx, "one", "first text");
     drop(IndexSession::open(&ctx).unwrap());
-    for name in OLDER {
+    let previous = ctx.index_dir.join(OLDER[0]);
+    private_file(&previous, "");
+    let v8 = Connection::open(&previous).unwrap();
+    v8.pragma_update(None, "user_version", 8).unwrap();
+    drop(v8);
+    for name in &OLDER[1..] {
         private_file(&ctx.index_dir.join(name), "sentinel");
     }
     let gated = RefreshOptions {
@@ -385,7 +390,10 @@ fn v7_index_is_kept_until_v8_publishes_a_session() {
     assert_eq!(older_present(&ctx), [true, true, true]);
 
     claude(&ctx, "one", "first text");
-    refresh(&ctx, &selected(Agent::Claude), &RefreshOptions::QUERY).unwrap();
+    let (lease, rebuilt) = refreshed(&ctx, &selected(Agent::Claude));
+    assert_eq!(rebuilt.data.unwrap().reparsed, 1);
+    assert_eq!(texts(&lease, &key("one")), ["first text"]);
+    drop(lease);
     drop(IndexSession::open(&ctx).unwrap());
     assert_eq!(older_present(&ctx), [false, false, false]);
 }
@@ -444,6 +452,7 @@ fn private_modes_and_exact_older_version_pruning() {
         "index-v2.sqlite3-wal",
         "index-v2.sqlite3-shm",
         "index-v3.sqlite3-journal",
+        "index-v7.sqlite3",
     ];
     let future = format!("index-v{}.sqlite3", VERSION + 1);
     let kept = [future.as_str(), "index-v00.sqlite3", "index-v0.sqlite3.bak"];
@@ -741,6 +750,7 @@ fn foreign_keys_reject_cross_namespace_and_cross_source_links() {
             "subtype",
             "tool_name",
             "automated",
+            "origin",
             "searchable",
             "tail_start",
             "text_tail",
@@ -1169,6 +1179,72 @@ fn rowids(ctx: &Context, key: &SessionKey) -> Vec<i64> {
         .unwrap()
         .collect::<rusqlite::Result<_>>()
         .unwrap()
+}
+
+#[test]
+fn live_reads_keep_indexed_origins_and_split_appended_wrappers_before_refresh() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    let path = claude(
+        &ctx,
+        "one",
+        "<system-reminder>context</system-reminder>\nfirst prompt",
+    );
+    claude(&ctx, "two", "independent prompt");
+    let agents = selected(Agent::Claude);
+    let query = &RefreshOptions::QUERY;
+    let target = key("one");
+    refresh(&ctx, &agents, query).unwrap();
+    let before = rowids(&ctx, &target);
+    assert!(rowids(&ctx, &key("two"))[0] > *before.last().unwrap());
+    let command = json!({"type":"user","sessionId":"one","message":{"content":"<command-name>/example</command-name>"}});
+    append(&path, &format!("{command}\n"));
+
+    let mut exact = Vec::new();
+    let found = entries(&ctx, &target, query, &mut |entry| {
+        exact.push(entry);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(found.diagnostics, []);
+    assert_eq!(
+        exact
+            .iter()
+            .map(|e| (e.origin, e.text.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            (EntryOrigin::System, "context"),
+            (EntryOrigin::Human, "first prompt"),
+            (EntryOrigin::Command, "/example"),
+        ]
+    );
+    let page = ReadOptions {
+        mode: ReadMode::Full,
+        max_chars: 1000,
+        offset: 0,
+        window: None,
+    };
+    let body = read(&ctx, &target, &page, query)
+        .unwrap()
+        .data
+        .unwrap()
+        .text;
+    assert!(body.contains("first prompt"));
+    assert!(body.contains("/example"));
+    let last = TailOptions {
+        max_entries: 3,
+        kinds: BTreeSet::new(),
+    };
+    assert_eq!(
+        tail(&ctx, &target, &last).unwrap().data.unwrap().entries,
+        exact
+    );
+    assert_eq!(rowids(&ctx, &target), before);
+
+    let (lease, refreshed) = refreshed(&ctx, &agents);
+    assert_eq!(refreshed.diagnostics, []);
+    assert_eq!(snapshot(&lease, &target).1, exact);
+    assert_eq!(&rowids(&ctx, &target)[..before.len()], before);
 }
 
 #[test]

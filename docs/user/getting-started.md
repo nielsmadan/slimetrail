@@ -39,8 +39,8 @@ prefix's `bin`. `just uninstall` removes it, with the same `CARGO_INSTALL_ROOT` 
 
 ## Choose agents
 
-Slimetrail reads Antigravity CLI, Claude Code, Codex, Cursor, Devin, Droid, OpenCode and Pi. `--agent` selects which
-stores a command uses, as a comma-separated list or by repeating the flag:
+Slimetrail uses Slugline to read Antigravity CLI, Claude Code, Codex, Cursor, Devin, Droid,
+OpenCode and Pi. Pass `--agent` with a comma-separated list or repeat the flag to select stores.
 
 ```sh
 slimetrail search 'flaky' --agent claude,codex
@@ -82,16 +82,15 @@ values are used as paths, not expanded like shell strings.
 | Pi | `PI_SESSIONS_DIR` → `PI_CODING_AGENT_SESSION_DIR` → `PI_CODING_AGENT_DIR/sessions` → `~/.pi/agent/sessions` |
 | Ringleader archive (optional) | `(XDG_DATA_HOME or ~/.local/share)/ringleader/archive` |
 
-Antigravity CLI (`agy`) stores its active conversations in SQLite and exports JSONL transcripts.
-Slimetrail combines them to recover forked history and account for rewinds. Older opaque `.pb`
-conversations can be read from their available exports. Missing or unverifiable transcript coverage
-returns exit 1. `ANTIGRAVITY_DATA_DIR` is a Slimetrail root override for the CLI store.
-See [Antigravity CLI](../reference/antigravity-cli.md) for the formats and coverage boundaries.
+Use `ANTIGRAVITY_DATA_DIR` to point Slimetrail at the Antigravity CLI (`agy`) store. Discovery
+includes conversations listed only in the summary database. Native SQLite steps establish the
+active history, including forks and rewinds. For older `.pb` conversations, Slimetrail checks
+the available JSONL exports against the summary. Missing or unverifiable coverage gives exit 1.
+See [Antigravity CLI](../reference/antigravity-cli.md).
 
-The [ringleader](https://github.com/nielsmadan/ringleader) archive can hold transcripts from several
-agents in one folder. Slimetrail reads each recognized Claude, Codex, Cursor, Droid or Pi transcript
-there as an archived session of its own agent. The archive may be absent without making a result
-incomplete.
+The optional [ringleader](https://github.com/nielsmadan/ringleader) archive can mix agents in one
+folder. Recognized Antigravity, Claude, Codex, Cursor, Droid and Pi transcripts appear under their
+own agent with `archived: true`. For duplicate refs, the live transcript wins.
 
 What slimetrail reads from each store, and what it leaves out, is in the [native session
 stores](../reference/overview.md) reference.

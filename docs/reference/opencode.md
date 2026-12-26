@@ -18,8 +18,9 @@ detect unfinished migration.
   Unknown message or part types with content also become automated metadata with the original type.
 - Native titles except timestamped `New session - …` and `Child session - …` placeholders, which
   allow the first prompt to supply a derived title. Archive status comes from `time_archived`.
-- Subagent sessions with a `parent_ref` and all entries marked automated. Forks are independent
-  copies without a parent reference, so shared history matches in both.
+- Subagent sessions with a `parent_ref` and all entries marked automated. A child can split a
+  reminder into metadata and use the following question for a derived title.
+- Independent forks with copied history. Shared text matches in both sessions.
 
 **Not read.**
 

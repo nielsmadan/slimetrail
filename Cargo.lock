@@ -590,9 +590,26 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "slugline",
  "tempfile",
  "thiserror",
  "toml",
+]
+
+[[package]]
+name = "slugline"
+version = "0.5.0"
+source = "git+https://github.com/nielsmadan/slugline?rev=adb258a0921dd890cb7d05596a8faa0789e07b9a#adb258a0921dd890cb7d05596a8faa0789e07b9a"
+dependencies = [
+ "jiff",
+ "rusqlite",
+ "rustix",
+ "ruzstd",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
 ]
 
 [[package]]

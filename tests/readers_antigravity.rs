@@ -232,15 +232,20 @@ fn native_fixture(ctx: &Context) {
 }
 
 fn direct(ctx: &Context, id: &str) -> (ParsedSession, Vec<Entry>) {
-    let source = source_for(ctx, AGENT).unwrap();
-    let found = source.locate(ctx, &key(id)).unwrap();
+    let source = source_for(&ctx.discovery(), AGENT).unwrap();
+    let found = source.locate(&ctx.discovery(), &key(id)).unwrap();
     assert_eq!(found.sessions.len(), 1, "{:?}", found.diagnostics);
     let mut entries = Vec::new();
     let parsed = source
-        .parse(&found.sessions[0], &mut |entry| {
-            entries.push(entry);
-            Ok(())
-        })
+        .parse(
+            &found.sessions[0],
+            &slugline::sources::ParseOptions::default(),
+            None,
+            &mut |entry| {
+                entries.push(entry);
+                Ok(())
+            },
+        )
         .unwrap();
     (parsed, entries)
 }
@@ -781,13 +786,7 @@ fn antigravity_fractional_timestamps_exclude_stale_context_for_identical_prompts
     logs(&ctx, "rewind", "transcript_full.jsonl", &[latest, stale]);
     let (parsed, entries) = direct(&ctx, "rewind");
     assert!(parsed.complete, "{:?}", parsed.diagnostics);
-    assert_eq!(
-        texts(&entries),
-        [
-            "same prompt",
-            "<ADDITIONAL_METADATA>current context</ADDITIONAL_METADATA>"
-        ]
-    );
+    assert_eq!(texts(&entries), ["same prompt", "current context"]);
 }
 
 #[test]
@@ -840,13 +839,7 @@ fn antigravity_literal_request_tags_and_ambiguous_context() {
     );
     let (parsed, entries) = direct(&ctx, "literal");
     assert!(parsed.complete);
-    assert_eq!(
-        texts(&entries),
-        [
-            prompt,
-            "<ADDITIONAL_METADATA>known context</ADDITIONAL_METADATA>"
-        ]
-    );
+    assert_eq!(texts(&entries), [prompt, "known context"]);
     assert!(entries[1].automated);
     logs(
         &ctx,
@@ -1150,12 +1143,17 @@ fn antigravity_secondary_transcript_change_rejects_mixed_parse() {
             "<USER_REQUEST>prompt</USER_REQUEST>",
         )],
     );
-    let source = source_for(&ctx, AGENT).unwrap();
-    let found = source.locate(&ctx, &key("legacy")).unwrap();
-    let result = source.parse(&found.sessions[0], &mut |_| {
-        fs::write(&compact, "replacement\n").unwrap();
-        Ok(())
-    });
+    let source = source_for(&ctx.discovery(), AGENT).unwrap();
+    let found = source.locate(&ctx.discovery(), &key("legacy")).unwrap();
+    let result = source.parse(
+        &found.sessions[0],
+        &slugline::sources::ParseOptions::default(),
+        None,
+        &mut |_| {
+            fs::write(&compact, "replacement\n").unwrap();
+            Ok(())
+        },
+    );
     assert!(result.is_err());
     let (parsed, entries) = direct(&ctx, "legacy");
     assert!(!parsed.complete);
@@ -1211,7 +1209,7 @@ fn antigravity_legacy_gaps_and_duplicate_versions_retain_available_steps() {
 }
 
 #[test]
-fn antigravity_code_action_exports_and_unsupported_native_views() {
+fn antigravity_code_action_exports_and_damaged_native_steps() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = context(dir.path());
     let summaries = support::antigravity_summary(&ctx);
@@ -1253,17 +1251,26 @@ fn antigravity_code_action_exports_and_unsupported_native_views() {
     summary(&summaries, "view", 1, "", None);
     let view = database(&ctx, "view");
     view.execute_batch("DROP TABLE steps; CREATE VIEW steps AS SELECT 0 AS idx,14 AS step_type,3 AS status,X'00' AS step_payload").unwrap();
-    let result = tail(
-        &ctx,
-        &key("view"),
-        &TailOptions {
-            max_entries: 1,
-            kinds: BTreeSet::new(),
-        },
-    )
-    .unwrap();
-    assert!(result.incomplete);
-    assert!(result.data.is_none());
+    let check_empty = |code: &str| {
+        let result = tail(
+            &ctx,
+            &key("view"),
+            &TailOptions {
+                max_entries: 1,
+                kinds: BTreeSet::new(),
+            },
+        )
+        .unwrap();
+        assert!(result.incomplete);
+        assert_eq!(result.diagnostics.len(), 1);
+        assert_eq!(result.diagnostics[0].code, code);
+        let empty = result.data.unwrap();
+        assert_eq!(empty.session.key, key("view"));
+        assert_eq!(empty.entries, [] as [Entry; 0]);
+    };
+    check_empty("malformed_records");
+    view.execute_batch("DROP VIEW steps").unwrap();
+    check_empty("source_unavailable");
 }
 
 #[test]
@@ -1323,8 +1330,8 @@ fn antigravity_discovered_metadata_cannot_be_combined_with_a_later_rewrite() {
     summary(&summaries, "changed", 1, "", None);
     let db = database(&ctx, "changed");
     Native::user(0, "old prompt").insert(&db);
-    let source = source_for(&ctx, AGENT).unwrap();
-    let found = source.locate(&ctx, &key("changed")).unwrap();
+    let source = source_for(&ctx.discovery(), AGENT).unwrap();
+    let found = source.locate(&ctx.discovery(), &key("changed")).unwrap();
     db.execute("DELETE FROM steps", []).unwrap();
     Native::user(0, "new prompt").insert(&db);
     let folder = ctx.roots.antigravity_data.join("annotations");
@@ -1333,10 +1340,15 @@ fn antigravity_discovered_metadata_cannot_be_combined_with_a_later_rewrite() {
     let mut entries = Vec::new();
     assert!(
         source
-            .parse(&found.sessions[0], &mut |entry| {
-                entries.push(entry);
-                Ok(())
-            })
+            .parse(
+                &found.sessions[0],
+                &slugline::sources::ParseOptions::default(),
+                None,
+                &mut |entry| {
+                    entries.push(entry);
+                    Ok(())
+                }
+            )
             .is_err()
     );
     assert_eq!(entries, [] as [Entry; 0]);

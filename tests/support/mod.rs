@@ -1,8 +1,11 @@
 use rusqlite::{Connection, params};
 use serde_json::json;
 use slimetrail::{
-    CaseMode, Context, Coverage, EntryFilter, Filter, QuerySet, Roots, SearchMode, SearchOptions,
-    Session, SessionKey, Sort, TitleOrigin, resolve_roots,
+    CaseMode, Context, Coverage, Entry, EntryFilter, Filter, QuerySet, Roots, SearchMode,
+    SearchOptions, Session, SessionKey, Sort, TitleOrigin,
+    index::{CachedSource, DiscoveryCache},
+    resolve_roots,
+    sources::{Discovery, ParseOptions, ParsedSession, RawSession, Source},
 };
 use std::{
     collections::BTreeMap,
@@ -10,6 +13,44 @@ use std::{
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
+
+pub(crate) fn discover(source: &dyn Source, ctx: &Context) -> Discovery {
+    source
+        .discover_with(&ctx.discovery(), Some(&DiscoveryCache::default()))
+        .unwrap()
+}
+
+pub(crate) fn cached(discovery: &Discovery) -> DiscoveryCache {
+    DiscoveryCache {
+        by_source: discovery
+            .sessions
+            .iter()
+            .map(|raw| {
+                (
+                    raw.source.clone(),
+                    CachedSource {
+                        key: raw.key.clone(),
+                        dependencies: raw.dependencies.clone(),
+                        fingerprint: raw.fingerprint.clone(),
+                        state: None,
+                    },
+                )
+            })
+            .collect(),
+        verify: false,
+    }
+}
+
+pub(crate) fn parse(source: &dyn Source, raw: &RawSession) -> (ParsedSession, Vec<Entry>) {
+    let mut entries = Vec::new();
+    let parsed = source
+        .parse(raw, &ParseOptions::default(), None, &mut |entry| {
+            entries.push(entry);
+            Ok(())
+        })
+        .unwrap();
+    (parsed, entries)
+}
 
 fn env(base: &Path, codex_home: bool, data_home: bool) -> BTreeMap<String, String> {
     [

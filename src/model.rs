@@ -1,49 +1,20 @@
 use serde::{Deserialize, Serialize};
+pub use slugline::{
+    Agent, Diagnostic, Entry, EntryOrigin, Kind, Roots, Searchable, Session, SessionKey, Timestamp,
+    TitleOrigin,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
     time::Duration,
 };
 
-pub type Timestamp = i64;
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize, PartialOrd, Ord, Hash)]
-#[serde(rename_all = "snake_case")]
-pub enum Agent {
-    Antigravity,
-    Claude,
-    Codex,
-    Cursor,
-    Devin,
-    Droid,
-    Opencode,
-    Pi,
-}
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, PartialOrd, Ord, Hash)]
-pub struct SessionKey {
-    pub agent: Agent,
-    pub id: String,
-}
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize, PartialOrd, Ord, Hash)]
-#[serde(rename_all = "snake_case")]
-pub enum Kind {
-    Message,
-    Tool,
-    Meta,
-}
 #[derive(Debug, Copy, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Coverage {
     #[default]
     Compact,
     Full,
-}
-#[derive(Debug, Copy, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Searchable {
-    #[default]
-    Text,
-    ToolResult,
-    Duplicate,
 }
 #[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
 pub enum Admission {
@@ -123,28 +94,11 @@ impl Default for RefreshOptions<'_> {
         RefreshOptions::QUERY
     }
 }
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Roots {
-    pub antigravity_data: PathBuf,
-    pub claude_projects: PathBuf,
-    pub codex_sessions: PathBuf,
-    pub codex_archived_sessions: PathBuf,
-    pub codex_session_index: PathBuf,
-    pub cursor_projects: PathBuf,
-    pub cursor_chats: PathBuf,
-    pub devin_sessions_db: PathBuf,
-    pub droid_sessions: PathBuf,
-    pub opencode_db: PathBuf,
-    pub opencode_legacy_storage: PathBuf,
-    pub pi_sessions: PathBuf,
-    pub archive: Option<PathBuf>,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SourceRoot {
     /// Directory roots are protected as a whole.
     Directory(PathBuf),
-    /// Codex and Devin file roots keep their pre-existing parent-directory protection.
+    /// A file path whose parent directory is protected.
     ParentDirectory(PathBuf),
     /// `OpenCode` protects only the database and SQLite sidecars because `OPENCODE_DB` may point anywhere.
     FileWithSidecars(PathBuf),
@@ -161,8 +115,11 @@ impl SourceRoot {
     }
 }
 
-impl Roots {
-    pub(crate) fn source_roots(&self) -> Vec<SourceRoot> {
+pub(crate) trait ProtectedRoots {
+    fn source_roots(&self) -> Vec<SourceRoot>;
+}
+impl ProtectedRoots for Roots {
+    fn source_roots(&self) -> Vec<SourceRoot> {
         let Self {
             antigravity_data,
             claude_projects,
@@ -217,6 +174,30 @@ pub struct Context {
     pub exclusions: crate::Exclusions,
 }
 impl Context {
+    pub(crate) fn reader_roots(&self) -> Roots {
+        let roots = &self.roots;
+        Roots {
+            antigravity_data: self.cwd.join(&roots.antigravity_data),
+            claude_projects: self.cwd.join(&roots.claude_projects),
+            codex_sessions: self.cwd.join(&roots.codex_sessions),
+            codex_archived_sessions: self.cwd.join(&roots.codex_archived_sessions),
+            codex_session_index: self.cwd.join(&roots.codex_session_index),
+            cursor_projects: self.cwd.join(&roots.cursor_projects),
+            cursor_chats: self.cwd.join(&roots.cursor_chats),
+            devin_sessions_db: self.cwd.join(&roots.devin_sessions_db),
+            droid_sessions: self.cwd.join(&roots.droid_sessions),
+            opencode_db: self.cwd.join(&roots.opencode_db),
+            opencode_legacy_storage: self.cwd.join(&roots.opencode_legacy_storage),
+            pi_sessions: self.cwd.join(&roots.pi_sessions),
+            archive: roots.archive.as_ref().map(|path| self.cwd.join(path)),
+        }
+    }
+
+    pub fn discovery(&self) -> slugline::DiscoveryContext {
+        slugline::DiscoveryContext::new(self.reader_roots(), self.now_ms)
+            .with_indexing()
+            .with_exclusions(self.exclusions.clone())
+    }
     pub fn new(
         roots: Roots,
         index_dir: PathBuf,
@@ -255,48 +236,6 @@ impl Context {
     pub fn with_exclusions(self, exclusions: crate::Exclusions) -> Self {
         Self { exclusions, ..self }
     }
-}
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize, PartialOrd, Ord, Hash)]
-#[serde(rename_all = "snake_case")]
-pub enum TitleOrigin {
-    Native,
-    Derived,
-}
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Session {
-    pub key: SessionKey,
-    pub title: Option<String>,
-    pub title_origin: Option<TitleOrigin>,
-    pub source_updated_at: Option<Timestamp>,
-    pub cwd: Option<PathBuf>,
-    pub branch: Option<String>,
-    pub started_at: Option<Timestamp>,
-    pub updated_at: Option<Timestamp>,
-    pub parent: Option<SessionKey>,
-    pub source: String,
-    pub archived: bool,
-}
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Entry {
-    pub session: SessionKey,
-    pub index: u64,
-    pub source_id: String,
-    pub timestamp: Option<Timestamp>,
-    pub timestamp_raw: Option<String>,
-    pub role: String,
-    pub kind: Kind,
-    pub subtype: Option<String>,
-    pub tool_name: Option<String>,
-    pub automated: bool,
-    pub text: String,
-    pub searchable: Searchable,
-}
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Diagnostic {
-    pub agent: Option<Agent>,
-    pub source: Option<String>,
-    pub code: String,
-    pub message: String,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Envelope<T> {

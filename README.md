@@ -13,11 +13,10 @@
 
 Search every coding agent's session history from one command.
 
-Antigravity CLI, Claude Code, Codex, Cursor, Devin, Droid, OpenCode and Pi each keep their transcripts
-in their own place and format. `slimetrail` reads all eight stores without changing them, keeps a private
-incremental SQLite index of what it read, and gives you one way to search, read, list and time those
-sessions. Text output is for people; `--format json` is a versioned contract for scripts and other
-tools.
+[Slugline](https://github.com/nielsmadan/slugline) reads sessions from Antigravity CLI, Claude Code,
+Codex, Cursor, Devin, Droid, OpenCode and Pi. `slimetrail` keeps a private incremental SQLite index
+and lets you search, read, list and time sessions across all eight stores. Use `--format json` for
+the [version 1 protocol](docs/user/json.md) in scripts.
 
 ```sh
 slimetrail search 'connection refused' --scope all
@@ -79,7 +78,7 @@ working directory and highlighted snippets. `-l` prints only the refs, one per l
 | `--cwd PATH` / `--app TEXT` | Change the target directory, or match a substring of the session's directory. |
 | `--days N` | Only sessions whose source changed in the last N days. |
 | `--kind message,tool,meta` | Only search these entry kinds. |
-| `--role ROLE[,ROLE…]` / `--human-only` | Match exact entry roles or restrict to messages a person typed. |
+| `--role ROLE[,ROLE…]` / `--human-only` | Match exact entry roles or restrict to non-automated user messages. |
 | `--since WHEN` / `--until WHEN` | Bound entry timestamps, independently of source freshness. |
 | `--with-locations` | Include snippet entry numbers for jumping into a transcript. |
 | `--sort recent\|least-recent\|oldest\|first-match\|score` | Last activity newest first (text default) or oldest first, first activity, earliest matching entry, or best match (JSON default). |
@@ -114,9 +113,9 @@ sessions](docs/user/sessions.md).
 
 ## The index
 
-Slimetrail never writes to an agent's store. It keeps its own index under
-`~/.local/share/slimetrail` (or `$XDG_DATA_HOME/slimetrail`), private to you, because it holds
-transcript text.
+Slimetrail reads agent stores without changing them. Its private index holds transcript text in
+`~/.local/share/slimetrail` or `$XDG_DATA_HOME/slimetrail`. The first build of
+`index-v9.sqlite3` reads the stores again to pick up Slugline's entry classifications and titles.
 
 Search reads new and changed sessions directly and updates the index in the background, so a first
 search works before any build. `sessions` and `timeline` refresh the index first, inline up to a
@@ -126,10 +125,10 @@ time limit; at a terminal they ask before a larger build. On a large history, st
 slimetrail index
 ```
 
-Search coverage is `compact` by default: reasoning is not searched, and only the last 2 KB of each
-tool result is. Everything stays readable. Set `coverage = "full"` in
-`~/.config/slimetrail/config.toml`, or run `slimetrail index --coverage full`, to search all of it.
-See [the index and configuration](docs/user/index.md).
+The default `compact` coverage skips reasoning and searches the last 2 KB of each tool result.
+Set `coverage = "full"` in `~/.config/slimetrail/config.toml` or run
+`slimetrail index --coverage full` to include reasoning and whole tool results. Both modes keep
+all entries readable. See [the index and configuration](docs/user/index.md).
 
 ## Keep sessions out
 
@@ -145,8 +144,8 @@ slimetrail forget --exclude-file held.json
 slimetrail search 'connection refused' --exclude-file held.json
 ```
 
-`forget` deletes the listed sessions' text from the index. See [keeping sessions
-out](docs/user/excluding.md) for what a list matches and its limits.
+`forget` clears the listed sessions from the index. List both the ref and the file path to keep
+a renamed transcript closed. See [keeping sessions out](docs/user/excluding.md).
 
 ## Scripts and exit codes
 

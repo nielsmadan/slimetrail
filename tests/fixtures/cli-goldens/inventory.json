@@ -36,7 +36,8 @@
           "archived": false,
           "branch": "feature",
           "by_kind": {
-            "message": 5,
+            "message": 3,
+            "meta": 2,
             "tool": 2
           },
           "cwd": "/fixture/project",
@@ -47,7 +48,7 @@
           "matches": 7,
           "parent_ref": null,
           "ref": "claude:claude-canonical",
-          "score": 17,
+          "score": 15,
           "snippet_locations": [
             0,
             1,
@@ -544,7 +545,7 @@
             {
               "end": "2026-08-10T10:16:00Z",
               "minutes": 13.0,
-              "prompts": 4,
+              "prompts": 3,
               "start": "2026-08-10T10:03:00Z"
             }
           ],

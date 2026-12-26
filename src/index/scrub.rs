@@ -1,8 +1,7 @@
 use super::{STAGING, lock, postings, schema, search_refresh, store};
 use crate::{
     Agent, Context, Error, Exclusions, ForgetOptions, ForgetStats, Observer, RefreshEvent, Result,
-    Roots, SessionKey,
-    exclude::{Guard, Matches},
+    Roots, SessionKey, exclude::Matches,
 };
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
@@ -77,7 +76,7 @@ fn sync(directory: &Path) -> Result<()> {
 /// Keeps the record true while a writer adds sessions.
 pub(super) struct Cleared {
     directory: PathBuf,
-    guard: Guard,
+    known: Exclusions,
     seq: i64,
 }
 
@@ -90,8 +89,8 @@ impl Cleared {
             unrecord(&directory)?;
         }
         Ok(Self {
-            guard: Guard::new(&known, &ctx.roots, &ctx.cwd),
             directory,
+            known,
             seq,
         })
     }
@@ -101,34 +100,49 @@ impl Cleared {
         self.record()
     }
 
+    pub(super) fn known(&self) -> Exclusions {
+        self.known.clone()
+    }
+
     pub(super) fn admit(
         &mut self,
         ctx: &Context,
+        matcher: &mut Option<slugline::ExclusionMatcher<'_>>,
         key: &SessionKey,
         dependencies: &[PathBuf],
     ) -> Result<()> {
-        if !self.guard.excludes(key, dependencies) {
+        if self.known.is_empty() {
             return Ok(());
         }
-        let matching = self.guard.matching(key, dependencies);
-        self.keep(ctx, &self.guard.exclusions().clone().without(&matching))
-    }
-
-    /// An ordinary delete leaves text behind, and the row may be a listed file's from before a move.
-    pub(super) fn distrust(&mut self, ctx: &Context) -> Result<()> {
-        if self.guard.exclusions().is_empty() {
+        let matching = match matcher {
+            Some(matcher) => matcher.matching(key, dependencies),
+            None => self
+                .known
+                .matcher(&ctx.roots, &ctx.cwd)
+                .matching(key, dependencies),
+        };
+        if matching.is_empty() {
             return Ok(());
         }
-        self.keep(ctx, &Exclusions::default())
+        *matcher = None;
+        self.keep(&self.known.without(&matching))
     }
 
-    fn keep(&mut self, ctx: &Context, exclusions: &Exclusions) -> Result<()> {
-        self.guard = Guard::new(exclusions, &ctx.roots, &ctx.cwd);
+    /// Ordinary deletion can leave a moved file's text under its old path.
+    pub(super) fn distrust(&mut self) -> Result<()> {
+        if self.known.is_empty() {
+            return Ok(());
+        }
+        self.keep(&Exclusions::default())
+    }
+
+    fn keep(&mut self, exclusions: &Exclusions) -> Result<()> {
+        self.known.clone_from(exclusions);
         self.record()
     }
 
     fn record(&self) -> Result<()> {
-        record(&self.directory, self.guard.exclusions(), self.seq)
+        record(&self.directory, &self.known, self.seq)
     }
 }
 
@@ -356,19 +370,25 @@ struct Listed {
     matching: Exclusions,
 }
 
-fn guards(connection: &Connection, exclusions: &Exclusions) -> Result<BTreeMap<String, Guard>> {
+fn guards<'a>(
+    connection: &Connection,
+    exclusions: &'a Exclusions,
+) -> Result<BTreeMap<String, slugline::ExclusionMatcher<'a>>> {
     connection
         .prepare("SELECT namespace,roots FROM meta")?
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
         .map(|row| {
             let (namespace, roots): (String, String) = row?;
             let roots: Roots = serde_json::from_str(&roots)?;
-            Ok((namespace, Guard::new(exclusions, &roots, Path::new("/"))))
+            Ok((namespace, exclusions.matcher(&roots, Path::new("/"))))
         })
         .collect()
 }
 
-fn guard<'a>(guards: &'a BTreeMap<String, Guard>, namespace: &str) -> Result<&'a Guard> {
+fn guard<'a, 'b>(
+    guards: &'a BTreeMap<String, slugline::ExclusionMatcher<'b>>,
+    namespace: &str,
+) -> Result<&'a slugline::ExclusionMatcher<'b>> {
     guards
         .get(namespace)
         .ok_or_else(|| Error::InvalidArgument("index namespace metadata is inconsistent".into()))
@@ -377,7 +397,13 @@ fn guard<'a>(guards: &'a BTreeMap<String, Guard>, namespace: &str) -> Result<&'a
 fn listed(connection: &Connection, exclusions: &Exclusions) -> Result<Listed> {
     let guards = guards(connection, exclusions)?;
     let mut statement = connection.prepare(
-        "SELECT namespace,agent,source,id,dependencies FROM sources UNION ALL SELECT namespace,agent,source,id,'[]' FROM sessions",
+        "SELECT namespace,agent,source,id,dependencies FROM sources
+         UNION ALL
+         SELECT t.namespace,t.agent,t.source,t.id,'[]' FROM sessions t
+         WHERE NOT EXISTS (
+             SELECT 1 FROM sources s
+             WHERE s.namespace=t.namespace AND s.agent=t.agent AND s.source=t.source AND s.id=t.id
+         )",
     )?;
     let mut rows = statement.query([])?;
     let mut found = Listed::default();
@@ -389,8 +415,9 @@ fn listed(connection: &Connection, exclusions: &Exclusions) -> Result<Listed> {
         };
         let dependencies: Vec<PathBuf> = serde_json::from_str(&row.get::<_, String>(4)?)?;
         let guard = guard(&guards, &namespace)?;
-        if guard.excludes(&key, &dependencies) {
-            found.matching = found.matching.union(guard.matching(&key, &dependencies));
+        let matching = guard.matching(&key, &dependencies);
+        if !matching.is_empty() {
+            found.matching = found.matching.union(matching);
             found.rows.insert(Row {
                 namespace,
                 key,
@@ -412,13 +439,14 @@ fn purge(
     for row in found {
         store::delete_source(&transaction, &row.namespace, row.key.agent, &row.source)?;
     }
+
     let guards = guards(&transaction, exclusions)?;
     store::retain_diagnostics(&transaction, |namespace, diagnostic| {
         let guard = guard(&guards, namespace)?;
         Ok(!exclusions.mentioned_in(&diagnostic.message)
             && !diagnostic.source.as_ref().is_some_and(|source| {
                 exclusions.mentioned_in(source)
-                    || guard.hides(Path::new(source))
+                    || !guard.matching_path(Path::new(source)).is_empty()
                     || found.iter().any(|row| row.source == *source)
             }))
     })?;

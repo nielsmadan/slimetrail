@@ -1,6 +1,6 @@
 # CLI goldens
 
-These JSON envelopes capture the output of the released readers on synthetic stores. Run
+These JSON envelopes capture the output of the Slugline readers on synthetic stores. Run
 `timeout 900 cargo test --locked --test cli_goldens` to compare them with the current binary.
 The test checks exit codes independently, sorts object keys, substitutes `/fixture/store` for the
 temporary root and sets index timings to zero. Array order and other values come from the CLI.
@@ -11,9 +11,14 @@ captures a torn Claude record followed by a completed append. `broken.json` capt
 results and diagnostic from a corrupt OpenCode database. `excluded.json` shows the indexed Claude
 session before applying the list and the results with the list applied.
 
-The Claude wrapper records are searchable verbatim. Current output marks the standalone
-`<command-name>` and `<local-command-stdout>` records as ordinary user messages, so timeline counts
-both as prompts. The Cursor fixture supplies a reply without a usable timestamp. Timeline returns
+Slugline separates the Claude reminder from the question that follows it. The two entries
+share a timestamp and have distinct source IDs. The canonical transcript now has eight entries,
+so the completed append starts at index 8. The slash command reads `/example needle args`.
+The reminder and local command output are searchable automated metadata. The shorter text
+changes read lengths, and the new kinds change search snippets and scores in the archive,
+broken-store and inventory cases. The canonical timeline counts three prompts.
+
+The Cursor fixture supplies a reply without a usable timestamp. Timeline returns
 its remaining results with `timeline_missing_timestamps` and exits 1.
 
 The database snapshots include a native Antigravity conversation from `conversations/agy-native.db`.
@@ -22,6 +27,10 @@ Devin and OpenCode child sessions are searchable with their parent refs and auto
 The database exclusion list names both child refs. The parents remain visible and searchable.
 The archive case returns a standalone archived transcript and the live version of a duplicated ref.
 
-In `wrapper-first.json`, Claude derives its title from a standalone `<system-reminder>` record and
-Codex derives its title from the initial `<environment_context>` record. Both first entries are
-searchable as ordinary user messages, and timeline counts two prompts in each session.
+In both exclusion cases the changed list invalidates reuse. The index reparses the two
+remaining Claude transcripts in `excluded.json` and both database parents in
+`database-excluded.json`.
+
+In `wrapper-first.json`, Claude's standalone reminder and Codex's environment context are
+searchable automated metadata. Each session derives its title from the question and counts
+one prompt. Search gives the metadata a lower weight than a message.

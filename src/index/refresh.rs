@@ -6,8 +6,10 @@ use super::{
 use crate::{
     Agent, AgentEstimate, AppendState, CachedSource, Coverage, Diagnostic, Discovery,
     DiscoveryCache, Envelope, Error, IndexStats, JobEstimate, Observer, ParsedSession, Progress,
-    RawSession, Rebuild, RefreshEvent, RefreshMode, RefreshOptions, Result, SourceState,
-    sources::{PrefixCheck, Resume, Source},
+    RawSession, Rebuild, RefreshEvent, RefreshMode, RefreshOptions, Result, SessionKey,
+    SourceState,
+    index::cache::Resume,
+    sources::{AppendObserver, PrefixCheck, Source},
 };
 use rusqlite::Connection;
 use std::{
@@ -33,14 +35,14 @@ pub(super) fn diagnostic(
 }
 
 #[derive(PartialEq, Eq)]
-pub(super) struct Stat {
+struct Stat {
     identity: (u64, u64),
     size: u64,
     modified: (i64, i64),
     changed: (i64, i64),
 }
 
-pub(super) fn stat(path: &Path) -> Option<Stat> {
+fn stat(path: &Path) -> Option<Stat> {
     fs::symlink_metadata(path)
         .ok()
         .filter(fs::Metadata::is_file)
@@ -52,7 +54,7 @@ pub(super) fn stat(path: &Path) -> Option<Stat> {
         })
 }
 
-pub(super) fn stable(before: &Stat, after: Option<&Stat>) -> bool {
+fn stable(before: &Stat, after: Option<&Stat>) -> bool {
     after.is_some_and(|after| {
         before.identity == after.identity && (after.size > before.size || after == before)
     })
@@ -68,96 +70,116 @@ enum Outcome {
     Rejected,
 }
 
-fn ingest(
-    index: &IndexSession,
-    writer: &mut Writer,
-    source: &dyn Source,
-    raw: &RawSession,
-    generation: i64,
-) -> Result<(Outcome, bool)> {
-    if raw.resume.is_some() {
-        match ingest_once(index, writer, source, raw, generation)? {
-            Outcome::Rejected => {}
-            outcome => return Ok((outcome, true)),
-        }
-        let fresh = raw.without_resume();
-        return Ok((
-            ingest_once(index, writer, source, &fresh, generation)?,
-            false,
-        ));
-    }
-    Ok((ingest_once(index, writer, source, raw, generation)?, false))
+pub(super) struct Verified {
+    pub(super) parsed: ParsedSession,
+    state: Option<SourceState>,
 }
 
-pub(super) fn advance_entry(expected: &mut u64, index: u64) -> Result<()> {
-    if index != *expected {
-        return Err(Error::InvalidArgument(
-            "source emitted a non-dense entry index".into(),
+pub(super) fn parse_verified(
+    reader: &dyn Source,
+    raw: &RawSession,
+    resume: Option<&Resume>,
+    persist: bool,
+    visit: &mut dyn FnMut(crate::Entry) -> Result<()>,
+) -> Result<Option<Verified>> {
+    let path = reader.transcript(raw);
+    let before = path.and_then(stat);
+    if path.is_some() && before.is_none() {
+        return Ok(None);
+    }
+    let options = resume.map(|r| r.state.options()).unwrap_or_default();
+    let mut observer = resume.map_or_else(AppendObserver::default, |r| {
+        AppendObserver::resume(&r.state, r.check)
+    });
+    let mut expected = options.start_index;
+    let mut invalid = false;
+    let result = reader.parse(
+        raw,
+        &options,
+        if persist || resume.is_some() {
+            Some(&mut observer)
+        } else {
+            None
+        },
+        &mut |entry| {
+            if entry.index != expected || entry.session != raw.key {
+                invalid = true;
+                return Err(slugline::Error::InvalidArgument(
+                    "source emitted an unexpected entry".into(),
+                ));
+            }
+            expected += 1;
+            visit(entry).map_err(|error| slugline::Error::Callback(Box::new(error)))
+        },
+    );
+    let mut parsed = match result {
+        Ok(parsed) => parsed,
+        Err(error @ slugline::Error::Callback(_)) => return Err(error.into()),
+        Err(_) => return Ok(None),
+    };
+    if invalid
+        || parsed.session.key != raw.key
+        || parsed.session.source != raw.source
+        || path
+            .zip(before)
+            .is_some_and(|(path, before)| !stable(&before, stat(path).as_ref()))
+    {
+        return Ok(None);
+    }
+    if !parsed.complete && parsed.diagnostics.is_empty() {
+        parsed.diagnostics.push(diagnostic(
+            raw.key.agent,
+            Some(raw.source.clone()),
+            "partial_source",
+            "Source parsing was incomplete",
         ));
     }
-    *expected += 1;
-    Ok(())
+    let state = if persist {
+        observer
+            .finish(&parsed)
+            .map(SourceState::Append)
+            .or_else(|| {
+                parsed
+                    .content_hash
+                    .take()
+                    .map(|sha256| SourceState::Content { sha256 })
+            })
+    } else {
+        None
+    };
+    Ok(Some(Verified { parsed, state }))
 }
 
 fn ingest_once(
+    checkpoint: Option<&Resume>,
     index: &IndexSession,
     writer: &mut Writer,
     source: &dyn Source,
     raw: &RawSession,
     generation: i64,
 ) -> Result<Outcome> {
-    let before = match source.transcript(raw) {
-        Some(path) => match stat(path) {
-            Some(before) => Some((path, before)),
-            None => return Ok(Outcome::Changed),
-        },
-        None => None,
-    };
     let coverage = writer.coverage;
     let transaction = writer.connection.savepoint()?;
-    let resume = raw.resume.as_ref().map(|resume| resume.state.entries);
-    if prepare_rows(&transaction, &index.namespace, raw, resume, generation)? {
+    let resume = checkpoint.map(|resume| resume.state.entries);
+    if prepare_rows(&transaction, index, raw, resume, generation)? {
         writer.dropped = true;
-        writer.cleared.distrust(&index.context)?;
+        writer.cleared.distrust()?;
     }
-    let mut write_failed = false;
-    let mut expected_index = resume.unwrap_or(0);
-    let parsed = source.parse(raw, &mut |entry| {
-        advance_entry(&mut expected_index, entry.index)?;
-        let result = store::entry(&transaction, &index.namespace, raw, &entry, coverage);
-        write_failed |= result.is_err();
-        result
-    });
-    if write_failed {
-        return Err(parsed.err().unwrap_or_else(|| {
-            Error::InvalidArgument("source swallowed an index write failure".into())
-        }));
-    }
-    if resume.is_some() && parsed.is_err() {
-        return Ok(Outcome::Rejected);
-    }
-    if let Some((path, before)) = &before
-        && !stable(before, stat(path).as_ref())
-    {
-        return Ok(Outcome::Changed);
-    }
-    let Ok(parsed) = parsed else {
+    let Some(parsed) = parse_verified(source, raw, checkpoint, true, &mut |entry| {
+        store::entry(&transaction, &index.namespace, raw, &entry, coverage)
+    })?
+    else {
         return Ok(if source.drifted(raw) {
             Outcome::Changed
+        } else if resume.is_some() {
+            Outcome::Rejected
         } else {
             Outcome::Failed
         });
     };
-    if parsed.session.key != raw.key || parsed.session.source != raw.source {
-        return Ok(if source.drifted(raw) {
-            Outcome::Changed
-        } else {
-            Outcome::Failed
-        });
-    }
     let outcome = record(
         &transaction,
-        &index.namespace,
+        index,
         raw,
         parsed,
         resume.is_some(),
@@ -171,14 +193,14 @@ fn ingest_once(
 
 fn prepare_rows(
     connection: &Connection,
-    namespace: &str,
+    index: &IndexSession,
     raw: &RawSession,
     resume: Option<u64>,
     generation: i64,
 ) -> Result<bool> {
     store::source(
         connection,
-        namespace,
+        index,
         raw,
         SourceStatus::Pending,
         &[],
@@ -186,31 +208,23 @@ fn prepare_rows(
         None,
     )?;
     resume.map_or_else(
-        || store::delete_session(connection, namespace, raw),
-        |entries| store::truncate(connection, namespace, raw, entries).map(|()| false),
+        || store::delete_session(connection, &index.namespace, raw),
+        |entries| store::truncate(connection, &index.namespace, raw, entries).map(|()| false),
     )
 }
 
 fn record(
     connection: &Connection,
-    namespace: &str,
+    index: &IndexSession,
     raw: &RawSession,
-    mut parsed: ParsedSession,
+    Verified { parsed, state }: Verified,
     resumed: bool,
     generation: i64,
 ) -> Result<Outcome> {
-    if !parsed.complete && parsed.diagnostics.is_empty() {
-        parsed.diagnostics.push(diagnostic(
-            raw.key.agent,
-            Some(raw.source.clone()),
-            "partial_source",
-            "Source parsing was incomplete",
-        ));
-    }
     let complete = parsed.complete && parsed.diagnostics.is_empty();
     if !resumed {
-        store::session(connection, namespace, raw, &parsed.session)?;
-    } else if !store::update_session(connection, namespace, raw, &parsed.session)? {
+        store::session(connection, &index.namespace, raw, &parsed.session)?;
+    } else if !store::update_session(connection, &index.namespace, raw, &parsed.session)? {
         return Ok(Outcome::Rejected);
     }
     let status = match (complete, parsed.recheck) {
@@ -220,12 +234,12 @@ fn record(
     };
     store::source(
         connection,
-        namespace,
+        index,
         raw,
         status,
         &parsed.diagnostics,
         generation,
-        parsed.state.as_ref(),
+        state.as_ref(),
     )?;
     Ok(Outcome::Stable {
         complete,
@@ -296,10 +310,9 @@ impl Ingested {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
 enum Step {
     Reuse(Vec<Diagnostic>),
-    Parse(Work),
+    Parse(Work, Option<Box<Resume>>),
 }
 
 enum Inventory {
@@ -355,7 +368,9 @@ pub(super) fn resume_state(
         .or_else(|| recheck.get(&raw.source))?;
     match &cached.state {
         Some(SourceState::Append(append))
-            if cached.key == raw.key && cached.dependencies == raw.dependencies =>
+            if append.consumed > 0
+                && cached.key == raw.key
+                && cached.dependencies == raw.dependencies =>
         {
             Some(append.clone())
         }
@@ -392,17 +407,11 @@ pub(super) fn plan(
 
 fn steps(
     source: &dyn Source,
-    discovery: &mut Discovery,
+    discovery: &Discovery,
     cached: &store::Cached,
     recheck: &BTreeMap<String, CachedSource>,
     mode: RefreshMode,
 ) -> Vec<Step> {
-    for raw in &mut discovery.sessions {
-        raw.resume = resume_state(raw, &cached.discovery, recheck).map(|state| Resume {
-            state,
-            check: prefix_check(mode),
-        });
-    }
     let sizes = estimate::Sizes::new(&discovery.sessions);
     let mut lengths = BTreeMap::new();
     let mut size = |path: &Path| file_size(&mut lengths, path);
@@ -419,7 +428,16 @@ fn steps(
                         .unwrap_or_default(),
                 )
             } else {
-                Step::Parse(sizes.work(raw, source.transcript(raw), &mut size))
+                let resume = resume_state(raw, &cached.discovery, recheck).map(|state| {
+                    Box::new(Resume {
+                        state,
+                        check: prefix_check(mode),
+                    })
+                });
+                Step::Parse(
+                    sizes.work(raw, source.transcript(raw), resume.as_deref(), &mut size),
+                    resume,
+                )
             }
         })
         .collect()
@@ -432,22 +450,26 @@ fn plan_agent(
     mode: RefreshMode,
 ) -> Result<Planned> {
     let agent = source.agent();
-    let mut cached = store::cache(connection, &index.namespace, agent)?;
+    let mut cached = store::cache(connection, index, agent)?;
     cached.discovery.verify = mode == RefreshMode::Full;
-    let recheck = store::rechecked(connection, &index.namespace, agent)?;
-    let inventory = source.discover(&index.context, &cached.discovery).map_or(
-        Inventory::Unavailable,
-        |mut discovery| {
-            index.note_discovery(agent, &discovery);
-            let steps = steps(source.as_ref(), &mut discovery, &cached, &recheck, mode);
-            Inventory::Ready(Box::new(discovery), steps)
-        },
-    );
+    let recheck = store::rechecked(connection, index, agent)?;
+    let inventory = super::inventory(
+        source.as_ref(),
+        &index.context,
+        Some(&cached.discovery),
+        None,
+    )
+    .map_or(Inventory::Unavailable, |inventory| {
+        index.note_discovery(agent, &inventory);
+        let discovery = inventory.discovery;
+        let steps = steps(source.as_ref(), &discovery, &cached, &recheck, mode);
+        Inventory::Ready(Box::new(discovery), steps)
+    });
     let parsed: Vec<Work> = match &inventory {
         Inventory::Ready(_, steps) => steps
             .iter()
             .filter_map(|step| match step {
-                Step::Parse(work) => Some(*work),
+                Step::Parse(work, _) => Some(*work),
                 Step::Reuse(_) => None,
             })
             .collect(),
@@ -515,7 +537,7 @@ pub(super) fn write(
     let coverage = writer.coverage;
     let seq = store::begin_run(&writer.connection)?;
     writer.cleared.advance(seq)?;
-    // A run that left sessions out must not answer for one that would not have.
+    // Sequence zero prevents a query without exclusions from reusing this refresh.
     let seq = if index.context.exclusions.is_empty() {
         seq
     } else {
@@ -647,9 +669,29 @@ pub(super) fn extend_diagnostics(
     }
 }
 
+pub(super) fn note_inventory(
+    agent: Agent,
+    discovery: &mut Discovery,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> bool {
+    let complete = discovery.complete_agents.contains(&agent) && discovery.diagnostics.is_empty();
+    if !complete && discovery.diagnostics.is_empty() {
+        discovery.diagnostics.push(diagnostic(
+            agent,
+            None,
+            "incomplete_inventory",
+            "Selected source inventory is incomplete",
+        ));
+    }
+    extend_diagnostics(diagnostics, std::mem::take(&mut discovery.diagnostics));
+    extend_diagnostics(diagnostics, std::mem::take(&mut discovery.advisories));
+    complete
+}
+
 struct AgentRun {
     diagnostics: Vec<Diagnostic>,
     enumeration_complete: bool,
+    retries: BTreeMap<SessionKey, RawSession>,
     seen: BTreeSet<String>,
     reused: BTreeSet<String>,
     ingested: Ingested,
@@ -673,7 +715,7 @@ impl AgentRun {
     fn record(
         &mut self,
         connection: &Connection,
-        namespace: &str,
+        index: &IndexSession,
         raw: &RawSession,
         generation: i64,
         (work, result): (Work, Attempt),
@@ -705,14 +747,14 @@ impl AgentRun {
                 );
                 store::source(
                     connection,
-                    namespace,
+                    index,
                     raw,
                     SourceStatus::Failed,
                     std::slice::from_ref(&failed),
                     generation,
                     None,
                 )?;
-                self.diagnostics.push(failed);
+                extend_diagnostics(&mut self.diagnostics, [failed]);
             }
         }
         Ok(())
@@ -726,17 +768,20 @@ struct Attempt {
 }
 
 fn attempt(
+    resume: Option<&Resume>,
     index: &IndexSession,
     writer: &mut Writer,
     source: &dyn Source,
     raw: &RawSession,
     generation: i64,
+    matcher: &mut Option<slugline::ExclusionMatcher<'_>>,
 ) -> Result<Attempt> {
     let timer = Instant::now();
     writer
         .cleared
-        .admit(&index.context, &raw.key, &raw.dependencies)?;
-    let (outcome, resumed) = ingest(index, writer, source, raw, generation)?;
+        .admit(&index.context, matcher, &raw.key, &raw.dependencies)?;
+    let resumed = resume.is_some();
+    let outcome = ingest_once(resume, index, writer, source, raw, generation)?;
     Ok(Attempt {
         outcome,
         resumed,
@@ -744,16 +789,49 @@ fn attempt(
     })
 }
 
-fn rediscover(index: &IndexSession, source: &dyn Source, raw: &RawSession) -> Option<RawSession> {
-    let mut discovery = source
-        .discover(&index.context, &DiscoveryCache::default())
-        .ok()?;
+pub(super) fn rediscover(
+    index: &IndexSession,
+    source: &dyn Source,
+    raw: &RawSession,
+    diagnostics: &mut Vec<Diagnostic>,
+    mut retries: Option<&mut BTreeMap<SessionKey, RawSession>>,
+) -> (Option<RawSession>, bool) {
+    if let Some(candidates) = retries.as_deref_mut() {
+        if let Some(live) = candidates.remove(&raw.key)
+            && live.source == raw.source
+            && live.dependencies == raw.dependencies
+            && live.fingerprint == raw.fingerprint
+            && !source.drifted(&live)
+        {
+            return (Some(live), true);
+        }
+        candidates.retain(|key, _| key.agent != source.agent());
+    }
+    let Ok(inventory) = super::inventory(source, &index.context, None, None) else {
+        return (None, false);
+    };
+    index.note_discovery(source.agent(), &inventory);
+    let mut discovery = inventory.discovery;
+    let complete = note_inventory(source.agent(), &mut discovery, diagnostics);
     let found = discovery
         .sessions
         .iter()
         .position(|s| s.source == raw.source)
-        .or_else(|| discovery.sessions.iter().position(|s| s.key == raw.key))?;
-    Some(discovery.sessions.swap_remove(found))
+        .or_else(|| discovery.sessions.iter().position(|s| s.key == raw.key));
+    let live = found.map(|i| discovery.sessions.swap_remove(i));
+    if let Some(candidates) = retries
+        && complete
+    {
+        candidates.extend(
+            discovery
+                .sessions
+                .into_iter()
+                // The reader's drift check covers only the transcript when a title mark is present.
+                .filter(|s| s.snapshot.is_none() && s.fingerprint.title_mark.is_none())
+                .map(|s| (s.key.clone(), s)),
+        );
+    }
+    (live, complete)
 }
 
 struct Settled {
@@ -766,21 +844,29 @@ fn settle(
     index: &IndexSession,
     writer: &mut Writer,
     source: &dyn Source,
-    raw: RawSession,
+    (raw, resume): (RawSession, Option<&Resume>),
     generation: i64,
+    run: &mut AgentRun,
+    matcher: &mut Option<slugline::ExclusionMatcher<'_>>,
 ) -> Result<Settled> {
-    let first = attempt(index, writer, source, &raw, generation)?;
-    if !matches!(first.outcome, Outcome::Changed) {
+    let first = attempt(resume, index, writer, source, &raw, generation, matcher)?;
+    if matches!(first.outcome, Outcome::Stable { .. }) {
         return Ok(Settled {
             raw,
             attempt: first,
             changed_from: None,
         });
     }
-    let changed_from = Some(raw.source.clone());
-    Ok(match rediscover(index, source, &raw) {
+    let changed_from = matches!(first.outcome, Outcome::Changed).then(|| raw.source.clone());
+    let retries = matches!(first.outcome, Outcome::Rejected).then_some(&mut run.retries);
+    let (live, complete) = rediscover(index, source, &raw, &mut run.diagnostics, retries);
+    run.enumeration_complete &= complete;
+    Ok(match live {
         Some(live) => {
-            let retry = attempt(index, writer, source, &live, generation)?;
+            let changed_from = changed_from.or_else(|| {
+                (raw.key != live.key || raw.source != live.source).then(|| raw.source.clone())
+            });
+            let retry = attempt(None, index, writer, source, &live, generation, matcher)?;
             let micros = first.micros.saturating_add(retry.micros);
             Settled {
                 raw: live,
@@ -800,17 +886,18 @@ fn ingest_agent(
     index: &IndexSession,
     writer: &mut Writer,
     source: &dyn Source,
-    discovery: Discovery,
+    mut discovery: Discovery,
     steps: Vec<Step>,
     generation: i64,
     tracker: &mut Tracker<'_>,
 ) -> Result<AgentRun> {
     let agent = source.agent();
-    let enumeration_complete =
-        discovery.complete_agents.contains(&agent) && discovery.diagnostics.is_empty();
+    let mut diagnostics = Vec::new();
+    let enumeration_complete = note_inventory(agent, &mut discovery, &mut diagnostics);
     let mut run = AgentRun {
-        diagnostics: discovery.diagnostics,
+        diagnostics,
         enumeration_complete,
+        retries: BTreeMap::new(),
         seen: BTreeSet::new(),
         reused: BTreeSet::new(),
         ingested: Ingested::default(),
@@ -819,20 +906,13 @@ fn ingest_agent(
             ..IndexStats::default()
         },
     };
-    if !enumeration_complete && run.diagnostics.is_empty() {
-        run.diagnostics.push(diagnostic(
-            agent,
-            None,
-            "incomplete_inventory",
-            "Selected source inventory is incomplete",
-        ));
-    }
-    run.diagnostics.extend(discovery.advisories);
+    let mut known = writer.cleared.known();
+    let mut matcher = Some(known.matcher(&index.context.roots, &index.context.cwd));
     let mut identities = BTreeSet::new();
     for (raw, step) in discovery.sessions.into_iter().zip(steps) {
         run.seen.insert(raw.source.clone());
         if raw.key.agent != agent || !identities.insert(raw.key.id.clone()) {
-            if let Step::Parse(work) = step {
+            if let Step::Parse(work, _) = step {
                 tracker.advance(work.parsed());
             }
             run.enumeration_complete = false;
@@ -845,14 +925,27 @@ fn ingest_agent(
             ));
             continue;
         }
-        let work = match step {
+        let (work, resume) = match step {
             Step::Reuse(diagnostics) => {
                 run.reuse(raw.source, diagnostics);
                 continue;
             }
-            Step::Parse(work) => work,
+            Step::Parse(work, resume) => (work, resume),
         };
-        let settled = settle(index, writer, source, raw, generation)?;
+        if matcher.is_none() {
+            drop(matcher);
+            known = writer.cleared.known();
+            matcher = Some(known.matcher(&index.context.roots, &index.context.cwd));
+        }
+        let settled = settle(
+            index,
+            writer,
+            source,
+            (raw, resume.as_deref()),
+            generation,
+            &mut run,
+            &mut matcher,
+        )?;
         if let Some(original) = settled.changed_from {
             run.enumeration_complete = false;
             run.diagnostics.push(diagnostic(
@@ -865,7 +958,7 @@ fn ingest_agent(
         }
         run.record(
             &writer.connection,
-            &index.namespace,
+            index,
             &settled.raw,
             generation,
             (work, settled.attempt),
@@ -890,7 +983,7 @@ fn publish_agent(
         let removed = store::remove_unlisted(&transaction, namespace, agent, generation)?;
         if removed > 0 {
             writer.dropped = true;
-            writer.cleared.distrust(&index.context)?;
+            writer.cleared.distrust()?;
         }
         removed
     } else {
@@ -927,17 +1020,17 @@ mod tests {
         testing::{context, context_at, devin_store},
     };
     use std::{
-        cell::Cell,
         fs,
         path::{Path, PathBuf},
-        rc::Rc,
+        sync::atomic::{AtomicUsize, Ordering::Relaxed},
+        sync::{Arc, Mutex, atomic::AtomicBool},
     };
 
     struct ChangingSource {
         reader: Box<dyn Source>,
         path: PathBuf,
         changes: usize,
-        calls: Rc<Cell<usize>>,
+        calls: Arc<AtomicUsize>,
         fail: bool,
     }
 
@@ -945,21 +1038,32 @@ mod tests {
         fn agent(&self) -> Agent {
             Agent::Claude
         }
-        fn discover(&self, ctx: &Context, previous: &DiscoveryCache) -> Result<Discovery> {
-            self.reader.discover(ctx, previous)
+        fn discover_with(
+            &self,
+            ctx: &slugline::DiscoveryContext,
+            previous: Option<&dyn slugline::sources::DiscoveryLookup>,
+        ) -> slugline::Result<Discovery> {
+            self.reader.discover_with(ctx, previous)
         }
         fn parse(
             &self,
             raw: &RawSession,
-            emit: &mut dyn FnMut(Entry) -> Result<()>,
-        ) -> Result<ParsedSession> {
-            let parsed = self.reader.parse(raw, emit)?;
-            self.calls.set(self.calls.get() + 1);
-            if self.calls.get() <= self.changes {
-                write(&self.path, &format!("revision {}", self.calls.get()));
+            options: &slugline::sources::ParseOptions,
+            observer: Option<&mut dyn slugline::sources::ParseObserver>,
+            emit: &mut dyn FnMut(Entry) -> slugline::Result<()>,
+        ) -> slugline::Result<ParsedSession> {
+            let parsed = self.reader.parse(raw, options, observer, emit)?;
+            self.calls.fetch_add(1, Relaxed);
+            if self.calls.load(Relaxed) <= self.changes {
+                write(
+                    &self.path,
+                    &format!("revision {}", self.calls.load(Relaxed)),
+                );
             }
             if self.fail {
-                Err(Error::InvalidArgument("synthetic parse failure".into()))
+                Err(slugline::Error::InvalidArgument(
+                    "synthetic parse failure".into(),
+                ))
             } else {
                 Ok(parsed)
             }
@@ -974,25 +1078,31 @@ mod tests {
 
     struct HookedSource {
         reader: Box<dyn Source>,
-        hook: Box<dyn Fn()>,
-        calls: Rc<Cell<usize>>,
+        hook: Box<dyn Fn() + Send + Sync>,
+        calls: Arc<AtomicUsize>,
     }
 
     impl Source for HookedSource {
         fn agent(&self) -> Agent {
             self.reader.agent()
         }
-        fn discover(&self, ctx: &Context, previous: &DiscoveryCache) -> Result<Discovery> {
-            self.reader.discover(ctx, previous)
+        fn discover_with(
+            &self,
+            ctx: &slugline::DiscoveryContext,
+            previous: Option<&dyn slugline::sources::DiscoveryLookup>,
+        ) -> slugline::Result<Discovery> {
+            self.reader.discover_with(ctx, previous)
         }
         fn parse(
             &self,
             raw: &RawSession,
-            emit: &mut dyn FnMut(Entry) -> Result<()>,
-        ) -> Result<ParsedSession> {
-            let parsed = self.reader.parse(raw, emit)?;
-            self.calls.set(self.calls.get() + 1);
-            if self.calls.get() == 1 {
+            options: &slugline::sources::ParseOptions,
+            observer: Option<&mut dyn slugline::sources::ParseObserver>,
+            emit: &mut dyn FnMut(Entry) -> slugline::Result<()>,
+        ) -> slugline::Result<ParsedSession> {
+            let parsed = self.reader.parse(raw, options, observer, emit)?;
+            self.calls.fetch_add(1, Relaxed);
+            if self.calls.load(Relaxed) == 1 {
                 (self.hook)();
             }
             Ok(parsed)
@@ -1007,22 +1117,28 @@ mod tests {
 
     struct EditedDiscovery {
         reader: Box<dyn Source>,
-        edit: Box<dyn Fn(Result<Discovery>) -> Result<Discovery>>,
+        edit: Box<dyn Fn(slugline::Result<Discovery>) -> slugline::Result<Discovery> + Send + Sync>,
     }
 
     impl Source for EditedDiscovery {
         fn agent(&self) -> Agent {
             self.reader.agent()
         }
-        fn discover(&self, ctx: &Context, previous: &DiscoveryCache) -> Result<Discovery> {
-            (self.edit)(self.reader.discover(ctx, previous))
+        fn discover_with(
+            &self,
+            ctx: &slugline::DiscoveryContext,
+            previous: Option<&dyn slugline::sources::DiscoveryLookup>,
+        ) -> slugline::Result<Discovery> {
+            (self.edit)(self.reader.discover_with(ctx, previous))
         }
         fn parse(
             &self,
             raw: &RawSession,
-            emit: &mut dyn FnMut(Entry) -> Result<()>,
-        ) -> Result<ParsedSession> {
-            self.reader.parse(raw, emit)
+            options: &slugline::sources::ParseOptions,
+            observer: Option<&mut dyn slugline::sources::ParseObserver>,
+            emit: &mut dyn FnMut(Entry) -> slugline::Result<()>,
+        ) -> slugline::Result<ParsedSession> {
+            self.reader.parse(raw, options, observer, emit)
         }
         fn transcript<'a>(&self, raw: &'a RawSession) -> Option<&'a Path> {
             self.reader.transcript(raw)
@@ -1052,17 +1168,20 @@ mod tests {
             .status)
     }
 
-    fn retry(ctx: &Context, hook: Box<dyn Fn()>) -> (IndexSession, Envelope<IndexStats>) {
+    fn retry(
+        ctx: &Context,
+        hook: Box<dyn Fn() + Send + Sync>,
+    ) -> (IndexSession, Envelope<IndexStats>) {
         let agents = BTreeSet::from([Agent::Codex]);
         let mut index = IndexSession::open(ctx).unwrap();
-        let calls = Rc::new(Cell::new(0));
+        let calls = Arc::new(AtomicUsize::new(0));
         let reader = HookedSource {
-            reader: sources::source_for(ctx, Agent::Codex).unwrap(),
+            reader: sources::source_for(&ctx.discovery(), Agent::Codex).unwrap(),
             hook,
-            calls: Rc::clone(&calls),
+            calls: Arc::clone(&calls),
         };
         let result = run_sources(&mut index, &agents, vec![Box::new(reader)]).unwrap();
-        assert_eq!(calls.get(), 2);
+        assert_eq!(calls.load(Relaxed), 2);
         (index, result)
     }
 
@@ -1100,18 +1219,18 @@ mod tests {
             let agents = BTreeSet::from([Agent::Claude]);
             let mut index = IndexSession::open(&ctx).unwrap();
             index.refresh(&agents, &RefreshOptions::QUERY).unwrap();
-            write(&path, "before change");
-            let calls = Rc::new(Cell::new(0));
+            append_line(&path, "before change");
+            let calls = Arc::new(AtomicUsize::new(0));
             let reader = ChangingSource {
-                reader: sources::source_for(&ctx, Agent::Claude).unwrap(),
+                reader: sources::source_for(&ctx.discovery(), Agent::Claude).unwrap(),
                 path,
                 changes,
-                calls: Rc::clone(&calls),
+                calls: Arc::clone(&calls),
                 fail: false,
             };
             let result = run_sources(&mut index, &agents, vec![Box::new(reader)]).unwrap();
             assert!(result.incomplete);
-            assert_eq!(calls.get(), 2);
+            assert_eq!(calls.load(Relaxed), 2);
             let key = SessionKey {
                 agent: Agent::Claude,
                 id: "stable".into(),
@@ -1156,10 +1275,10 @@ mod tests {
         index.refresh(&agents, &RefreshOptions::QUERY).unwrap();
         write(&path, "replacement");
         let reader = ChangingSource {
-            reader: sources::source_for(&ctx, Agent::Claude).unwrap(),
+            reader: sources::source_for(&ctx.discovery(), Agent::Claude).unwrap(),
             path,
             changes: 0,
-            calls: Rc::new(Cell::new(0)),
+            calls: Arc::new(AtomicUsize::new(0)),
             fail: true,
         };
         let failed = run_sources(&mut index, &agents, vec![Box::new(reader)]).unwrap();
@@ -1187,30 +1306,40 @@ mod tests {
     struct RejectedResume {
         reader: Box<dyn Source>,
         fallback: bool,
-        resumed: Rc<Cell<bool>>,
+        resumed: Arc<AtomicBool>,
     }
 
     impl Source for RejectedResume {
         fn agent(&self) -> Agent {
             self.reader.agent()
         }
-        fn discover(&self, ctx: &Context, previous: &DiscoveryCache) -> Result<Discovery> {
-            self.reader.discover(ctx, previous)
+        fn discover_with(
+            &self,
+            ctx: &slugline::DiscoveryContext,
+            previous: Option<&dyn slugline::sources::DiscoveryLookup>,
+        ) -> slugline::Result<Discovery> {
+            self.reader.discover_with(ctx, previous)
         }
         fn parse(
             &self,
             raw: &RawSession,
-            emit: &mut dyn FnMut(Entry) -> Result<()>,
-        ) -> Result<ParsedSession> {
-            if raw.resume.is_some() {
-                self.resumed.set(true);
-                self.reader.parse(raw, emit)?;
-                return Err(Error::InvalidArgument("synthetic resume rejection".into()));
+            options: &slugline::sources::ParseOptions,
+            observer: Option<&mut dyn slugline::sources::ParseObserver>,
+            emit: &mut dyn FnMut(Entry) -> slugline::Result<()>,
+        ) -> slugline::Result<ParsedSession> {
+            if options.start_offset != 0 {
+                self.resumed.store(true, Relaxed);
+                self.reader.parse(raw, options, observer, emit)?;
+                return Err(slugline::Error::InvalidArgument(
+                    "synthetic resume rejection".into(),
+                ));
             }
             if self.fallback {
-                self.reader.parse(raw, emit)
+                self.reader.parse(raw, options, observer, emit)
             } else {
-                Err(Error::InvalidArgument("synthetic parse failure".into()))
+                Err(slugline::Error::InvalidArgument(
+                    "synthetic parse failure".into(),
+                ))
             }
         }
         fn transcript<'a>(&self, raw: &'a RawSession) -> Option<&'a Path> {
@@ -1274,16 +1403,35 @@ mod tests {
         for revision in ["first", "second"] {
             write(&path, &format!("{revision} {large}"));
             let reader = ChangingSource {
-                reader: sources::source_for(&ctx, Agent::Claude).unwrap(),
+                reader: sources::source_for(&ctx.discovery(), Agent::Claude).unwrap(),
                 path: path.clone(),
                 changes: 0,
-                calls: Rc::new(Cell::new(0)),
+                calls: Arc::new(AtomicUsize::new(0)),
                 fail: true,
             };
             let result = run_sources(&mut index, &agents, vec![Box::new(reader)]).unwrap();
             assert_eq!(result.data.unwrap().failed, 1);
             assert_eq!(learned(&index), before);
         }
+    }
+
+    #[test]
+    fn a_local_write_failure_escapes_the_reader_callback() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path());
+        write(
+            &ctx.roots.claude_projects.join("project/source.jsonl"),
+            "original",
+        );
+        let reader = sources::source_for(&ctx.discovery(), Agent::Claude).unwrap();
+        let found = reader.discover(&ctx.discovery()).unwrap();
+        let result = parse_verified(reader.as_ref(), &found.sessions[0], None, true, &mut |_| {
+            Err(Error::Sqlite(rusqlite::Error::InvalidQuery))
+        });
+        assert!(matches!(
+            result,
+            Err(Error::Sqlite(rusqlite::Error::InvalidQuery))
+        ));
     }
 
     #[test]
@@ -1301,14 +1449,14 @@ mod tests {
             fs::read_to_string(&path).unwrap() + &line("stable", "appended"),
         )
         .unwrap();
-        let resumed = Rc::new(Cell::new(false));
+        let resumed = Arc::new(AtomicBool::new(false));
         let reader = RejectedResume {
-            reader: sources::source_for(&ctx, Agent::Claude).unwrap(),
+            reader: sources::source_for(&ctx.discovery(), Agent::Claude).unwrap(),
             fallback: true,
-            resumed: Rc::clone(&resumed),
+            resumed: Arc::clone(&resumed),
         };
         let result = run_sources(&mut index, &agents, vec![Box::new(reader)]).unwrap();
-        assert!(resumed.get());
+        assert!(resumed.load(Relaxed));
         assert_eq!(result.data.unwrap().reparsed, 1);
         let (after, _) = learned(&index).unwrap();
         assert_eq!(after - bytes, fs::metadata(&path).unwrap().len());
@@ -1333,14 +1481,14 @@ mod tests {
                 fs::read_to_string(&path).unwrap() + &line("stable", "appended"),
             )
             .unwrap();
-            let resumed = Rc::new(Cell::new(false));
+            let resumed = Arc::new(AtomicBool::new(false));
             let reader = RejectedResume {
-                reader: sources::source_for(&ctx, Agent::Claude).unwrap(),
+                reader: sources::source_for(&ctx.discovery(), Agent::Claude).unwrap(),
                 fallback,
-                resumed: Rc::clone(&resumed),
+                resumed: Arc::clone(&resumed),
             };
             let result = run_sources(&mut index, &agents, vec![Box::new(reader)]).unwrap();
-            assert!(resumed.get());
+            assert!(resumed.load(Relaxed));
             let key = stable_key(Agent::Claude);
             if fallback {
                 assert_eq!(codes(&result), [] as [&str; 0]);
@@ -1445,17 +1593,17 @@ mod tests {
     fn hooked(
         index: &mut IndexSession,
         reader: Box<dyn Source>,
-        hook: Box<dyn Fn()>,
+        hook: Box<dyn Fn() + Send + Sync>,
     ) -> (Envelope<IndexStats>, usize) {
         let agents = BTreeSet::from([reader.agent()]);
-        let calls = Rc::new(Cell::new(0));
+        let calls = Arc::new(AtomicUsize::new(0));
         let reader = HookedSource {
             reader,
             hook,
-            calls: Rc::clone(&calls),
+            calls: Arc::clone(&calls),
         };
         let result = run_sources(index, &agents, vec![Box::new(reader)]).unwrap();
-        (result, calls.get())
+        (result, calls.load(Relaxed))
     }
 
     fn codes(result: &Envelope<IndexStats>) -> Vec<&str> {
@@ -1474,7 +1622,7 @@ mod tests {
     }
 
     fn staged(index: &IndexSession, agent: Agent) -> Box<dyn Source> {
-        sources::registry_in(&index.context, &index.staging.path)
+        sources::registry_in(&index.context.discovery(), &index.staging.path)
             .into_iter()
             .find(|s| s.agent() == agent)
             .unwrap()
@@ -1506,15 +1654,17 @@ mod tests {
         )
         .unwrap();
         let mut index = IndexSession::open(&ctx).unwrap();
-        let reader = sources::source_for(&ctx, Agent::Codex).unwrap();
-        let discovered = reader.discover(&ctx, &DiscoveryCache::default()).unwrap();
+        let reader = sources::source_for(&ctx.discovery(), Agent::Codex).unwrap();
+        let discovered = reader
+            .discover_with(&ctx.discovery(), Some(&DiscoveryCache::default()))
+            .unwrap();
         assert!(!reader.drifted(&discovered.sessions[0]));
-        let edits = Cell::new(0);
+        let edits = AtomicUsize::new(0);
         let reader = EditedDiscovery {
             reader,
             edit: Box::new(move |discovery| {
-                edits.set(edits.get() + 1);
-                if edits.get() == 1 {
+                edits.fetch_add(1, Relaxed);
+                if edits.load(Relaxed) == 1 {
                     fs::write(
                         &path,
                         "{\"type\":\"session_meta\",\"payload\":{\"id\":\"renamed\"}}\n",
@@ -1540,7 +1690,7 @@ mod tests {
         let mut index = IndexSession::open(&ctx).unwrap();
         let (result, calls) = hooked(
             &mut index,
-            sources::source_for(&ctx, Agent::Claude).unwrap(),
+            sources::source_for(&ctx.discovery(), Agent::Claude).unwrap(),
             Box::new(move || {
                 let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
                 std::io::Write::write_all(&mut file, line("stable", "appended").as_bytes())
@@ -1572,7 +1722,7 @@ mod tests {
         let mut index = IndexSession::open(&ctx).unwrap();
         let (result, calls) = hooked(
             &mut index,
-            sources::source_for(&ctx, Agent::Claude).unwrap(),
+            sources::source_for(&ctx.discovery(), Agent::Claude).unwrap(),
             Box::new(move || replace(&path, &line("stable", "original"))),
         );
         assert_eq!(codes(&result), ["source_changed"]);
@@ -1608,7 +1758,9 @@ mod tests {
         let mut index = IndexSession::open(&ctx).unwrap();
         let reader = staged(&index, Agent::Cursor);
         let empty = DiscoveryCache::default();
-        let discovery = reader.discover(&index.context, &empty).unwrap();
+        let discovery = reader
+            .discover_with(&index.context.discovery(), Some(&empty))
+            .unwrap();
         assert!(discovery.sessions[0].snapshot.is_some());
         drop(discovery);
         let (result, calls) = hooked(
@@ -1644,9 +1796,11 @@ mod tests {
         let insert = "INSERT INTO message_nodes(session_id, node_id, parent_node_id, chat_message, created_at, metadata) VALUES('stable',?1,?2,?3,1786356000,'{}')";
         store.execute(insert, node(1, None, "first")).unwrap();
         let mut index = IndexSession::open(&ctx).unwrap();
+        let store = Mutex::new(store);
         let reader = EditedDiscovery {
             reader: staged(&index, Agent::Devin),
             edit: Box::new(move |discovery| {
+                let store = store.lock().unwrap();
                 store.execute(insert, node(2, Some(1), "second")).unwrap();
                 store
                     .execute("UPDATE sessions SET main_chain_id=2", [])
@@ -1667,21 +1821,27 @@ mod tests {
     struct StagingProbe {
         reader: Box<dyn Source>,
         staging: PathBuf,
-        held: Rc<std::cell::RefCell<Vec<usize>>>,
+        held: Arc<Mutex<Vec<usize>>>,
     }
 
     impl Source for StagingProbe {
         fn agent(&self) -> Agent {
             self.reader.agent()
         }
-        fn discover(&self, ctx: &Context, previous: &DiscoveryCache) -> Result<Discovery> {
-            self.reader.discover(ctx, previous)
+        fn discover_with(
+            &self,
+            ctx: &slugline::DiscoveryContext,
+            previous: Option<&dyn slugline::sources::DiscoveryLookup>,
+        ) -> slugline::Result<Discovery> {
+            self.reader.discover_with(ctx, previous)
         }
         fn parse(
             &self,
             raw: &RawSession,
-            emit: &mut dyn FnMut(Entry) -> Result<()>,
-        ) -> Result<ParsedSession> {
+            options: &slugline::sources::ParseOptions,
+            observer: Option<&mut dyn slugline::sources::ParseObserver>,
+            emit: &mut dyn FnMut(Entry) -> slugline::Result<()>,
+        ) -> slugline::Result<ParsedSession> {
             let snapshots = fs::read_dir(&self.staging)
                 .unwrap()
                 .filter(|entry| {
@@ -1690,11 +1850,11 @@ mod tests {
                         .unwrap()
                         .file_name()
                         .to_string_lossy()
-                        .starts_with("slimetrail-snapshot-")
+                        .starts_with("slugline-snapshot-")
                 })
                 .count();
-            self.held.borrow_mut().push(snapshots);
-            self.reader.parse(raw, emit)
+            self.held.lock().unwrap().push(snapshots);
+            self.reader.parse(raw, options, observer, emit)
         }
         fn transcript<'a>(&self, raw: &'a RawSession) -> Option<&'a Path> {
             self.reader.transcript(raw)
@@ -1716,12 +1876,12 @@ mod tests {
             )
             .unwrap();
         let mut index = IndexSession::open(&ctx).unwrap();
-        let held = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let held = Arc::new(Mutex::new(Vec::new()));
         let probe = |agent| -> Box<dyn Source> {
             Box::new(StagingProbe {
                 reader: staged(&index, agent),
                 staging: index.staging.path.clone(),
-                held: Rc::clone(&held),
+                held: Arc::clone(&held),
             })
         };
         let readers = vec![probe(Agent::Claude), probe(Agent::Devin)];
@@ -1729,7 +1889,7 @@ mod tests {
         let result = run_sources(&mut index, &agents, readers).unwrap();
         assert_eq!(codes(&result), [] as [&str; 0]);
         assert_eq!(result.data.unwrap().reparsed, 2);
-        assert_eq!(held.take(), [0, 1]);
+        assert_eq!(*held.lock().unwrap(), [0, 1]);
         assert_eq!(keys(&index), ["claude:stable", "devin:stable"]);
     }
 
@@ -1770,8 +1930,12 @@ mod tests {
         let visible = keys(&index);
         let (generation, _) = run_row(&index);
         let reader = EditedDiscovery {
-            reader: sources::source_for(&ctx, Agent::Claude).unwrap(),
-            edit: Box::new(|_| Err(Error::InvalidArgument("synthetic discovery failure".into()))),
+            reader: sources::source_for(&ctx.discovery(), Agent::Claude).unwrap(),
+            edit: Box::new(|_| {
+                Err(slugline::Error::InvalidArgument(
+                    "synthetic discovery failure".into(),
+                ))
+            }),
         };
         let agents = BTreeSet::from([Agent::Claude]);
         let result = run_sources(&mut index, &agents, vec![Box::new(reader)]).unwrap();
@@ -1789,13 +1953,13 @@ mod tests {
         let project = ctx.roots.claude_projects.join("project");
         write_session(&project.join("one.jsonl"), "one", "one text");
         let mut index = IndexSession::open(&ctx).unwrap();
-        let opened = Rc::new(std::cell::RefCell::new(None));
-        let (slot, hook_ctx) = (Rc::clone(&opened), ctx.clone());
+        let opened = Arc::new(Mutex::new(None));
+        let (slot, hook_ctx) = (Arc::clone(&opened), ctx.clone());
         let reader = EditedDiscovery {
-            reader: sources::source_for(&ctx, Agent::Claude).unwrap(),
+            reader: sources::source_for(&ctx.discovery(), Agent::Claude).unwrap(),
             edit: Box::new(move |discovery| {
                 write_session(&project.join("late.jsonl"), "late", "late text");
-                *slot.borrow_mut() = Some(IndexSession::open(&hook_ctx).unwrap());
+                *slot.lock().unwrap() = Some(IndexSession::open(&hook_ctx).unwrap());
                 discovery
             }),
         };
@@ -1803,7 +1967,7 @@ mod tests {
         let result = run_sources(&mut index, &agents, vec![Box::new(reader)]).unwrap();
         assert_eq!(codes(&result), [] as [&str; 0]);
         assert_eq!(keys(&index), ["claude:one"]);
-        let mut late = opened.borrow_mut().take().unwrap();
+        let mut late = opened.lock().unwrap().take().unwrap();
         let status = late.refresh(&agents, &RefreshOptions::QUERY).unwrap();
         assert!(!status.incomplete, "{:?}", status.diagnostics);
         assert!(status.data.unwrap().discovered > 0);
@@ -1828,13 +1992,82 @@ mod tests {
     }
 
     #[test]
+    fn rejected_checkpoints_share_only_a_complete_retry_inventory() {
+        for incomplete in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let ctx = context(dir.path());
+            let mut index = two_sessions(&ctx);
+            let project = ctx.roots.claude_projects.join("project");
+            for id in ["one", "two"] {
+                write_session(&project.join(format!("{id}.jsonl")), id, "replacement");
+            }
+            let inventories = Arc::new(AtomicUsize::new(0));
+            let calls = Arc::clone(&inventories);
+            let reader = EditedDiscovery {
+                reader: sources::source_for(&ctx.discovery(), Agent::Claude).unwrap(),
+                edit: Box::new(move |discovery| {
+                    let retry = calls.fetch_add(1, Relaxed) == 1;
+                    discovery.map(|mut found| {
+                        if retry && incomplete {
+                            found.complete_agents.clear();
+                        }
+                        found
+                    })
+                }),
+            };
+            let agents = BTreeSet::from([Agent::Claude]);
+            let result = run_sources(&mut index, &agents, vec![Box::new(reader)]).unwrap();
+            assert_eq!(result.incomplete, incomplete);
+            assert_eq!(result.data.unwrap().reparsed, 2);
+            assert_eq!(inventories.load(Relaxed), if incomplete { 3 } else { 2 });
+            for id in ["one", "two"] {
+                assert_eq!(
+                    texts(&index, &format!("claude:{id}").parse().unwrap()),
+                    ["replacement"]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn incomplete_retry_keeps_unseen_rows_after_a_rejected_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path());
+        let mut index = two_sessions(&ctx);
+        let project = ctx.roots.claude_projects.join("project");
+        write_session(&project.join("one.jsonl"), "one", "replacement text");
+        fs::remove_file(project.join("two.jsonl")).unwrap();
+        let archive = ctx.roots.archive.clone().unwrap();
+        let reader = EditedDiscovery {
+            reader: sources::source_for(&ctx.discovery(), Agent::Claude).unwrap(),
+            edit: Box::new(move |discovery| {
+                fs::create_dir_all(archive.parent().unwrap()).unwrap();
+                fs::write(&archive, "unreadable as an archive").unwrap();
+                discovery
+            }),
+        };
+        let agents = BTreeSet::from([Agent::Claude]);
+        let result = run_sources(&mut index, &agents, vec![Box::new(reader)]).unwrap();
+        assert!(result.incomplete);
+        assert_eq!(codes(&result), ["source_unavailable"]);
+        assert_eq!(run_row(&index), (2, "incomplete".into()));
+        let stats = result.data.unwrap();
+        assert_eq!((stats.reparsed, stats.removed), (1, 0));
+        assert_eq!(
+            texts(&index, &"claude:one".parse().unwrap()),
+            ["replacement text"]
+        );
+        assert_eq!(texts(&index, &"claude:two".parse().unwrap()), ["two text"]);
+    }
+
+    #[test]
     fn partial_discovery_keeps_an_omitted_session_visible() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = context(dir.path());
         let mut index = two_sessions(&ctx);
         let (generation, _) = run_row(&index);
         let reader = EditedDiscovery {
-            reader: sources::source_for(&ctx, Agent::Claude).unwrap(),
+            reader: sources::source_for(&ctx.discovery(), Agent::Claude).unwrap(),
             edit: Box::new(|discovery| {
                 discovery.map(|mut d| {
                     d.sessions.retain(|s| s.key.id != "two");
@@ -1867,8 +2100,12 @@ mod tests {
         );
         let mut index = IndexSession::open(&ctx).unwrap();
         let reader = EditedDiscovery {
-            reader: sources::source_for(&ctx, Agent::Claude).unwrap(),
-            edit: Box::new(|_| Err(Error::InvalidArgument("synthetic discovery failure".into()))),
+            reader: sources::source_for(&ctx.discovery(), Agent::Claude).unwrap(),
+            edit: Box::new(|_| {
+                Err(slugline::Error::InvalidArgument(
+                    "synthetic discovery failure".into(),
+                ))
+            }),
         };
         let agents = BTreeSet::from([Agent::Claude]);
         let result = run_sources(&mut index, &agents, vec![Box::new(reader)]).unwrap();
@@ -1894,7 +2131,7 @@ mod tests {
         let mut index = two_sessions(&ctx);
         assert_eq!(keys(&index), ["claude:one", "claude:three", "claude:two"]);
         let reader = EditedDiscovery {
-            reader: sources::source_for(&ctx, Agent::Claude).unwrap(),
+            reader: sources::source_for(&ctx.discovery(), Agent::Claude).unwrap(),
             edit: Box::new(|discovery| {
                 discovery.map(|mut d| {
                     d.sessions.retain(|s| s.key.id != "three");
@@ -1916,24 +2153,30 @@ mod tests {
 
     struct StallingSource {
         reader: Box<dyn Source>,
-        calls: Cell<usize>,
+        calls: AtomicUsize,
     }
 
     impl Source for StallingSource {
         fn agent(&self) -> Agent {
             self.reader.agent()
         }
-        fn discover(&self, ctx: &Context, previous: &DiscoveryCache) -> Result<Discovery> {
-            self.reader.discover(ctx, previous)
+        fn discover_with(
+            &self,
+            ctx: &slugline::DiscoveryContext,
+            previous: Option<&dyn slugline::sources::DiscoveryLookup>,
+        ) -> slugline::Result<Discovery> {
+            self.reader.discover_with(ctx, previous)
         }
         fn parse(
             &self,
             raw: &RawSession,
-            emit: &mut dyn FnMut(Entry) -> Result<()>,
-        ) -> Result<ParsedSession> {
-            let parsed = self.reader.parse(raw, emit)?;
-            self.calls.set(self.calls.get() + 1);
-            if self.calls.get() == 2 {
+            options: &slugline::sources::ParseOptions,
+            observer: Option<&mut dyn slugline::sources::ParseObserver>,
+            emit: &mut dyn FnMut(Entry) -> slugline::Result<()>,
+        ) -> slugline::Result<ParsedSession> {
+            let parsed = self.reader.parse(raw, options, observer, emit)?;
+            self.calls.fetch_add(1, Relaxed);
+            if self.calls.load(Relaxed) == 2 {
                 println!("STALLED {}", raw.key.id);
                 std::io::Write::flush(&mut std::io::stdout()).unwrap();
                 std::io::stdin().read_line(&mut String::new()).unwrap();
@@ -1966,8 +2209,8 @@ mod tests {
         let ctx = context(Path::new(&base));
         let mut index = IndexSession::open(&ctx).unwrap();
         let reader = StallingSource {
-            reader: sources::source_for(&ctx, Agent::Claude).unwrap(),
-            calls: Cell::new(0),
+            reader: sources::source_for(&ctx.discovery(), Agent::Claude).unwrap(),
+            calls: AtomicUsize::new(0),
         };
         run_sources(
             &mut index,
@@ -2064,8 +2307,6 @@ mod tests {
                 title_mark: None,
             },
             snapshot: None,
-            antigravity_metadata: None,
-            resume: None,
         }
     }
 
@@ -2096,28 +2337,23 @@ mod tests {
         }
     }
 
-    fn cached(raw: &RawSession, state: Option<SourceState>) -> CachedSource {
-        CachedSource {
-            key: raw.key.clone(),
-            source: raw.source.clone(),
-            dependencies: raw.dependencies.clone(),
-            fingerprint: raw.fingerprint.clone(),
-            state,
-        }
-    }
-
-    fn by_source(sources: Vec<CachedSource>) -> BTreeMap<String, CachedSource> {
-        sources
-            .into_iter()
-            .map(|cached| (cached.source.clone(), cached))
-            .collect()
+    fn cached(raw: &RawSession, state: Option<SourceState>) -> (String, CachedSource) {
+        (
+            raw.source.clone(),
+            CachedSource {
+                key: raw.key.clone(),
+                dependencies: raw.dependencies.clone(),
+                fingerprint: raw.fingerprint.clone(),
+                state,
+            },
+        )
     }
 
     #[test]
     fn only_unchanged_unsnapshotted_sources_are_reused() {
         let raw = planned_raw("t", &["t"], "same");
         let previous = DiscoveryCache {
-            by_source: by_source(vec![cached(&raw, None)]),
+            by_source: BTreeMap::from([cached(&raw, None)]),
             verify: false,
         };
         assert!(reusable(&raw, &previous));
@@ -2141,10 +2377,10 @@ mod tests {
     fn resume_uses_a_fresh_then_partial_append_state_with_the_same_key_and_dependencies() {
         let raw = planned_raw("t", &["t"], "grown");
         let fresh = DiscoveryCache {
-            by_source: by_source(vec![cached(&raw, Some(SourceState::Append(append(10))))]),
+            by_source: BTreeMap::from([cached(&raw, Some(SourceState::Append(append(10))))]),
             verify: false,
         };
-        let partial = by_source(vec![cached(&raw, Some(SourceState::Append(append(20))))]);
+        let partial = BTreeMap::from([cached(&raw, Some(SourceState::Append(append(20))))]);
         assert_eq!(resume_state(&raw, &fresh, &partial), Some(append(10)));
         assert_eq!(
             resume_state(&raw, &DiscoveryCache::default(), &partial),
@@ -2153,7 +2389,7 @@ mod tests {
         let moved = planned_raw("t", &["t", "settings"], "grown");
         assert_eq!(resume_state(&moved, &fresh, &BTreeMap::new()), None);
         let content = DiscoveryCache {
-            by_source: by_source(vec![cached(
+            by_source: BTreeMap::from([cached(
                 &raw,
                 Some(SourceState::Content {
                     sha256: String::new(),
@@ -2166,23 +2402,29 @@ mod tests {
 
     struct ResumeRecorder {
         reader: Box<dyn Source>,
-        resumed: Rc<std::cell::RefCell<Vec<bool>>>,
+        resumed: Arc<Mutex<Vec<bool>>>,
     }
 
     impl Source for ResumeRecorder {
         fn agent(&self) -> Agent {
             self.reader.agent()
         }
-        fn discover(&self, ctx: &Context, previous: &DiscoveryCache) -> Result<Discovery> {
-            self.reader.discover(ctx, previous)
+        fn discover_with(
+            &self,
+            ctx: &slugline::DiscoveryContext,
+            previous: Option<&dyn slugline::sources::DiscoveryLookup>,
+        ) -> slugline::Result<Discovery> {
+            self.reader.discover_with(ctx, previous)
         }
         fn parse(
             &self,
             raw: &RawSession,
-            emit: &mut dyn FnMut(Entry) -> Result<()>,
-        ) -> Result<ParsedSession> {
-            self.resumed.borrow_mut().push(raw.resume.is_some());
-            self.reader.parse(raw, emit)
+            options: &slugline::sources::ParseOptions,
+            observer: Option<&mut dyn slugline::sources::ParseObserver>,
+            emit: &mut dyn FnMut(Entry) -> slugline::Result<()>,
+        ) -> slugline::Result<ParsedSession> {
+            self.resumed.lock().unwrap().push(options.start_offset != 0);
+            self.reader.parse(raw, options, observer, emit)
         }
         fn transcript<'a>(&self, raw: &'a RawSession) -> Option<&'a Path> {
             self.reader.transcript(raw)
@@ -2212,22 +2454,26 @@ mod tests {
                 .execute(&format!("UPDATE sources SET state={stored}"), [])
                 .unwrap();
             append_line(&path, "appended");
-            let resumed = Rc::new(std::cell::RefCell::new(Vec::new()));
-            let recorder = |resumed: &Rc<std::cell::RefCell<Vec<bool>>>| {
+            let resumed = Arc::new(Mutex::new(Vec::new()));
+            let recorder = |resumed: &Arc<Mutex<Vec<bool>>>| {
                 Box::new(ResumeRecorder {
-                    reader: sources::source_for(&ctx, Agent::Claude).unwrap(),
-                    resumed: Rc::clone(resumed),
+                    reader: sources::source_for(&ctx.discovery(), Agent::Claude).unwrap(),
+                    resumed: Arc::clone(resumed),
                 })
             };
             let result = run_sources(&mut index, &agents, vec![recorder(&resumed)]).unwrap();
             assert_eq!(codes(&result), [] as [&str; 0]);
             assert_eq!(result.data.unwrap().reparsed, 1);
-            assert_eq!(resumed.take(), [stored == "state"], "{stored}");
+            assert_eq!(
+                std::mem::take(&mut *resumed.lock().unwrap()),
+                [stored == "state"],
+                "{stored}"
+            );
             let key = stable_key(Agent::Claude);
             assert_eq!(texts(&index, &key), ["original", "appended"]);
             append_line(&path, "third");
             run_sources(&mut index, &agents, vec![recorder(&resumed)]).unwrap();
-            assert_eq!(resumed.take(), [true]);
+            assert_eq!(std::mem::take(&mut *resumed.lock().unwrap()), [true]);
             assert_eq!(texts(&index, &key), ["original", "appended", "third"]);
         }
     }
@@ -2235,7 +2481,10 @@ mod tests {
     mod codex_titles {
         use crate::{
             Agent, Context, DiscoveryCache, SessionKey, TitleOrigin,
-            sources::jsonl::{FAILING_TITLE_READS, FileReader, hashed},
+            sources::{
+                jsonl::{FAILING_TITLE_READS, UNAVAILABLE_TITLE_MARK, fail_title_reads},
+                source_for,
+            },
             testing::context,
         };
         use std::{
@@ -2270,17 +2519,16 @@ mod tests {
             };
             assert_eq!(counts(&refresh()), (0, 2));
             let empty = DiscoveryCache::default();
-            let reader = FileReader::new(Agent::Codex, &ctx);
+            let reader = source_for(&ctx.discovery(), Agent::Codex).unwrap();
             let readable = DiscoveryCache {
                 by_source: reader
-                    .discover(&ctx, &empty)
+                    .discover_with(&ctx.discovery(), Some(&empty))
                     .unwrap()
                     .sessions
                     .into_iter()
                     .map(|raw| {
                         let cached = crate::CachedSource {
                             key: raw.key,
-                            source: raw.source.clone(),
                             dependencies: raw.dependencies,
                             fingerprint: raw.fingerprint,
                             state: None,
@@ -2290,7 +2538,8 @@ mod tests {
                     .collect(),
                 verify: false,
             };
-            FAILING_TITLE_READS.set(1);
+
+            fail_title_reads(1);
             let retried = refresh();
             assert_eq!(FAILING_TITLE_READS.get(), 0);
             assert!(!retried.incomplete, "{:?}", retried.diagnostics);
@@ -2319,8 +2568,9 @@ mod tests {
                 "{\"type\":\"session_meta\",\"payload\":{\"id\":\"three\"}}\n",
             )
             .unwrap();
-            let outage = FileReader::new(Agent::Codex, &ctx)
-                .discover(&ctx, &readable)
+            let outage = source_for(&ctx.discovery(), Agent::Codex)
+                .unwrap()
+                .discover_with(&ctx.discovery(), Some(&readable))
                 .unwrap();
             fs::remove_file(&three).unwrap();
             assert_eq!(outage.sessions.len(), 3);
@@ -2330,7 +2580,7 @@ mod tests {
                     Some(cached) => assert_eq!(cached.fingerprint, raw.fingerprint),
                     None => assert_eq!(
                         (raw.key.id.as_str(), mark),
-                        ("three", hashed("unavailable").as_str())
+                        ("three", UNAVAILABLE_TITLE_MARK)
                     ),
                 }
             }
@@ -2422,7 +2672,10 @@ mod tests {
             .unwrap();
             let agents = BTreeSet::from([Agent::Codex]);
             crate::refresh(&ctx, &agents, &crate::RefreshOptions::QUERY).unwrap();
-            FAILING_TITLE_READS.set(usize::MAX);
+            let names = &ctx.roots.codex_session_index;
+            let saved = fs::read(names).unwrap();
+            fs::remove_file(names).unwrap();
+            fs::create_dir(names).unwrap();
             let appended = reply("outage needle");
             write_codex(&ctx, "one", &[&first, &appended]);
             let status = || -> String {
@@ -2453,7 +2706,8 @@ mod tests {
             assert_eq!(found, 1);
             drop(index);
             assert_eq!(status(), "partial");
-            FAILING_TITLE_READS.set(0);
+            fs::remove_dir(names).unwrap();
+            fs::write(names, saved).unwrap();
             let mut index = crate::index::IndexSession::open(&ctx).unwrap();
             let recovered = index
                 .refresh(&agents, &crate::RefreshOptions::QUERY)

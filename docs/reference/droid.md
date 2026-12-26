@@ -8,11 +8,12 @@ the transcript.
 
 **Format marker.** `session_start`.
 
-**Settings.** Automation and exec settings decide whether a session's prompts count as a person's.
-The settings file is part of the session's fingerprint: a change to it forces a full reparse instead
-of an append.
+**Automation.** An `exec` tag in the settings or a `callingSessionId` marks the session
+automated. Hook output is automated. Unknown records with text can become automated metadata.
+A native title takes precedence. Otherwise a human prompt can supply the title after a hook.
 
-**Appends.** A transcript that only grew is parsed from where the last parse stopped.
+**Appends.** A plain transcript can [resume](../architecture.md#append-mode) after growth.
+Changing its settings forces a full read.
 
 **Evidence.** Synthetic fixtures generated from the check-agent-logs reader; see
 [overview](overview.md#how-the-evidence-was-established).

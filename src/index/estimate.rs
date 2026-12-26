@@ -31,6 +31,7 @@ const fn calibration(agent: Agent, coverage: Coverage) -> Rate {
         Agent::Droid => (rate(34_000, 1.11), rate(7_200, 2.40)),
         Agent::Opencode => (rate(33_000, 0.76), rate(15_000, 1.35)),
         Agent::Pi => (rate(30_000, 1.26), rate(13_000, 2.06)),
+        _ => return rate(4_500, 3.15),
     };
     match coverage {
         Coverage::Compact => compact,
@@ -161,9 +162,10 @@ impl<'a> Sizes<'a> {
         &self,
         raw: &RawSession,
         transcript: Option<&Path>,
+        resume: Option<&super::cache::Resume>,
         size: &mut dyn FnMut(&Path) -> u64,
     ) -> Work {
-        if let (Some(resume), Some(transcript)) = (&raw.resume, transcript) {
+        if let (Some(resume), Some(transcript)) = (resume, transcript) {
             return Work {
                 bytes: size(transcript).max(resume.state.consumed),
                 consumed: resume.state.consumed,
@@ -486,48 +488,12 @@ mod tests {
         assert_eq!(admit(&estimates, None).len(), 4);
     }
 
-    fn transcript_session(id: &str, dependencies: &[&str], consumed: Option<u64>) -> RawSession {
-        resumed_session(id, dependencies, consumed, PrefixCheck::Ends)
-    }
-
-    fn resumed_session(
-        id: &str,
-        dependencies: &[&str],
-        consumed: Option<u64>,
-        check: PrefixCheck,
-    ) -> RawSession {
+    fn transcript_session(id: &str, dependencies: &[&str]) -> RawSession {
         let key = crate::SessionKey {
             agent: Agent::Claude,
             id: id.into(),
         };
         RawSession {
-            resume: consumed.map(|consumed| crate::sources::Resume {
-                check,
-                state: crate::AppendState {
-                    consumed,
-                    chunks: Vec::new(),
-                    spot_checked: false,
-                    lines: 0,
-                    entries: 0,
-                    malformed: 0,
-                    dev: 0,
-                    ino: 0,
-                    others: String::new(),
-                    session: crate::Session {
-                        key: key.clone(),
-                        title: None,
-                        title_origin: None,
-                        source_updated_at: None,
-                        cwd: None,
-                        branch: None,
-                        started_at: None,
-                        updated_at: None,
-                        parent: None,
-                        source: id.into(),
-                        archived: false,
-                    },
-                },
-            }),
             key,
             source: id.into(),
             dependencies: dependencies.iter().map(PathBuf::from).collect(),
@@ -536,10 +502,42 @@ mod tests {
                 title_mark: None,
             },
             snapshot: None,
-            antigravity_metadata: None,
         }
     }
-
+    fn checkpoint(consumed: u64, check: PrefixCheck) -> crate::index::cache::Resume {
+        let id = "t";
+        let key = crate::SessionKey {
+            agent: Agent::Claude,
+            id: id.into(),
+        };
+        crate::index::cache::Resume {
+            check,
+            state: crate::AppendState {
+                consumed,
+                chunks: Vec::new(),
+                spot_checked: false,
+                lines: 0,
+                entries: 0,
+                malformed: 0,
+                dev: 0,
+                ino: 0,
+                others: String::new(),
+                session: crate::Session {
+                    key,
+                    title: None,
+                    title_origin: None,
+                    source_updated_at: None,
+                    cwd: None,
+                    branch: None,
+                    started_at: None,
+                    updated_at: None,
+                    parent: None,
+                    source: id.into(),
+                    archived: false,
+                },
+            },
+        }
+    }
     fn lookup(sizes: &[(&str, u64)]) -> impl FnMut(&Path) -> u64 {
         let sizes: BTreeMap<PathBuf, u64> = sizes
             .iter()
@@ -551,15 +549,15 @@ mod tests {
     #[test]
     fn shared_dependencies_split_their_size_across_the_sessions_that_list_them() {
         let sessions = [
-            transcript_session("a", &["a", "db", "db"], None),
-            transcript_session("b", &["b", "db"], None),
-            transcript_session("c", &["c", "db"], None),
+            transcript_session("a", &["a", "db", "db"]),
+            transcript_session("b", &["b", "db"]),
+            transcript_session("c", &["c", "db"]),
         ];
         let sizes = Sizes::new(&sessions);
         let mut size = lookup(&[("a", 10), ("b", 7), ("c", 0), ("db", 100)]);
         let work: Vec<_> = sessions
             .iter()
-            .map(|raw| sizes.work(raw, None, &mut size))
+            .map(|raw| sizes.work(raw, None, None, &mut size))
             .collect();
         assert_eq!(
             work,
@@ -569,17 +567,26 @@ mod tests {
 
     #[test]
     fn a_resumed_transcript_costs_its_consumed_prefix_as_hashing() {
-        let grown = [transcript_session("t", &["t", "settings"], Some(40))];
+        let grown = [transcript_session("t", &["t", "settings"])];
+        let state = checkpoint(40, PrefixCheck::Ends);
         let sizes = Sizes::new(&grown);
         let mut size = lookup(&[("t", 100), ("settings", 5)]);
         let transcript = Some(Path::new("t"));
         assert_eq!(
-            sizes.work(&grown[0], transcript, &mut size),
+            sizes.work(&grown[0], transcript, Some(&state), &mut size),
             self::work(100, 40)
         );
         let mut shrunk = lookup(&[("t", 30), ("settings", 5)]);
-        assert_eq!(sizes.work(&grown[0], transcript, &mut shrunk).parsed(), 0);
-        assert_eq!(sizes.work(&grown[0], None, &mut size), self::work(105, 0));
+        assert_eq!(
+            sizes
+                .work(&grown[0], transcript, Some(&state), &mut shrunk)
+                .parsed(),
+            0
+        );
+        assert_eq!(
+            sizes.work(&grown[0], None, Some(&state), &mut size),
+            self::work(105, 0)
+        );
     }
 
     #[test]
@@ -588,27 +595,27 @@ mod tests {
         let sizes = [("t", consumed + 50)];
         let mut size = lookup(&sizes);
         let transcript = Some(Path::new("t"));
-        let ends = [resumed_session(
-            "t",
-            &["t"],
-            Some(consumed),
-            PrefixCheck::Ends,
-        )];
+        let ends = [transcript_session("t", &["t"])];
         assert_eq!(
-            Sizes::new(&ends).work(&ends[0], transcript, &mut size),
+            Sizes::new(&ends).work(
+                &ends[0],
+                transcript,
+                Some(&checkpoint(consumed, PrefixCheck::Ends)),
+                &mut size
+            ),
             Work {
                 bytes: consumed + 50,
                 consumed,
                 hashed: 2 * PREFIX_CHUNK + 300,
             }
         );
-        let whole = [resumed_session(
-            "t",
-            &["t"],
-            Some(consumed),
-            PrefixCheck::Whole,
-        )];
-        let work = Sizes::new(&whole).work(&whole[0], transcript, &mut size);
+        let whole = [transcript_session("t", &["t"])];
+        let work = Sizes::new(&whole).work(
+            &whole[0],
+            transcript,
+            Some(&checkpoint(consumed, PrefixCheck::Whole)),
+            &mut size,
+        );
         assert_eq!((work.parsed(), work.hashed), (50, consumed));
     }
 

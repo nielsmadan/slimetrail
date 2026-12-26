@@ -13,9 +13,9 @@ normalized sessions, which it can always rebuild from the stores.
 
 ## Where the index lives
 
-The index directory is `$XDG_DATA_HOME/slimetrail`, falling back to `~/.local/share/slimetrail`;
-`--index-dir PATH` overrides it. The current index file is `index-v8.sqlite3`, kept in WAL mode with
-`index-v8.sqlite3-wal` and `index-v8.sqlite3-shm` beside it.
+The index directory is `$XDG_DATA_HOME/slimetrail`, falling back to `~/.local/share/slimetrail`.
+Use `--index-dir PATH` to override it. The current index file is `index-v9.sqlite3`, kept in WAL mode
+with `index-v9.sqlite3-wal` and `index-v9.sqlite3-shm` beside it.
 
 The index contains transcript text, so treat it as sensitive. Its directory must be mode 0700 and
 its files mode 0600. Slimetrail refuses an existing destination with looser permissions, a symlinked
@@ -29,6 +29,10 @@ grew, it searches the new tail alongside the indexed part. When the search is do
 its snapshot, slimetrail starts a background update of the index for the agents that had changes. If
 that update is interrupted or another process is busy, the next search reads the same changes from
 the stores again, so nothing is missed.
+
+Reuse and append checkpoints require the same effective [exclusion list](excluding.md). A change
+to the list forces a fresh read of visible sources indexed under another list. An unchanged partial
+session can be reused with its diagnostics. The result still exits 1.
 
 A search on a fresh machine therefore works without building anything first. It checks recently
 modified transcripts first, but a broad query over a large unindexed history can take a while.
@@ -66,11 +70,15 @@ progress and says when it is waiting for another process. Start with it on a lar
 refreshes the selected agents without applying `--scope`, `--app`, `--days`, `--kind`, `--branch` or
 `--archived`.
 
-A transcript that only grew is parsed from where the last parse stopped. Query refreshes check a
-sample of the already-indexed part for changes; `slimetrail index` checks all of it, and also
-checks content hashes to catch in-place edits to Devin and OpenCode sessions that leave their
-change keys untouched. See [append mode](../architecture.md#append-mode) and [database change
-keys](../architecture.md#database-change-keys).
+For plain Claude, Codex, Droid and Pi transcripts, Slimetrail can resume at the last indexed
+newline. Search, `sessions` and `timeline` check the ends of the indexed prefix. An edit in the
+middle of a long file can escape that check. `slimetrail index` checks the whole prefix when
+resuming and revisits earlier spot checks. `read` and `entries` also check the whole prefix on
+resume. A failed check triggers a fresh read. See [append mode](../architecture.md#append-mode).
+
+`slimetrail index` also verifies content hashes for Devin and OpenCode sessions it would otherwise
+reuse. This catches in-place changes that leave their [change keys](../architecture.md#database-change-keys)
+intact.
 
 ## Choose search coverage
 
@@ -120,11 +128,13 @@ scratch, subject to the same limits.
 
 ## Upgrades and disk space
 
-Version 8 rebuilds the index because adding the Antigravity CLI store root changes the namespace
-for each set of roots. Search can scan the stores while the v8 index builds. An older
-index stays on disk until v8 holds at least one published session and a later run can take the
-exclusive lifecycle lock to remove it, so for a while both can take space. Newer index versions are
-removed only when slimetrail [clears excluded sessions](excluding.md) from the index.
+Version 9 rebuilds the index from the stores to capture Slugline's entry origins, automation flags
+and titles. Search works during the build. Run `slimetrail index` for a full refresh. Your configured
+coverage applies to the new index. The [JSON protocol](json.md) uses version 1.
+
+Allow space for both versions during the rebuild. Once v9 has published a visible session, a later
+open with exclusive access removes older index files, including v8. Clearing
+[excluded sessions](excluding.md) removes index files of every other version, including newer ones.
 
 The index holds the original entry text plus search postings. On one large history it was 0.09–1.45
 × the size of each agent's sessions in compact coverage and 0.09–3.15 × in full; check free space

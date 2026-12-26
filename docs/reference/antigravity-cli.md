@@ -17,60 +17,70 @@ The separate desktop application uses its own store.
 | `history.jsonl`, `cache/last_conversations.json` | Exact-ID workspace fallback |
 
 **Identity and revision.** The conversation ID comes from the summary row or file/directory name.
-The CLI has a separate root for implicit trajectories (`implicit/`) and offline compaction backups
-(`conversations_precompact/`). Slimetrail indexes the explicit conversation inventory and reads
-native SQLite through [private snapshots](../architecture.md#private-sqlite-snapshots).
+Slugline also finds conversations listed only in the summary database. The CLI has a separate root
+for implicit trajectories (`implicit/`) and offline compaction backups (`conversations_precompact/`).
+Slimetrail indexes the explicit conversation inventory and reads native SQLite through
+[private snapshots](../architecture.md#private-sqlite-snapshots).
 
-The `steps` table identifies active step membership by `idx` and stores `step_type`, `status`,
-`metadata`, `error_details`, `step_payload` and `step_format`. The observed native format is
-protobuf wire encoding with `step_format=0`. JSONL records have `step_index`, `type`, `source`,
-`status`, `created_at`, and optional `content`, `thinking`, `tool_calls`, `error` and
-`truncated_fields`. Full exports can omit native steps. Native timestamps include nanoseconds.
+**Archive marker.** A JSONL record with `step_index`, `type` and a recognized `source` identifies an
+Antigravity export. The archive uses the conversation directory in the native log layout or the
+file stem as its ID.
+
+The `steps` table or a compatible view identifies active step membership by `idx` and supplies
+`step_type`, `status` and `step_payload`. Optional columns include `metadata`, `error_details`
+and `step_format`. The observed native format is protobuf wire encoding with `step_format=0`.
+JSONL records have `step_index`, `type`, `source`, `status`, `created_at` and optional `content`,
+`thinking`, `tool_calls`, `error` and `truncated_fields`. Full exports can omit native steps.
+Native timestamps include nanoseconds.
 Exports normally record only seconds. The compact writer inserts `<truncated N bytes>` on a
 separate line between retained prefix and suffix text.
 
 - Resume extends the same conversation. A fork has its own ID and a native copy of inherited
   steps, even when its JSONL starts at a later step. The CLI's `/compact` adds a checkpoint summary
   to the existing trajectory.
-- `/rewind` removes active rows from the native DB while earlier JSONL can remain. Resumed turns
-  can reuse the removed indices. Native rows establish the active trajectory. The reader decodes
-  native content and uses matching exports for supplemental text. Supplementation requires a
-  matching precise timestamp or corroboration between full and compact exports, using the step
-  type, source, status, time and relevant native content. Ambiguous supplements yield incomplete
-  coverage. Identical versions at the exports' timestamp precision have limited distinguishing
-  information.
+- `/rewind` removes native steps and can leave earlier exports behind. Resumed turns can reuse
+  the same indices. Native rows establish membership. Supplemental text must match the step and
+  its content, with an exact timestamp or agreement between the two exports. Ambiguous matches
+  leave the result incomplete.
 - An interrupted tool can have native status `CANCELED` even when its earlier export still says
   `RUNNING`. Native statuses observed were 2 (`RUNNING`), 3 (`DONE`), 6 (`CANCELED`) and 7
   (`ERROR`).
 
-**Metadata.** `conversation_summaries` supplies `conversation_id`, `title`, `step_count`,
+**Metadata.** `conversation_summaries` supplies `conversation_id`, `title`, `preview`, `step_count`,
 `workspace_uris`, `parent_conversation_id` and `last_modified_time`. `conversation_parents` can
-supply an additional parent link, and `conversations_fts` has a metadata row with `chunk_index=-1`.
-Annotation textproto `title` and `archived` override the summary/FTS values. Native titles can
-change promptly while FTS still holds older values.
+supply a missing parent link. The latest `conversations_fts` row with `chunk_index=-1` supplies
+archive status and fallback title and workspace. Conflicting rows produce `malformed_metadata`.
+Annotation `title` and `archived` values take precedence. An annotation can also clear the archived
+flag.
 
 Workspace values are absolute local paths or percent-encoded local `file://` URIs. The reader uses
 recorded summary workspace metadata and, when needed, the native `trajectory_metadata_blob`
-workspace (row `id='main'`, URI fields `1.1` and `7`), exact conversation-ID history/cache mappings,
-or the parent's recorded cwd. An exact
-history/cache mapping must identify a single workspace. The reader reports malformed local paths.
-There was no dependable recorded git branch or headless-vs-interactive distinction in the probed
-metadata. Optional metadata files are bounded to 16 MiB per file and unreadable values produce
-metadata diagnostics.
+workspace (row `id='main'`, URI fields `1.1` and `7`), a unique exact-ID history or cache mapping,
+or an ancestor's recorded cwd. The reader reports malformed local paths. The probed metadata
+lacked a dependable git branch or headless-vs-interactive distinction. The limits are 1 MiB per
+annotation and 16 MiB per workspace mapping file.
 
-**Entries.** Explicit requests become human user messages. The native prompt is preserved, and
-corroborated export wrappers such as `<ADDITIONAL_METADATA>` and `<USER_SETTINGS_CHANGE>` add
-separate automated context entries. Planner responses provide assistant messages, reasoning and
-structured tool calls. Separate model tool steps provide tool results, preserving recorded tool
-names and recognized dedicated tool identities. A command together with its output is searched in
-full under compact coverage. Checkpoints become automated `meta/compaction` entries, and system,
-ephemeral and error text is preserved as metadata. Native `CONVERSATION_HISTORY` records had no
-text in the observed exports. Every emitted entry receives a dense position and a
-`step:<index>:<ordinal>` source ID.
+**Entries.** Explicit requests become user messages. Corroborated `<ADDITIONAL_METADATA>` and
+`<USER_SETTINGS_CHANGE>` blocks become separate automated user metadata with the tags removed.
+Planner responses supply messages, reasoning and one entry for the step's tool calls. The first
+call supplies its tool name. Model tool results preserve known names. System text, failures and
+interruptions can produce metadata.
+Native `CONVERSATION_HISTORY` records had no text in the observed exports. Every emitted entry
+receives a dense position and a `step:<index>:<ordinal>` source ID with a suffix for split segments.
 
-The supported native step payloads use the following observed protobuf fields. Field paths are
-relative to `step_payload`; metadata timestamp is `5.1.1` (seconds) and `5.1.2` (nanoseconds).
-Recorded tool names are `5.4.2`. The reader also uses the corresponding separate metadata column.
+When a native `RUN_COMMAND` step includes the command in field `28.2`, compact search covers
+the whole entry. For output alone, it covers the last 2 KB. This rule also applies when Slugline
+supplements the native step from an export. For conversations read from their logs alone, compact
+search covers each full `RUN_COMMAND` entry. `CHECKPOINT` steps become automated `meta/compaction` entries.
+
+Slugline reads ringleader archive exports as standalone records. A `RUN_COMMAND` record with
+`source` set to `MODEL` becomes a tool result. Compact search covers its last 2 KB and can miss
+the command at the start. A `CHECKPOINT` record from `SYSTEM` becomes automated metadata with
+subtype `checkpoint`.
+
+The observed protobuf paths below are relative to `step_payload`. Metadata timestamps use
+`5.1.1` for seconds and `5.1.2` for nanoseconds. Tool names use `5.4.2`. Slugline also reads
+the separate metadata column.
 
 | Step | Type number | Text or call fields |
 | --- | ---: | --- |
@@ -90,26 +100,28 @@ Recorded tool names are `5.4.2`. The reader also uses the corresponding separate
 | `ERROR_MESSAGE` | 17 | `24.3.9`, `24.3.2` |
 | `TOOL_ERROR`, `CONVERSATION_HISTORY` | 28, 98 | status/error metadata, empty history records |
 
-**Coverage.** For opaque `.pb` conversations, available full and compact export records are
-checked against the summary count, indices, versions and truncation markers. Gaps, duplicates,
-conflicting versions and clipped-only content give `unsupported_transcript` and exit 1 while
-retaining available text. Modern malformed or unsupported native records, mismatched step counts,
-unavailable inventory and unverifiable supplemental text also produce incomplete results. Binary
-media, implicit internal trajectories and duplicate backup trajectories are outside the searchable
-explicit-conversation history.
+**Coverage and recovery.** Missing summaries, damaged logs, unexpected step counts and
+unverifiable supplements can give exit 1. A native step with a malformed payload produces
+`malformed_records`. Other valid steps remain readable. A conversation with no decodable steps
+can return its metadata and an empty transcript.
 
-**Change detection.** Discovery reads the summary snapshot and workspace metadata once.
-Per-session fingerprints cover native DB/WAL and other sidecars, both exports, annotations and
-resolved metadata. A changed conversation is reread in full. An unchanged session is reused.
-Both live exports and native dependencies are checked for changes during parsing.
+If the native database cannot be opened, Slugline reports `source_unavailable` and can recover
+text from exports. Without a readable export the result can contain zero entries. For opaque
+`.pb` conversations, Slugline reconciles both exports against the summary count. Gaps, duplicate
+indices, conflicting versions or clipped-only content give `unsupported_transcript` with
+available text. Binary media and internal trajectories fall outside explicit conversation history.
 
-**Exclusion list.** Any listed file of a conversation hides it. A listed summary database, history or
-cache file is treated as missing without a diagnostic; without the summary's step count, a legacy
-transcript still reports that it cannot be verified.
+**Change detection.** Fingerprints cover the conversation files, database sidecars, both exports,
+annotations and resolved metadata. A changed conversation gets a full read. Slugline checks
+dependencies again during parsing. A change to an unrelated summary can leave the conversation
+reusable.
 
-**Timeline.** Native child conversations have a `parent_ref`, and every child entry is automated.
-They remain searchable and are excluded from timeline spans. Independent forks retain their copied
-history and their own top-level timeline activity.
+**Exclusions.** Listing a conversation file hides it. Listing the summary database, history or
+cache removes that metadata source. A legacy transcript needs the summary count for verification.
+A live folder covers the conversations inside it. List archive copies separately.
+
+**Timeline.** A recorded parent makes a conversation a child. Its entries are automated and
+searchable. Timeline spans cover independent conversations, including forks with copied history.
 
 **Evidence.** Verified on macOS with Antigravity CLI 1.6.1 on 2026-12-19. Before probes, the explicit
 CLI inventory contained 83 conversations (78 modern SQLite, five legacy `.pb`). Comparison of the
@@ -120,7 +132,7 @@ child conversations established recorded parent links. The synthetic expected en
 checks live in `tests/readers_antigravity.rs` and `tests/fixtures/antigravity-entries.golden.json`.
 No fixture contains a real conversation.
 
-The final smoke run discovered all 87 explicit conversations, including the four probes. It
+The original smoke run discovered all 87 explicit conversations, including the four probes. It
 returned complete coverage for 81 modern conversations and partial coverage for one modern
 conversation whose supplemental context had only a full, second-resolution export. The native
 prompt remained readable. All five older `.pb` conversations reported partial coverage. Exact

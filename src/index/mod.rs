@@ -1,3 +1,5 @@
+mod cache;
+pub use cache::{CachedSource, DiscoveryCache, SourceState};
 pub mod coverage;
 pub mod estimate;
 mod exact;
@@ -23,8 +25,8 @@ pub(crate) use tail::tail;
 use crate::{
     Agent, Context, Coverage, Diagnostic, Envelope, IndexStats, Observer, RefreshEvent,
     RefreshMode, RefreshOptions, Result,
-    exclude::{self, Guard, Matches},
-    sources::{Discovery, Source},
+    exclude::{self, Matches},
+    sources::{Inventory, Source},
 };
 use rusqlite::Connection;
 use std::{
@@ -59,12 +61,13 @@ impl Writer {
 pub struct IndexSession {
     connection: Connection,
     namespace: String,
+    policy: String,
     roots: String,
     context: Context,
     staging: lock::Staging,
     refreshed: BTreeSet<Agent>,
     stale: BTreeSet<Agent>,
-    guard: Guard,
+
     excluded: Cell<bool>,
     matches: RefCell<Matches>,
     lease: lock::Lease,
@@ -82,6 +85,28 @@ impl Refreshed {
             available: true,
         }
     }
+}
+
+fn inventory(
+    reader: &dyn Source,
+    ctx: &Context,
+    lookup: Option<&dyn crate::sources::DiscoveryLookup>,
+    key: Option<&crate::SessionKey>,
+) -> slugline::Result<Inventory> {
+    let mut found = reader.inventory(&ctx.discovery(), lookup, key)?;
+    if !ctx.exclusions.is_empty() {
+        let matcher = ctx.exclusions.matcher(&ctx.roots, &ctx.cwd);
+        found.discovery.sessions.retain(|raw| {
+            let entries = matcher.matching(&raw.key, &raw.dependencies);
+            if entries.is_empty() {
+                return true;
+            }
+            found.matches.left_out = true;
+            found.matches.entries = std::mem::take(&mut found.matches.entries).union(entries);
+            false
+        });
+    }
+    Ok(found)
 }
 
 impl IndexSession {
@@ -102,7 +127,9 @@ impl IndexSession {
         timeout: Duration,
         observer: Option<&dyn Observer>,
     ) -> Result<Self> {
+        use sha2::Digest;
         let (namespace, roots) = lock::namespace(ctx)?;
+        let policy = crate::hex::hex(sha2::Sha256::digest(serde_json::to_vec(&ctx.exclusions)?));
         let directory = lock::validate(ctx)?;
         schema::preflight(&directory)?;
         let staging = directory.join(STAGING);
@@ -118,30 +145,16 @@ impl IndexSession {
         lock::sweep(&staging, &owned.path)?;
         let connection = schema::read(&directory, &namespace, &roots)?;
         let mut context = ctx.clone();
-        let mut reader_roots = serde_json::to_value(&ctx.roots)?;
-        for value in reader_roots
-            .as_object_mut()
-            .ok_or_else(|| {
-                crate::Error::InvalidArgument("Roots must serialize as an object".into())
-            })?
-            .values_mut()
-        {
-            if let Some(path) = value.as_str() {
-                let path = std::path::Path::new(path);
-                if path.is_relative() {
-                    *value = serde_json::to_value(ctx.cwd.join(path))?;
-                }
-            }
-        }
-        context.roots = serde_json::from_value(reader_roots)?;
+        context.roots = ctx.reader_roots();
         context.index_dir = directory;
-        let guard = Guard::of(&context);
+
         Ok(Self {
             connection,
             namespace,
+            policy,
             roots,
             context,
-            guard,
+
             excluded: Cell::new(false),
             matches: RefCell::new(cleared),
             staging: owned,
@@ -180,11 +193,16 @@ impl IndexSession {
         self.excluded.set(self.excluded.get() || excluded);
     }
 
-    fn note_discovery(&self, agent: Agent, discovery: &Discovery) {
-        self.note_excluded(discovery.excluded);
+    fn note_discovery(&self, agent: Agent, inventory: &Inventory) {
+        self.note_excluded(inventory.matches.left_out);
         let mut matches = self.matches.borrow_mut();
-        matches.add(&discovery.matches);
-        if !discovery.diagnostics.iter().any(leaves_sessions_unseen) {
+        matches.add(&inventory.matches);
+        if !inventory
+            .discovery
+            .diagnostics
+            .iter()
+            .any(leaves_sessions_unseen)
+        {
             matches.add_store(agent);
         }
     }
@@ -199,8 +217,7 @@ impl IndexSession {
 
     fn noting<T>(&self, left_out: bool, mut envelope: Envelope<T>) -> Envelope<T> {
         if !self.context.exclusions.is_empty() {
-            let mut matches = self.matches.borrow_mut();
-            matches.add(&self.guard.met());
+            let matches = self.matches.borrow();
             let message = matches.describe(left_out, &self.context);
             envelope.diagnostics.extend(message.map(exclude::note));
         }
@@ -212,7 +229,7 @@ impl IndexSession {
         agents: &BTreeSet<Agent>,
         options: &RefreshOptions<'_>,
     ) -> Result<Refreshed> {
-        let readers = crate::sources::registry_in(&self.context, &self.staging.path);
+        let readers = crate::sources::registry_in(&self.context.discovery(), &self.staging.path);
         self.refresh_from(agents, options, readers)
     }
 
@@ -234,7 +251,7 @@ impl IndexSession {
 
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn estimate(&self, agents: &BTreeSet<Agent>) -> Result<crate::JobEstimate> {
-        let readers = crate::sources::registry_in(&self.context, &self.staging.path);
+        let readers = crate::sources::registry_in(&self.context.discovery(), &self.staging.path);
         let planned = refresh::plan(self, &self.connection, agents, readers, RefreshMode::Query)?;
         let effective = schema::effective_coverage(&self.connection, self.context.coverage)?;
         Ok(crate::JobEstimate {
@@ -476,12 +493,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (ctx, _db) = devin_fixture(dir.path());
         let index = IndexSession::open(&ctx).unwrap();
-        let reader = sources::registry_in(&index.context, &index.staging.path)
+        let reader = sources::registry_in(&index.context.discovery(), &index.staging.path)
             .into_iter()
             .find(|s| s.agent() == Agent::Devin)
             .unwrap();
         let discovery = reader
-            .discover(&index.context, &DiscoveryCache::default())
+            .discover_with(&index.context.discovery(), Some(&DiscoveryCache::default()))
             .unwrap();
         let snapshot = discovery.sessions[0].snapshot.as_ref().unwrap();
         assert_eq!(
@@ -546,7 +563,7 @@ mod tests {
                 .discovered,
             2
         );
-        let readers = sources::registry_in(&waiting.context, &waiting.staging.path);
+        let readers = sources::registry_in(&waiting.context.discovery(), &waiting.staging.path);
         let coalesced = waiting
             .prepare_since(&agents, &RefreshOptions::QUERY, readers, since)
             .unwrap()
@@ -573,7 +590,7 @@ mod tests {
         let unlisted = ctx.with_exclusions(crate::Exclusions::default());
         let mut other = IndexSession::open(&unlisted).unwrap();
         other.refresh(&agents, &RefreshOptions::QUERY).unwrap();
-        let readers = sources::registry_in(&waiting.context, &waiting.staging.path);
+        let readers = sources::registry_in(&waiting.context.discovery(), &waiting.staging.path);
         let refreshed = waiting
             .prepare_since(&agents, &RefreshOptions::QUERY, readers, since)
             .unwrap()
@@ -744,5 +761,99 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["coverage_rebuild_pending"]
         );
+    }
+}
+
+#[cfg(test)]
+mod guarded_tests {
+    use super::*;
+    use crate::{
+        Agent, Discovery, Entry, Fingerprint, ParsedSession, RawSession, SessionKey,
+        sources::{DiscoveryLookup, ParseObserver, ParseOptions, Source},
+    };
+    use crate::{Exclusions, testing::context};
+    use std::path::Path;
+    use std::path::PathBuf;
+
+    struct Forgetful;
+
+    impl Source for Forgetful {
+        fn agent(&self) -> Agent {
+            Agent::Pi
+        }
+
+        fn discover_with(
+            &self,
+            _: &slugline::DiscoveryContext,
+            _: Option<&dyn DiscoveryLookup>,
+        ) -> slugline::Result<Discovery> {
+            let sessions = [
+                ("listed", "/fixture/a"),
+                ("companion", "/fixture/b"),
+                ("open", "/fixture/c"),
+            ]
+            .map(|(id, dependency)| RawSession {
+                key: SessionKey {
+                    agent: Agent::Pi,
+                    id: id.into(),
+                },
+                source: id.into(),
+                dependencies: vec![PathBuf::from(dependency)],
+                fingerprint: Fingerprint {
+                    signature: String::new(),
+                    title_mark: None,
+                },
+                snapshot: None,
+            });
+            Ok(Discovery {
+                sessions: sessions.into(),
+                ..Discovery::default()
+            })
+        }
+
+        fn inventory(
+            &self,
+            ctx: &slugline::DiscoveryContext,
+            lookup: Option<&dyn DiscoveryLookup>,
+            _: Option<&SessionKey>,
+        ) -> slugline::Result<Inventory> {
+            Ok(Inventory {
+                discovery: self.discover_with(ctx, lookup)?,
+                ..Inventory::default()
+            })
+        }
+        fn parse(
+            &self,
+            _: &RawSession,
+            _: &ParseOptions,
+            _: Option<&mut dyn ParseObserver>,
+            _: &mut dyn FnMut(Entry) -> slugline::Result<()>,
+        ) -> slugline::Result<ParsedSession> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn excluded_sessions_a_reader_still_finds_are_dropped() {
+        let ctx = context(Path::new("/fixture/home"));
+        let list = br#"{"version": 1, "sessions": ["pi:listed"], "paths": ["/fixture/b"]}"#;
+        let ctx = ctx.with_exclusions(Exclusions::parse(list).unwrap());
+        let key = SessionKey {
+            agent: Agent::Pi,
+            id: "open".into(),
+        };
+        for found in [
+            inventory(&Forgetful, &ctx, None, None).unwrap(),
+            inventory(&Forgetful, &ctx, None, Some(&key)).unwrap(),
+        ] {
+            assert!(found.matches.left_out);
+            let kept: Vec<_> = found
+                .discovery
+                .sessions
+                .into_iter()
+                .map(|raw| raw.key)
+                .collect();
+            assert_eq!(kept, std::slice::from_ref(&key));
+        }
     }
 }

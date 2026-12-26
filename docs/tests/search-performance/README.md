@@ -108,6 +108,10 @@ yet.
 
 ## Recorded runs
 
+- [2026-12-26 synthetic comparison](runs/2026-12-26-slugline-synthetic.md) covers the Slugline
+  migration, with paired append, resume and tail measurements against the
+  [reader baseline](runs/2026-12-26-reader-baseline-synthetic.md).
+
 The 2026-11-30 run measures hybrid search on synthetic data. The 2026-11-28 run is the real-corpus
 search-latency baseline. The 2026-11-24 runs remain the build-cost baselines.
 

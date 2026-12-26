@@ -8,7 +8,14 @@ for f in basic tool reason resume sub subchild fork compact title cwd abort inje
 done
 ```
 
-Run probes from fresh directories outside any repo, so no repo instruction file is injected and cwd is recognizable: `~/wrksp/.slimeprobe/AGENT/a` and `~/wrksp/.slimeprobe/AGENT/b`. Put a small `notes.txt` in each for tool probes to read.
+Run probes from fresh directories outside any repository. Use two directories, `a` and `b`,
+under the same private probe root so the working directories are recognizable. Put a small
+`notes.txt` in each for tool probes to read.
+
+```bash
+PROBES=$(mktemp -d)
+mkdir -m 700 "$PROBES/a" "$PROBES/b"
+```
 
 ## Matrix
 
@@ -42,7 +49,7 @@ Also note: archive/delete behavior (where archived sessions go, if anywhere), co
 **Interactive-only features** (compact, fork, rename, abort usually): drive the TUI in tmux.
 
 ```bash
-tmux new-session -d -s slimeprobe -x 200 -y 50 -c ~/wrksp/.slimeprobe/AGENT/a 'HARNESS_CLI'
+tmux new-session -d -s slimeprobe -x 200 -y 50 -c "$PROBES/a" 'HARNESS_CLI'
 tmux send-keys -t slimeprobe 'SLIMEPROBE-compact-1a2b3c: reply with the word ACK followed by 6*7' Enter
 timeout 300 bash -c 'until tmux capture-pane -p -t slimeprobe | grep -q ACK42; do sleep 2; done'
 tmux send-keys -t slimeprobe '/compact' Enter
@@ -55,6 +62,7 @@ Wait for a computed token (`ACK42`) rather than the marker, because the typed pr
 ## After each probe
 
 1. `python3 -I "$SURVEY" STORE_ROOT --marker MARKER` — locate the records. For SQLite, also keep a `$NOTES/dbq.sh` that copies the DB and WAL into a fresh 0700 temp dir and runs `sqlite3` on the copy, then select structure only: ids, parent links, roles, discriminators, `length(...)` of text, `instr(text, 'SLIMEPROBE-...') > 0` flags — never the text itself.
-2. `python3 -I "$SURVEY" --record FILE:LINE --marker MARKER` — inspect one record's structure with free text redacted.
+2. Inspect structure privately with `python3 -I "$SURVEY" --record FILE:LINE`. Keep `--marker`
+   separate because combining the flags prints text around the marker.
 3. If records form a tree (parent ids, branch heads), trace the live branch with a recursive CTE from the head pointer and print which rows are on it. Copies, retries, reverted turns and pre-compaction history often sit off the live branch, and reading every row would duplicate or resurrect them.
 4. Write the finding in the notes file under the probe's name: file/row location, record discriminators, linking fields. Structure only, never transcript text.

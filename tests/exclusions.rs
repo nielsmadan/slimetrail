@@ -147,6 +147,7 @@ fn place(ctx: &Context, agent: Agent, id: &str, text: &str) -> Placed {
             support::opencode_session(&store, id, text);
             in_folder(path.clone())
         }
+        _ => panic!("missing agent fixture"),
     }
 }
 
@@ -402,6 +403,59 @@ fn check_way(agent: Agent, way: Way) {
     check_every_command(&ctx.with_exclusions(exclusions), agent, way, &control);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn listed_transcripts_receive_no_open_events_during_live_or_indexed_queries() {
+    use rustix::{fs::inotify, io::Errno};
+    use std::mem::MaybeUninit;
+
+    for by_id in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = support::context(dir.path());
+        let shown = claude(&ctx, SHOWN, "harmless");
+        let hidden = shown.with_file_name(format!("{HIDDEN}.jsonl"));
+        fs::rename(claude(&ctx, HIDDEN, MARKER), &hidden).unwrap();
+        let guarded = if by_id {
+            holding_ids(&ctx, &[HIDDEN])
+        } else {
+            ctx.clone().with_exclusions(list(&[], &[&hidden]))
+        };
+        let watch = inotify::init(inotify::CreateFlags::NONBLOCK).unwrap();
+        let observe =
+            |path: &Path| inotify::add_watch(&watch, path, inotify::WatchFlags::OPEN).unwrap();
+        let hidden_watch = observe(&hidden);
+        let shown_watch = observe(&shown);
+        let opened = || {
+            let mut buffer = [MaybeUninit::uninit(); 512];
+            let mut reader = inotify::Reader::new(&watch, &mut buffer);
+            let mut seen = BTreeSet::new();
+            loop {
+                match reader.next() {
+                    Ok(event) => {
+                        assert_eq!(event.events(), inotify::ReadFlags::OPEN);
+                        seen.insert(event.wd());
+                    }
+                    Err(Errno::WOULDBLOCK) => return seen,
+                    Err(error) => panic!("{error}"),
+                }
+            }
+        };
+        let query = |ctx| hits(ctx, Agent::Claude, "harmless");
+        assert_eq!(query(&guarded).data.unwrap(), [SHOWN]);
+        assert_eq!(opened(), BTreeSet::from([shown_watch]));
+        assert_eq!(session_ids(&guarded, Agent::Claude).data.unwrap(), [SHOWN]);
+        assert_eq!(query(&guarded).data.unwrap(), [SHOWN]);
+        assert_eq!(opened(), BTreeSet::from([shown_watch]));
+        let mut control = ctx;
+        control.index_dir = dir.path().join("control-index");
+        assert_eq!(
+            hits(&control, Agent::Claude, "leakedword").data.unwrap(),
+            [HIDDEN]
+        );
+        assert_eq!(opened(), BTreeSet::from([hidden_watch, shown_watch]));
+    }
+}
+
 #[test]
 fn listed_claude_sessions_are_never_opened() {
     check_reader(Agent::Claude);
@@ -612,6 +666,8 @@ fn forget_leaves_nothing_recoverable_in_the_index_directory() {
     let stale = [
         "index-v7.sqlite3",
         "index-v7.sqlite3-wal",
+        "index-v8.sqlite3",
+        "index-v8.sqlite3-wal",
         "index-v99.sqlite3",
         "staging/proc-1-stale/snapshot/copy.db",
         "staging/tmp-stale/copy.db",
@@ -641,7 +697,7 @@ fn forget_leaves_nothing_recoverable_in_the_index_directory() {
         forgotten.data,
         Some(ForgetStats {
             removed: 2,
-            indexes_removed: 2,
+            indexes_removed: 3,
             ..ForgetStats::default()
         })
     );
@@ -887,7 +943,7 @@ fn varied(seed: u32) -> String {
 fn forget_goes_beyond_a_merge_that_an_earlier_run_left_unfinished() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = support::context(dir.path());
-    // A trigram that starts with a space sorts first, so the unfinished merge has copied it.
+    // The space before U+2E0E puts its trigram early in the partial merge.
     claude(&ctx, HIDDEN, &format!("{MARKER} end {}", varied(1)));
     index_all(&ctx);
     claude(&ctx, SHOWN, &varied(2));
@@ -1073,9 +1129,12 @@ fn forget_removes_notes_about_listed_files() {
         message: message.into(),
     };
     let kept = note("/fixture/open-0002.jsonl", "harmless");
+    let rollout = ctx.roots.codex_sessions.join("unreadable.jsonl");
+    let compressed = rollout.with_extension("jsonl.zst");
     let notes = [
         note(&format!("/fixture/store.db#session={HIDDEN}/child"), ""),
         note(&alias.join("one.jsonl").to_string_lossy(), ""),
+        note(&rollout.to_string_lossy(), ""),
         note(&transcript.to_string_lossy(), ""),
         note("/fixture", &format!("could not read {HIDDEN}")),
         kept.clone(),
@@ -1087,7 +1146,10 @@ fn forget_removes_notes_about_listed_files() {
         .unwrap();
     assert_eq!(changed, 1);
     drop(store);
-    let exclusions = list(&[format!("claude:{HIDDEN}")], &[&chat, &folder]);
+    let exclusions = list(
+        &[format!("claude:{HIDDEN}")],
+        &[&chat, &folder, &compressed],
+    );
     forget(&ctx.clone().with_exclusions(exclusions), &waiting(WAIT)).unwrap();
     let left: String = Connection::open(ctx.index_dir.join(DATABASE))
         .unwrap()
@@ -1196,11 +1258,12 @@ fn indexed_sessions_go_by_their_folder_or_companion_too() {
 }
 
 #[test]
-fn an_archived_transcript_is_left_out_for_its_own_agents_companions_only() {
-    for (agent, companion, expected) in [
-        (Agent::Claude, "", &[SHOWN][..]),
-        (Agent::Cursor, "meta.json", &[]),
-        (Agent::Cursor, "store.db", &[]),
+fn a_possible_cursor_companion_hides_a_shared_archive_before_format_detection() {
+    for (agent, companion) in [
+        (Agent::Claude, ""),
+        (Agent::Claude, "meta.json"),
+        (Agent::Cursor, "meta.json"),
+        (Agent::Cursor, "store.db"),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let ctx = support::context(dir.path());
@@ -1218,12 +1281,16 @@ fn an_archived_transcript_is_left_out_for_its_own_agents_companions_only() {
         let listed = archived.with_extension("").join(companion);
         let ctx = ctx.with_exclusions(list(&[], &[&listed]));
         let forgotten = forget(&ctx, &waiting(WAIT)).unwrap();
-        let removed = 1 - expected.len() as u64;
-        assert_eq!(forgotten.data.unwrap().removed, removed, "{agent}");
-        let left = usize::from(removed == 0);
-        assert_eq!(holding(&ctx.index_dir, RARE).len(), left, "{agent}");
+        assert_eq!(forgotten.data.unwrap().removed, 1, "{agent}");
+        assert_eq!(
+            holding(&ctx.index_dir, RARE),
+            Vec::<PathBuf>::new(),
+            "{agent}"
+        );
         let found = session_ids(&ctx, agent);
-        assert_eq!(found.data.unwrap(), expected, "{agent}");
+        assert_eq!(codes(&found), ["sessions_excluded"], "{agent}");
+        assert!(!found.incomplete, "{agent}");
+        assert_eq!(found.data.unwrap(), Vec::<String>::new(), "{agent}");
     }
 }
 
@@ -1248,6 +1315,62 @@ fn a_cursor_row_older_than_its_chat_folder_is_still_matched() {
         let found = session_ids(&listing, Agent::Cursor);
         assert_eq!(found.data.unwrap(), [SHOWN], "{above}");
     }
+}
+
+#[test]
+fn a_listed_live_antigravity_folder_leaves_an_archived_session_reusable() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = support::context(dir.path());
+    let live = place(&ctx, Agent::Antigravity, HIDDEN, MARKER);
+    let archived = ctx
+        .roots
+        .archive
+        .as_ref()
+        .unwrap()
+        .join(format!("{SHOWN}.jsonl"));
+    fs::create_dir_all(archived.parent().unwrap()).unwrap();
+    fs::copy(&live.files[0], &archived).unwrap();
+    let listing = ctx
+        .clone()
+        .with_exclusions(list(&[], &[&ctx.roots.antigravity_data]));
+    let agents = BTreeSet::from([Agent::Antigravity]);
+    let first = refresh(&listing, &agents, &RefreshOptions::FULL).unwrap();
+    assert_eq!(first.data.unwrap().reparsed, 1);
+    let next = refresh(&listing, &agents, &RefreshOptions::FULL).unwrap();
+    assert!(!next.incomplete, "{:?}", next.diagnostics);
+    let counts = next.data.unwrap();
+    assert_eq!((counts.reused, counts.reparsed), (1, 0));
+    let forgotten = forget(&listing, &waiting(WAIT)).unwrap();
+    assert_eq!(forgotten.data.unwrap().removed, 0);
+    assert_eq!(
+        session_ids(&listing, Agent::Antigravity).data.unwrap(),
+        [SHOWN]
+    );
+}
+
+#[test]
+fn an_unmatched_archive_path_requires_all_archive_readers() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = support::context(dir.path());
+    let mut agents = BTreeSet::from([
+        Agent::Claude,
+        Agent::Codex,
+        Agent::Cursor,
+        Agent::Droid,
+        Agent::Pi,
+    ]);
+    for &agent in &agents {
+        place(&ctx, agent, SHOWN, "visible");
+    }
+    place(&ctx, Agent::Antigravity, SHOWN, "visible");
+    let path = ctx.roots.archive.as_ref().unwrap().join("missing.jsonl");
+    let listing = ctx.with_exclusions(list(&[], &[&path]));
+    let first = refresh(&listing, &agents, &RefreshOptions::FULL).unwrap();
+    assert!(first.diagnostics.is_empty(), "{:?}", first.diagnostics);
+    agents.insert(Agent::Antigravity);
+    let all = refresh(&listing, &agents, &RefreshOptions::FULL).unwrap();
+    assert_eq!(codes(&all), ["sessions_excluded"]);
+    assert!(all.diagnostics[0].message.contains(path.to_str().unwrap()));
 }
 
 #[test]

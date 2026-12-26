@@ -1,9 +1,9 @@
 # Consumers and migration boundaries
 
-Slimetrail owns read-only discovery, normalized entries and indexed search over supported agent
-stores. External consumers use the [version-1 CLI JSON protocol](user/json.md). Consumer migrations
-are deferred beyond v1 and should proceed one consumer at a time; this checkout does not change
-their integrations.
+[Slugline](https://github.com/nielsmadan/slugline) discovers and reads native stores and supplies
+normalized sessions and entries. Slimetrail indexes them and provides search, reads, lists and
+timelines. External consumers use the [CLI JSON v1 protocol](user/json.md). Consumer migrations
+are deferred beyond v1 and should proceed one consumer at a time.
 
 ## Consumer map
 
@@ -46,11 +46,9 @@ These upstream sources informed the design and provide references for compatibil
 - Ringleader's `docs/reference/agent-session-management.md` and
   `docs/reference/coding-agent-session-search.md`: the original format and search research.
 
-Current slimetrail behavior is defined by the [user guides](user/overview.md),
-[architecture](architecture.md), the [native store references](reference/overview.md) and the JSON
-protocol. In particular, the original SQLite readers are not a safety template: slimetrail opens
-only private database snapshots through SQLite, as described in [private
-snapshots](architecture.md#private-sqlite-snapshots).
+The [user guides](user/overview.md), [architecture](architecture.md) and [native store references](reference/overview.md)
+describe current behavior. Slugline opens only [private database snapshots](architecture.md#private-sqlite-snapshots)
+through SQLite.
 
 ## Migration checks
 
@@ -66,6 +64,11 @@ without it should pass `--agent` with their installed agents to avoid `source_un
 exit 1. Use `--agent opencode`, `--agent current` with `AGENT_HARNESS=opencode`, or an
 `opencode:…` ref. The pre-0.2.0 `--opencode` flag is still invalid. Argument parsing errors write
 to stderr before JSON output is available.
+
+The v9 index stores Slugline's entry origins. JSON v1 exposes `automated` and the normalized
+`role`, `kind` and `subtype`. A record containing a reminder and a question can now yield two
+entries. Recompute saved entry positions, offsets and prompt counts after upgrading. Compare
+[synthetic CLI results](../tests/fixtures/cli-goldens/README.md) when checking an integration.
 
 Use the envelope’s `incomplete` field and the process exit status to decide whether the result
 covers the selected sources. For synchronous index queries, `index_required` identifies agents over

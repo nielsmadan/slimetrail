@@ -47,20 +47,20 @@
     "data": {
       "entries": [
         {
-          "automated": false,
-          "index": 6,
-          "kind": "message",
+          "automated": true,
+          "index": 7,
+          "kind": "meta",
           "role": "user",
           "source_id": "stdout:0",
-          "subtype": null,
-          "text": "<local-command-stdout>needle local output</local-command-stdout>",
+          "subtype": "command_output",
+          "text": "needle local output",
           "timestamp": "2026-08-10T10:16:00Z",
           "timestamp_ms": 1786356960000,
           "tool_name": null
         },
         {
           "automated": false,
-          "index": 7,
+          "index": 8,
           "kind": "message",
           "role": "user",
           "source_id": "append:0",
@@ -182,13 +182,13 @@
           "tool_name": null
         },
         {
-          "automated": false,
+          "automated": true,
           "index": 4,
-          "kind": "message",
+          "kind": "meta",
           "role": "user",
           "source_id": "reminder:0",
-          "subtype": null,
-          "text": "<system-reminder>needle reminder text</system-reminder>\nPlease find the needle.",
+          "subtype": "system_reminder",
+          "text": "needle reminder text",
           "timestamp": "2026-08-10T10:14:00Z",
           "timestamp_ms": 1786356840000,
           "tool_name": null
@@ -198,11 +198,11 @@
           "index": 5,
           "kind": "message",
           "role": "user",
-          "source_id": "command:0",
+          "source_id": "reminder:0.1",
           "subtype": null,
-          "text": "<command-name>/example</command-name>\n<command-message>example</command-message>\n<command-args>needle args</command-args>",
-          "timestamp": "2026-08-10T10:15:00Z",
-          "timestamp_ms": 1786356900000,
+          "text": "Please find the needle.",
+          "timestamp": "2026-08-10T10:14:00Z",
+          "timestamp_ms": 1786356840000,
           "tool_name": null
         },
         {
@@ -210,9 +210,21 @@
           "index": 6,
           "kind": "message",
           "role": "user",
+          "source_id": "command:0",
+          "subtype": "slash_command",
+          "text": "/example needle args",
+          "timestamp": "2026-08-10T10:15:00Z",
+          "timestamp_ms": 1786356900000,
+          "tool_name": null
+        },
+        {
+          "automated": true,
+          "index": 7,
+          "kind": "meta",
+          "role": "user",
           "source_id": "stdout:0",
-          "subtype": null,
-          "text": "<local-command-stdout>needle local output</local-command-stdout>",
+          "subtype": "command_output",
+          "text": "needle local output",
           "timestamp": "2026-08-10T10:16:00Z",
           "timestamp_ms": 1786356960000,
           "tool_name": null

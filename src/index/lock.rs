@@ -43,7 +43,7 @@ pub(super) fn check_file(path: &Path) -> Result<bool> {
         {
             Ok(true)
         }
-        // A stat that races another process's unlink sees nlink 0 on Linux; the file is gone.
+        // On Linux, stat can report zero links when another process unlinks the file.
         Ok(meta) if meta.nlink() == 0 => Ok(false),
         Ok(_) => Err(Error::InvalidArgument(
             "index files must be private regular files with mode 0600".into(),
@@ -100,7 +100,7 @@ pub(super) fn validate_destination(
         )));
     }
     let index = canonical(&lexical, &ctx.cwd)?;
-    for root in ctx.roots.source_roots() {
+    for root in crate::ProtectedRoots::source_roots(&ctx.roots) {
         let paths: Vec<PathBuf> = match root {
             SourceRoot::Directory(path) => vec![path],
             SourceRoot::ParentDirectory(path) => {
@@ -198,7 +198,7 @@ impl Lease {
         }
     }
 
-    /// Runs `work` as the only process using the index, or returns `None` when others stay.
+    /// Runs `work` exclusively. A timeout returns `None` with the shared lock restored. An error can leave the lease unlocked.
     pub(super) fn alone<T>(
         &self,
         directory: &Path,
@@ -282,7 +282,7 @@ fn entries(staging: &Path, prefix: &str) -> Result<Vec<PathBuf>> {
 
 pub(super) fn cleanup(staging: &Path) -> Result<()> {
     directory(staging)?;
-    for prefix in ["slimetrail-snapshot-", "tmp-"] {
+    for prefix in ["slugline-snapshot-", "slimetrail-snapshot-", "tmp-"] {
         for path in entries(staging, prefix)? {
             private_entry(&path)?;
             remove_tree(&path)?;

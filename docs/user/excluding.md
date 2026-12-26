@@ -6,9 +6,9 @@
 - [Remove text that is already indexed](#remove-text-that-is-already-indexed)
 - [Limits](#limits)
 
-A transcript can contain something that must not be opened or copied, such as a leaked credential
-that has not been cleaned up yet. Give slimetrail a list of those sessions: it does not open their
-files, index their text or return them, and it deletes what its index already holds.
+Use an exclusion list to keep sensitive sessions out of searches, reads and the index. To keep
+a transcript closed, list its file path as well as its session ref. Slimetrail also clears stored
+copies from the index in use.
 
 ## Write the list
 
@@ -23,17 +23,18 @@ The list is a JSON file. All three keys are required, and no others are allowed:
 ```
 
 `sessions` holds full refs (`agent:id`), as printed by `search -l` and `sessions`. An ID has only
-ASCII letters, digits, `-` and `_`; a Devin subagent's has one `/` as well (`devin:ID/AGENT`). List a
+ASCII letters, digits, `-` and `_`. A Devin subagent's has one `/` as well (`devin:ID/AGENT`). List a
 session whose ID has any other character by its path. `paths` holds
-absolute paths of files or folders; a trailing slash makes no difference, and a path that does not
+absolute paths of files or folders. A trailing slash makes no difference, and a path that does not
 exist is allowed.
 
 **List both the ID and the path of a session.** With its path alone, archived copies, its subagents'
-files, old Claude `agent-*.jsonl` files and a second hard link still show. With its ID alone, a file
-whose name does not contain the ID is opened to read its header before it is left out.
+files, old Claude `agent-*.jsonl` files and a second hard link can still show. With its ID alone, a
+renamed transcript can require a header read every time it changes. List the path to keep it closed.
 
-A missing file, invalid JSON, an unknown key, version or agent, a mistyped ID, or a relative path
-stops the run with exit 2 before slimetrail reads a store, writes anything or prints a result.
+A missing list, invalid JSON, an unknown key, version or agent, an invalid ID or a relative path
+stops the run with exit 2 before store access or index writes. The error names the list and
+identifies the problem. A malformed JSON object can give a line and column.
 
 ## Use the list
 
@@ -49,41 +50,46 @@ Or set it in [`config.toml`](index.md#choose-search-coverage), as an absolute pa
 exclude_file = "/home/me/held.json"
 ```
 
-When both are set, both lists apply. Prefer the config key: a run without the list indexes the
-listed sessions again.
+When both are set, both lists apply. Prefer the config key for a list you always want to use.
+A run without the list can index the listed sessions again. Changing the effective list makes
+Slimetrail reread visible sessions indexed under a different list from the start.
 
-When something was left out, `search`, `sessions`, `timeline` and `index` add a
-[`sessions_excluded`](json.md#informational-diagnostics) note. It does not change the exit code.
-`read`, `entries` and `tail` fail with exit 2 for a listed session.
+`search`, `sessions`, `timeline` and `index` report omitted sessions or files with an informational
+[`sessions_excluded`](json.md#informational-diagnostics) note. A ref named in the list gives
+exit 2 for `read`, `entries` and `tail`. A path can also hide the session during discovery.
 
-**Read the note.** It also names the entries that matched nothing, because a mistyped entry leaves
-its session visible: an ID in the wrong case, a `*`, or a space at the end of a path. The entry can
-also belong to a session that is gone. `read` and `entries` name such entries too; `tail` does not,
-since it looks for its one session only. The note speaks only for the stores the run looked at:
+**Check unmatched entries.** The note names list items that matched nothing in the stores
+examined. Check the ID's case, the exact path and whether the session still exists. `read` and
+`entries` also report unmatched entries. `tail` looks up one session.
 
-- With `--agent claude`, it does not mention a `codex:` ref or a path in the Codex store.
-- It does not mention entries of a store that exists but could not be read.
-- A folder that was left out is not searched, so a ref that matched nothing elsewhere is named as
-  matching nothing outside such folders.
+- With `--agent claude`, the report covers Claude refs and paths in the stores it checked.
+- The report skips stores that exist but could not be read.
+- A skipped folder can hold a listed ID. The note says which refs matched nothing outside
+  skipped folders.
 
 ## What a list matches
 
-Slimetrail decides from names, before it opens anything:
+- **Session refs.** The ID matches literally and case-sensitively anywhere in a file or folder
+  name below any store directory or archive. This includes archived copies and Claude subagent
+  folders. The agent prefix scopes exact session and database matches. Listing a Devin parent
+  covers its children. Listing one child leaves the main chain and visible siblings available.
+- **Paths.** A path covers itself and its descendants. A listed symlink covers its own path and
+  the target it had when the list was loaded. Either Codex rollout path covers both `.jsonl`
+  and `.jsonl.zst`.
+- **Companions.** Listing a Droid `settings.json`, a Cursor chat folder or an Antigravity
+  conversation file can hide the session even if that file is absent. A database's `-wal`,
+  `-shm` and `-journal` paths also cover the database.
+- **Shared metadata.** Listing the Codex title index or Antigravity summary database removes
+  that source of metadata. `forget` clears sessions that used it. The next refresh can index
+  them again using the remaining sources.
 
-- **A session ref** covers every file and folder in any agent's store, or in the archive, whose name
-  contains the ID. That includes archived copies and a Claude session's folder of subagents. It also
-  covers that agent's database rows with that ID. A Devin session covers its subagents
-  (`devin:ID/AGENT`), whose messages are stored in its rows.
-- **A path** covers itself and everything under it. Symlinks are resolved on both sides. A Codex
-  rollout and its `.jsonl.zst` copy count as the same path.
-- **A listed companion file** covers its session: a Droid `settings.json`, or a Cursor chat folder.
-- **A listed metadata file that many sessions share** is treated as missing, for example the Codex
-  title index or Antigravity CLI's summary database. Its sessions stay, without what it held.
-  `forget` removes the sessions that used the file, and the next index run adds them again.
+Slugline checks possible Cursor, Droid and Antigravity companions before opening a transcript in
+the shared archive to identify its format. A listed companion can hide another agent's archived
+transcript. Listing a live Antigravity folder alone leaves archive copies outside it visible.
+To cover a copy, list its ref, its path or a matching companion.
 
-Subagents, forks and continued sessions are covered only as far as these rules reach. List each one
-that has its own ID and file. In particular, listing a Codex session does not cover the threads
-started from it: their file names do not contain its ID, and they can hold a copy of its text.
+List separate forks, subagents, hard links and moved files whose names lack the listed ID.
+Codex threads started from a session can contain copies of its text and need their own refs.
 
 ## Remove text that is already indexed
 
@@ -92,8 +98,8 @@ slimetrail forget --exclude-file held.json
 ```
 
 `forget` deletes the listed sessions from the index for every agent and every set of store roots,
-without opening a transcript or an agent's database. It takes its sessions from the list alone:
-`--session` is refused, and `--agent`, `--scope` and the other filters have no effect:
+without opening a transcript or an agent's database. It takes its sessions from the list alone.
+It rejects `--session` and ignores `--agent`, `--scope` and the other filters.
 
 ```json
 {"version":1,"incomplete":false,"diagnostics":[],"data":{"removed":2,"indexes_removed":0,"unmatched":["claude:0b1c"],"unrecognized_files":[]}}
@@ -113,7 +119,7 @@ then, so list a session's ID as well as its path.
 
 It rewrites the index file, so the text cannot be recovered from deleted search postings, free pages
 or the write-ahead log. It also deletes index files of other slimetrail versions and leftover
-database copies. This needs the index to itself: `forget` waits up to 60 s for other slimetrail
+database copies. This needs the index to itself. `forget` waits up to 60 s for other slimetrail
 processes, then fails with exit 2 and leaves the index as it was. Before the new file replaces the
 old one, slimetrail checks that it holds no text without a session, and fails with exit 2 if it does.
 An empty list changes nothing.
@@ -122,26 +128,19 @@ Every other command does the same before it answers, if the index has not been c
 sessions yet. It waits up to 5 s for other processes, then fails with exit 2. `tail` does so only
 when an index exists.
 
-Rewriting takes time and free disk space in proportion to the index, not to the list: about as much
-space again as the index uses. `forget` rewrites the index every time. Other commands do so once
-after entries are added to the list, and then only check the index. They rewrite it again when:
-
-- an indexed session is gone or was moved, since its text could be that of a listed file
-- a run without the list has indexed a listed session or dropped any session since
-- slimetrail 0.4.0 has updated the index
+Allow about as much free space as the index uses. `forget` rewrites the index every time. Other
+commands do so once after entries are added to the list, and then only check the index. They rewrite
+it again when an indexed session is gone or moved, or a run without the list has indexed a listed
+session or dropped any session. A removed session may have come from a file that has since moved.
 
 After adding to the list, run `forget` first so that the next search does not wait for it.
 
 ## Limits
 
-- Cursor, Devin, OpenCode and Antigravity CLI keep several sessions in one database. Slimetrail still
-  makes a private temporary copy of such a database, unless its path is listed, but does not read
-  the rows of listed sessions.
-- The Codex title index and Antigravity CLI's shared history files are read line by line. Lines of
-  listed sessions are discarded.
-- Reading the archive opens the start of each unlisted transcript to learn which agent wrote it.
-- If neither a transcript's name nor its folder contains the session ID, slimetrail has to read the
-  file's header to learn the ID. It then discards the file. List its path to keep it closed.
+- An unlisted shared database can be copied in full to a private directory. Queries filter
+  excluded session payloads before loading or hashing them. Listing the database or any of its
+  sidecars prevents the copy.
+- The Codex title index and Antigravity history can be read and filtered by ID.
 - Only the index directory in use is cleared. Backups, other `--index-dir` locations and your own
   copies of slimetrail's output are not.
 - The list is compared with names as they are when slimetrail looks. A listed file that is moved to a

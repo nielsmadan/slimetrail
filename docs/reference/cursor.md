@@ -1,13 +1,12 @@
 # Cursor
 
-**Store.** JSONL transcripts under `agent-transcripts` in `~/.cursor/projects` (or
-`CURSOR_DATA_DIR/projects`), with a companion `meta.json`, and per-chat `store.db` metadata under
-`~/.cursor/chats` (or `CURSOR_CONFIG_DIR/chats`, `XDG_CONFIG_HOME/cursor/chats`).
+**Store.** JSONL transcripts under `agent-transcripts` in `~/.cursor/projects` or
+`CURSOR_DATA_DIR/projects`. Chat folders under `~/.cursor/chats`, `CURSOR_CONFIG_DIR/chats` or
+`XDG_CONFIG_HOME/cursor/chats` can contain `meta.json` and `store.db`.
 
-**Read.** Transcript messages and tool records, title and cwd from `meta.json`, and chat metadata
-from a private snapshot of `store.db`. A ringleader-archived transcript reads its metadata only from
-the chat directory named after it (`<id>/meta.json`, `<id>/store.db`), so a Claude companion
-directory is never mistaken for a Cursor chat.
+**Read.** The transcript's file stem is its ID. Slugline finds chat folders even when only
+`store.db` is present. For an archived transcript, it uses the chat folder beside the transcript
+with the same stem.
 
 **Format marker.** Untyped records with a top-level `role` and a `message` object.
 
@@ -18,12 +17,17 @@ directory is never mistaken for a Cursor chat.
 - Protobuf message blobs in `store.db` are not decoded.
 - Missing tool output is not reconstructed; tool output comes from the JSONL records.
 
-**Metadata.** Metadata failures are reported explicitly. An unreadable `store.db` makes the session
-reread on every refresh until it is readable.
+**Metadata.** The title comes from the chat's `meta.json`, then the name in `store.db`, then an
+eligible prompt. A child uses its parent's workspace when available. If the parent's `meta.json`
+is missing, a valid child file can supply the working directory. Missing required metadata
+produces `metadata_unavailable`. Slimetrail rechecks an unreadable database on the next refresh.
 
-**Rereads.** Cursor transcripts are always reparsed in full: the last entry takes a fallback
-timestamp from metadata, and `store.db` changes constantly. The live transcript is still checked for
-changes during a parse even though the database is snapshotted.
+**Entries.** User text can split into an automated reminder and a separate message. The split
+can change search locations and prompt counts.
+
+**Rereads.** Changed transcripts are reparsed in full. The last entry can use `updatedAtMs`
+from metadata as a fallback timestamp. Slugline checks the transcript and its chat dependencies
+for changes and reads `store.db` through a private snapshot.
 
 **Exclusion list.** A session is left out when its transcript, its own or its parent's chat directory
 or `meta.json`, or its `store.db` (or a sidecar of it) is listed. An archived

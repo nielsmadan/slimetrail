@@ -4,11 +4,11 @@ This file is the canonical coding-agent guidance for Slimetrail.
 
 ## Project
 
-Slimetrail is a Rust CLI, `slimetrail`, that reads local coding-agent session stores (Antigravity CLI,
-Claude Code, Codex, Cursor, Devin, Droid, OpenCode, Pi) without modifying them, normalizes them into a private
-incremental SQLite index, and searches, reads, lists and summarizes them. Its external contract is the
-[version-1 JSON protocol](docs/user/json.md) plus exit codes; the Rust library has no stability
-promise ([ADR 0002](docs/decisions/0002-rust-cli-with-versioned-json.md)).
+Slimetrail uses [Slugline](https://github.com/nielsmadan/slugline) to read local sessions from
+Antigravity CLI, Claude Code, Codex, Cursor, Devin, Droid, OpenCode and Pi. Slimetrail builds a
+private incremental SQLite index and provides search, reads, session lists and timelines. The
+[CLI JSON v1 protocol](docs/user/json.md) and exit codes are the external contract. The Rust API
+can change between releases ([ADR 0002](docs/decisions/0002-rust-cli-with-versioned-json.md)).
 
 ## Commands
 
@@ -29,36 +29,41 @@ pinned tools into `.cache/tools` and the Lefthook hooks; it does not install `sl
 
 ## Architecture
 
-Start with [architecture](docs/architecture.md). Source readers live in `src/sources/`, the index in
-`src/index/`, and the CLI in `src/cli.rs` and `src/cli/`. The [native store
-references](docs/reference/overview.md) record what each agent's store looks like and how that was
-established.
+Start with [architecture](docs/architecture.md). Slugline owns discovery, format handling,
+exclusion matching, private database snapshots and the shared session and entry types. Use the
+revision pinned in `Cargo.toml` when checking a reader. The [native store references](docs/reference/overview.md)
+record the supported formats and evidence.
+
+Slimetrail owns CLI configuration and JSON output (`src/cli.rs`, `src/dto.rs`), index protection,
+refresh and reuse (`src/index/`), search and activity summaries. `src/model.rs` re-exports
+Slugline's types and builds the discovery context. `src/roots.rs` preserves Slimetrail's
+`ANTIGRAVITY_DATA_DIR` override.
 
 Preserve these invariants:
 
-- Never write to an agent's store, and never open an agent's database through SQLite; use the
-  private snapshots in `src/sources/sqlite.rs` ([ADR
-  0005](docs/decisions/0005-never-open-agent-databases-through-sqlite.md)).
-- Never return a silently incomplete exit-0 result: lost coverage sets `incomplete` and exit 1 ([ADR
-  0004](docs/decisions/0004-never-silently-miss-a-session.md)).
-- Never open a file on the exclusion list, and never read an excluded session's rows. Every reader
-  asks `exclude::Guard` first and sets `Discovery::excluded` ([ADR
-  0008](docs/decisions/0008-scrub-excluded-sessions-by-rewriting-the-index.md)).
-- Keep the index private (0700 directory, 0600 files) and disposable. Parser, schema or folded-text
-  changes that alter stored data need an index version bump.
-- The library writes nothing to stderr; the CLI renders `RefreshEvent`s. Stdout carries only
-  results.
+- Keep agent stores read-only. Slugline opens only private database snapshots through SQLite
+  ([ADR 0005](docs/decisions/0005-never-open-agent-databases-through-sqlite.md)).
+- Report loss of coverage with `incomplete` and exit 1, including on cache hits
+  ([ADR 0004](docs/decisions/0004-never-silently-miss-a-session.md)).
+- Pass the same roots and exclusions to each reader and its `Source::inventory` call. Use
+  `Inventory.matches` for omission reporting and Slugline's `ExclusionMatcher` for index checks
+  ([ADR 0008](docs/decisions/0008-scrub-excluded-sessions-by-rewriting-the-index.md)).
+- Keep reuse and append checkpoints scoped to the effective exclusion list. Recheck stored keys
+  and dependencies before serving indexed data.
+- Keep the index private (0700 directory, 0600 files) and disposable. Bump the index version
+  when a reader, schema or folded-text change affects stored data.
+- The library emits `RefreshEvent`s. The CLI reports progress on stderr and results on stdout.
 
 ## Conventions
 
 - Tests use synthetic fixtures and never read real stores; never add a real transcript to the
   repository. Tests that set store roots override every related environment variable, such as
   `CODEX_HOME` with `CODEX_SESSIONS_DIR`.
-- New behavior gets observable tests. A new reader needs a test per probed feature; follow the
-  `add-harness` skill to add an agent.
+- New behavior gets observable tests. Test formats in Slugline and their effects on indexing and
+  CLI results here. Follow [add-harness](.claude/skills/add-harness/SKILL.md) to add an agent.
 - New code normally needs no comments or docstrings.
-- Update the README and the linked guides under `docs/user/` when the CLI, JSON or config contract
-  changes, and the matching `docs/reference/` file when a reader's handling of a store changes.
+- Update the README and `docs/user/` for public changes. Check `docs/reference/` for affected
+  stores when updating Slugline and keep probe dates tied to the original observations.
 - Name reference documents after the product, never `claude.md`: on macOS that file loads as a
   `CLAUDE.md`.
 

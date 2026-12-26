@@ -81,7 +81,7 @@ fn entries_in(
             .exact_entries(key, bounds, emit);
     }
     let (index, refreshed) = prepared(ctx, &BTreeSet::from([key.agent]), refresh)?;
-    ctx.exclusions.check(key)?;
+    crate::exclude::check(&ctx.exclusions, key)?;
     if !refreshed.available {
         return Ok(index.noting_exclusions(with_data(refreshed.status, None)));
     }
