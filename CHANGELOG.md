@@ -7,6 +7,12 @@ land in a minor release and are called out explicitly.
 Don't edit this file by hand or add an `Unreleased` section; `curtains` refuses to release while
 one is present.
 
+## 0.5.0 - 2026-12-26
+
+### Features
+
+- Keep listed sessions out of slimetrail and forget them from the index (#17)
+
 ## 0.4.0 - 2026-12-23
 
 ### Features
