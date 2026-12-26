@@ -149,3 +149,71 @@ pub(super) fn populate(root: &Path) {
            VALUES('oc-message','opencode-main','user',1,1786356901000,1786356901000,'{"text":"needle opencode café 🦀","time":{"created":1786356901000}}');"#,
     );
 }
+
+fn add_rows(root: &Path, path: &str, rows: &str) {
+    let path = root.join(path);
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(rows)
+        .unwrap();
+    set_mtime(&path, FIXTURE_MTIME);
+}
+
+pub(super) fn add_native_database_sessions(root: &Path) {
+    database(
+        root,
+        "antigravity/conversations/agy-native.db",
+        include_str!("../fixtures/antigravity-steps-schema.sql"),
+        include_str!("../fixtures/cli-goldens/antigravity-native.sql"),
+    );
+    add_rows(
+        root,
+        "antigravity/conversation_summaries.db",
+        r#"INSERT INTO conversation_summaries(conversation_id,title,step_count,last_modified_time,workspace_uris)
+            VALUES('agy-native','Native database title',2,'2026-08-10 10:02:00+00:00','["file:///fixture/project"]');"#,
+    );
+    add_rows(
+        root,
+        "devin/cli/sessions.db",
+        r#"INSERT INTO subagent_heads VALUES('devin-main','helper',22,1786356840);
+           INSERT INTO message_nodes(session_id,node_id,parent_node_id,chat_message,created_at,metadata) VALUES
+           ('devin-main',21,NULL,'{"role":"user","content":"dbcase devin task","metadata":{"is_user_input":true,"telemetry":{"source":"subagent_task"}}}',1786356780,'{}'),
+           ('devin-main',22,21,'{"role":"assistant","content":"dbcase devin reply","metadata":{"telemetry":{"source":"assistant"}}}',1786356840,'{}');"#,
+    );
+    add_rows(
+        root,
+        OPENCODE,
+        r#"INSERT INTO session_v2(id,parent_id,directory,path,title,time_created,time_updated)
+           VALUES('opencode-child','opencode-main','/fixture/project','','Child title',1786356960000,1786357020000);
+           INSERT INTO session_message(id,session_id,type,seq,time_created,time_updated,data)
+           VALUES('oc-child-message','opencode-child','user',1,1786356961000,1786356961000,'{"text":"dbcase opencode child","time":{"created":1786356961000}}');"#,
+    );
+}
+
+pub(super) fn add_archive(root: &Path) {
+    write(
+        root,
+        "data/ringleader/archive/project/claude-archived.jsonl",
+        r#"{"type":"user","sessionId":"claude-archived","uuid":"archive-prompt","cwd":"/fixture/project","timestamp":"2026-08-10T10:24:00Z","message":{"content":"archivecase standalone transcript"}}"#
+            .to_owned() + "\n",
+    );
+    write(
+        root,
+        "data/ringleader/archive/project/claude-canonical.jsonl",
+        r#"{"type":"user","sessionId":"claude-canonical","uuid":"duplicate-prompt","cwd":"/fixture/project","timestamp":"2026-08-10T10:25:00Z","message":{"content":"archivecase duplicate transcript"}}"#
+            .to_owned() + "\n",
+    );
+}
+
+pub(super) fn add_wrapper_first_sessions(root: &Path) {
+    write(
+        root,
+        "claude/projects/project/reminder-first.jsonl",
+        include_str!("../fixtures/cli-goldens/claude-reminder-first.jsonl"),
+    );
+    write(
+        root,
+        "codex/sessions/2026/08/10/rollout-environment-first.jsonl",
+        include_str!("../fixtures/cli-goldens/codex-environment-first.jsonl"),
+    );
+}

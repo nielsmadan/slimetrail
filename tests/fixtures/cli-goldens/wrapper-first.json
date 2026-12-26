@@ -1,0 +1,406 @@
+{
+  "claude": {
+    "entries": {
+      "data": {
+        "entries": [
+          {
+            "automated": false,
+            "index": 0,
+            "kind": "message",
+            "role": "user",
+            "source_id": "reminder-first:0",
+            "subtype": null,
+            "text": "<system-reminder>wrappercase synthetic instructions</system-reminder>",
+            "timestamp": "2026-08-10T10:25:00Z",
+            "timestamp_ms": 1786357500000,
+            "tool_name": null
+          },
+          {
+            "automated": false,
+            "index": 1,
+            "kind": "message",
+            "role": "user",
+            "source_id": "reminder-real:0",
+            "subtype": null,
+            "text": "wrappercase real Claude prompt",
+            "timestamp": "2026-08-10T10:26:00Z",
+            "timestamp_ms": 1786357560000,
+            "tool_name": null
+          }
+        ],
+        "session": {
+          "agent": "claude",
+          "archived": false,
+          "branch": null,
+          "cwd": "/fixture/project",
+          "first_ts": "2026-08-10T10:25:00Z",
+          "id": "reminder-first",
+          "last_ts": "2026-08-10T10:26:00Z",
+          "parent_ref": null,
+          "ref": "claude:reminder-first",
+          "source": "/fixture/store/claude/projects/project/reminder-first.jsonl",
+          "title": "<system-reminder>wrappercase synthetic instructions</system-reminder>"
+        }
+      },
+      "diagnostics": [],
+      "incomplete": false,
+      "version": 1
+    },
+    "read": {
+      "data": {
+        "agent": "claude",
+        "archived": false,
+        "body": "2026-08-10T10:25:00Z [user/message]\n<system-reminder>wrappercase synthetic instructions</system-reminder>\n\n2026-08-10T10:26:00Z [user/message]\nwrappercase real Claude prompt\n\n",
+        "branch": null,
+        "cwd": "/fixture/project",
+        "first_ts": "2026-08-10T10:25:00Z",
+        "id": "reminder-first",
+        "last_ts": "2026-08-10T10:26:00Z",
+        "mode": "full",
+        "next_offset": null,
+        "offset": 0,
+        "parent_ref": null,
+        "ref": "claude:reminder-first",
+        "returned_chars": 175,
+        "source": "/fixture/store/claude/projects/project/reminder-first.jsonl",
+        "title": "<system-reminder>wrappercase synthetic instructions</system-reminder>",
+        "total_chars": 175,
+        "truncated": false
+      },
+      "diagnostics": [],
+      "incomplete": false,
+      "version": 1
+    },
+    "tail": {
+      "data": {
+        "entries": [
+          {
+            "automated": false,
+            "index": 0,
+            "kind": "message",
+            "role": "user",
+            "source_id": "reminder-first:0",
+            "subtype": null,
+            "text": "<system-reminder>wrappercase synthetic instructions</system-reminder>",
+            "timestamp": "2026-08-10T10:25:00Z",
+            "timestamp_ms": 1786357500000,
+            "tool_name": null
+          },
+          {
+            "automated": false,
+            "index": 1,
+            "kind": "message",
+            "role": "user",
+            "source_id": "reminder-real:0",
+            "subtype": null,
+            "text": "wrappercase real Claude prompt",
+            "timestamp": "2026-08-10T10:26:00Z",
+            "timestamp_ms": 1786357560000,
+            "tool_name": null
+          }
+        ],
+        "session": {
+          "agent": "claude",
+          "archived": false,
+          "branch": null,
+          "cwd": "/fixture/project",
+          "first_ts": "2026-08-10T10:25:00Z",
+          "id": "reminder-first",
+          "last_ts": "2026-08-10T10:26:00Z",
+          "parent_ref": null,
+          "ref": "claude:reminder-first",
+          "source": "/fixture/store/claude/projects/project/reminder-first.jsonl",
+          "title": "<system-reminder>wrappercase synthetic instructions</system-reminder>"
+        }
+      },
+      "diagnostics": [],
+      "incomplete": false,
+      "version": 1
+    }
+  },
+  "codex": {
+    "entries": {
+      "data": {
+        "entries": [
+          {
+            "automated": false,
+            "index": 0,
+            "kind": "message",
+            "role": "user",
+            "source_id": "record:2:0",
+            "subtype": null,
+            "text": "<environment_context>\n<cwd>/fixture/project</cwd>\n<wrapper> wrappercase synthetic environment </wrapper>\n</environment_context>",
+            "timestamp": "2026-08-10T10:25:00Z",
+            "timestamp_ms": 1786357500000,
+            "tool_name": null
+          },
+          {
+            "automated": false,
+            "index": 1,
+            "kind": "message",
+            "role": "user",
+            "source_id": "record:3:0",
+            "subtype": null,
+            "text": "wrappercase real Codex prompt",
+            "timestamp": "2026-08-10T10:27:00Z",
+            "timestamp_ms": 1786357620000,
+            "tool_name": null
+          }
+        ],
+        "session": {
+          "agent": "codex",
+          "archived": false,
+          "branch": null,
+          "cwd": "/fixture/project",
+          "first_ts": "2026-08-10T10:25:00Z",
+          "id": "environment-first",
+          "last_ts": "2026-08-10T10:27:00Z",
+          "parent_ref": null,
+          "ref": "codex:environment-first",
+          "source": "/fixture/store/codex/sessions/2026/08/10/rollout-environment-first.jsonl",
+          "title": "<environment_context> <cwd>/fixture/project</cwd> <wrapper> wrappercase synthetic environment </wrapper> </environment_c"
+        }
+      },
+      "diagnostics": [],
+      "incomplete": false,
+      "version": 1
+    },
+    "read": {
+      "data": {
+        "agent": "codex",
+        "archived": false,
+        "body": "2026-08-10T10:25:00Z [user/message]\n<environment_context>\n<cwd>/fixture/project</cwd>\n<wrapper> wrappercase synthetic environment </wrapper>\n</environment_context>\n\n2026-08-10T10:27:00Z [user/message]\nwrappercase real Codex prompt\n\n",
+        "branch": null,
+        "cwd": "/fixture/project",
+        "first_ts": "2026-08-10T10:25:00Z",
+        "id": "environment-first",
+        "last_ts": "2026-08-10T10:27:00Z",
+        "mode": "full",
+        "next_offset": null,
+        "offset": 0,
+        "parent_ref": null,
+        "ref": "codex:environment-first",
+        "returned_chars": 232,
+        "source": "/fixture/store/codex/sessions/2026/08/10/rollout-environment-first.jsonl",
+        "title": "<environment_context> <cwd>/fixture/project</cwd> <wrapper> wrappercase synthetic environment </wrapper> </environment_c",
+        "total_chars": 232,
+        "truncated": false
+      },
+      "diagnostics": [],
+      "incomplete": false,
+      "version": 1
+    },
+    "tail": {
+      "data": {
+        "entries": [
+          {
+            "automated": false,
+            "index": 0,
+            "kind": "message",
+            "role": "user",
+            "source_id": "record:2:0",
+            "subtype": null,
+            "text": "<environment_context>\n<cwd>/fixture/project</cwd>\n<wrapper> wrappercase synthetic environment </wrapper>\n</environment_context>",
+            "timestamp": "2026-08-10T10:25:00Z",
+            "timestamp_ms": 1786357500000,
+            "tool_name": null
+          },
+          {
+            "automated": false,
+            "index": 1,
+            "kind": "message",
+            "role": "user",
+            "source_id": "record:3:0",
+            "subtype": null,
+            "text": "wrappercase real Codex prompt",
+            "timestamp": "2026-08-10T10:27:00Z",
+            "timestamp_ms": 1786357620000,
+            "tool_name": null
+          }
+        ],
+        "session": {
+          "agent": "codex",
+          "archived": false,
+          "branch": null,
+          "cwd": "/fixture/project",
+          "first_ts": "2026-08-10T10:25:00Z",
+          "id": "environment-first",
+          "last_ts": "2026-08-10T10:27:00Z",
+          "parent_ref": null,
+          "ref": "codex:environment-first",
+          "source": "/fixture/store/codex/sessions/2026/08/10/rollout-environment-first.jsonl",
+          "title": "<environment_context> <cwd>/fixture/project</cwd> <wrapper> wrappercase synthetic environment </wrapper> </environment_c"
+        }
+      },
+      "diagnostics": [],
+      "incomplete": false,
+      "version": 1
+    }
+  },
+  "search": {
+    "data": {
+      "agents": [
+        "claude",
+        "codex"
+      ],
+      "count": 2,
+      "query": "wrappercase",
+      "results": [
+        {
+          "agent": "codex",
+          "archived": false,
+          "branch": null,
+          "by_kind": {
+            "message": 2
+          },
+          "cwd": "/fixture/project",
+          "first_match_ts": "2026-08-10T10:25:00Z",
+          "first_ts": "2026-08-10T10:25:00Z",
+          "id": "environment-first",
+          "last_ts": "2026-08-10T10:27:00Z",
+          "matches": 2,
+          "parent_ref": null,
+          "ref": "codex:environment-first",
+          "score": 6,
+          "snippet_locations": [
+            0,
+            1
+          ],
+          "snippets": [
+            "[user/message] <environment_context> <cwd>/fixture/project</cwd> <wrapper> wrappercase synthetic environment </wrapper> </environment_context>",
+            "[user/message] wrappercase real Codex prompt"
+          ],
+          "source": "/fixture/store/codex/sessions/2026/08/10/rollout-environment-first.jsonl",
+          "title": "<environment_context> <cwd>/fixture/project</cwd> <wrapper> wrappercase synthetic environment </wrapper> </environment_c"
+        },
+        {
+          "agent": "claude",
+          "archived": false,
+          "branch": null,
+          "by_kind": {
+            "message": 2
+          },
+          "cwd": "/fixture/project",
+          "first_match_ts": "2026-08-10T10:25:00Z",
+          "first_ts": "2026-08-10T10:25:00Z",
+          "id": "reminder-first",
+          "last_ts": "2026-08-10T10:26:00Z",
+          "matches": 2,
+          "parent_ref": null,
+          "ref": "claude:reminder-first",
+          "score": 6,
+          "snippet_locations": [
+            0,
+            1
+          ],
+          "snippets": [
+            "[user/message] <system-reminder>wrappercase synthetic instructions</system-reminder>",
+            "[user/message] wrappercase real Claude prompt"
+          ],
+          "source": "/fixture/store/claude/projects/project/reminder-first.jsonl",
+          "title": "<system-reminder>wrappercase synthetic instructions</system-reminder>"
+        }
+      ],
+      "sort": "score"
+    },
+    "diagnostics": [],
+    "incomplete": false,
+    "version": 1
+  },
+  "sessions": {
+    "data": {
+      "count": 2,
+      "sessions": [
+        {
+          "agent": "claude",
+          "archived": false,
+          "branch": null,
+          "cwd": "/fixture/project",
+          "first_ts": "2026-08-10T10:25:00Z",
+          "id": "reminder-first",
+          "last_ts": "2026-08-10T10:26:00Z",
+          "parent_ref": null,
+          "ref": "claude:reminder-first",
+          "source": "/fixture/store/claude/projects/project/reminder-first.jsonl",
+          "title": "<system-reminder>wrappercase synthetic instructions</system-reminder>"
+        },
+        {
+          "agent": "codex",
+          "archived": false,
+          "branch": null,
+          "cwd": "/fixture/project",
+          "first_ts": "2026-08-10T10:25:00Z",
+          "id": "environment-first",
+          "last_ts": "2026-08-10T10:27:00Z",
+          "parent_ref": null,
+          "ref": "codex:environment-first",
+          "source": "/fixture/store/codex/sessions/2026/08/10/rollout-environment-first.jsonl",
+          "title": "<environment_context> <cwd>/fixture/project</cwd> <wrapper> wrappercase synthetic environment </wrapper> </environment_c"
+        }
+      ]
+    },
+    "diagnostics": [],
+    "incomplete": false,
+    "version": 1
+  },
+  "timeline": {
+    "data": {
+      "daily_active_minutes": {
+        "2026-08-10": 2.0
+      },
+      "sessions": [
+        {
+          "active_minutes": 1.0,
+          "agent": "claude",
+          "archived": false,
+          "branch": null,
+          "cwd": "/fixture/project",
+          "end": "2026-08-10T10:26:00Z",
+          "first_ts": "2026-08-10T10:25:00Z",
+          "id": "reminder-first",
+          "last_ts": "2026-08-10T10:26:00Z",
+          "parent_ref": null,
+          "ref": "claude:reminder-first",
+          "source": "/fixture/store/claude/projects/project/reminder-first.jsonl",
+          "spans": [
+            {
+              "end": "2026-08-10T10:26:00Z",
+              "minutes": 1.0,
+              "prompts": 2,
+              "start": "2026-08-10T10:25:00Z"
+            }
+          ],
+          "start": "2026-08-10T10:25:00Z",
+          "title": "<system-reminder>wrappercase synthetic instructions</system-reminder>"
+        },
+        {
+          "active_minutes": 2.0,
+          "agent": "codex",
+          "archived": false,
+          "branch": null,
+          "cwd": "/fixture/project",
+          "end": "2026-08-10T10:27:00Z",
+          "first_ts": "2026-08-10T10:25:00Z",
+          "id": "environment-first",
+          "last_ts": "2026-08-10T10:27:00Z",
+          "parent_ref": null,
+          "ref": "codex:environment-first",
+          "source": "/fixture/store/codex/sessions/2026/08/10/rollout-environment-first.jsonl",
+          "spans": [
+            {
+              "end": "2026-08-10T10:27:00Z",
+              "minutes": 2.0,
+              "prompts": 2,
+              "start": "2026-08-10T10:25:00Z"
+            }
+          ],
+          "start": "2026-08-10T10:25:00Z",
+          "title": "<environment_context> <cwd>/fixture/project</cwd> <wrapper> wrappercase synthetic environment </wrapper> </environment_c"
+        }
+      ]
+    },
+    "diagnostics": [],
+    "incomplete": false,
+    "version": 1
+  }
+}

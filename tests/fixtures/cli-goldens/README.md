@@ -15,3 +15,13 @@ The Claude wrapper records are searchable verbatim. Current output marks the sta
 `<command-name>` and `<local-command-stdout>` records as ordinary user messages, so timeline counts
 both as prompts. The Cursor fixture supplies a reply without a usable timestamp. Timeline returns
 its remaining results with `timeline_missing_timestamps` and exits 1.
+
+The database snapshots include a native Antigravity conversation from `conversations/agy-native.db`.
+Its fixture SQL inserts two timestamped protobuf steps, a user prompt and an assistant reply.
+Devin and OpenCode child sessions are searchable with their parent refs and automated entries.
+The database exclusion list names both child refs. The parents remain visible and searchable.
+The archive case returns a standalone archived transcript and the live version of a duplicated ref.
+
+In `wrapper-first.json`, Claude derives its title from a standalone `<system-reminder>` record and
+Codex derives its title from the initial `<environment_context>` record. Both first entries are
+searchable as ordinary user messages, and timeline counts two prompts in each session.

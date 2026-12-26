@@ -1,0 +1,305 @@
+{
+  "index": {
+    "data": {
+      "discovered": 6,
+      "elapsed_ms": 0,
+      "failed": 0,
+      "removed": 0,
+      "reparsed": 6,
+      "reused": 0
+    },
+    "diagnostics": [],
+    "incomplete": false,
+    "version": 1
+  },
+  "search": {
+    "data": {
+      "agents": [
+        "antigravity",
+        "devin",
+        "opencode"
+      ],
+      "count": 3,
+      "query": "dbcase",
+      "results": [
+        {
+          "agent": "devin",
+          "archived": false,
+          "branch": null,
+          "by_kind": {
+            "message": 2
+          },
+          "cwd": "/fixture/project",
+          "first_match_ts": "2026-08-10T10:13:00Z",
+          "first_ts": "2026-08-10T10:13:00Z",
+          "id": "devin-main/helper",
+          "last_ts": "2026-08-10T10:14:00Z",
+          "matches": 2,
+          "parent_ref": "devin:devin-main",
+          "ref": "devin:devin-main/helper",
+          "score": 6,
+          "snippet_locations": [
+            0,
+            1
+          ],
+          "snippets": [
+            "[user/message] dbcase devin task",
+            "[assistant/message] dbcase devin reply"
+          ],
+          "source": "/fixture/store/devin/cli/sessions.db#session=devin-main/helper",
+          "title": "dbcase devin task"
+        },
+        {
+          "agent": "opencode",
+          "archived": false,
+          "branch": null,
+          "by_kind": {
+            "message": 1
+          },
+          "cwd": "/fixture/project",
+          "first_match_ts": "2026-08-10T10:16:01Z",
+          "first_ts": "2026-08-10T10:16:00Z",
+          "id": "opencode-child",
+          "last_ts": "2026-08-10T10:17:00Z",
+          "matches": 1,
+          "parent_ref": "opencode:opencode-main",
+          "ref": "opencode:opencode-child",
+          "score": 3,
+          "snippet_locations": [
+            0
+          ],
+          "snippets": [
+            "[user/message] dbcase opencode child"
+          ],
+          "source": "/fixture/store/data/opencode/opencode.db#session=opencode-child",
+          "title": "Child title"
+        },
+        {
+          "agent": "antigravity",
+          "archived": false,
+          "branch": null,
+          "by_kind": {
+            "message": 1
+          },
+          "cwd": "/fixture/project",
+          "first_match_ts": "2026-08-10T10:01:00Z",
+          "first_ts": "2026-08-10T10:01:00Z",
+          "id": "agy-native",
+          "last_ts": "2026-08-10T10:02:00Z",
+          "matches": 1,
+          "parent_ref": null,
+          "ref": "antigravity:agy-native",
+          "score": 3,
+          "snippet_locations": [
+            0
+          ],
+          "snippets": [
+            "[user/message] dbcase antigravity native prompt"
+          ],
+          "source": "/fixture/store/antigravity/conversations/agy-native.db",
+          "title": "Native database title"
+        }
+      ],
+      "sort": "score"
+    },
+    "diagnostics": [],
+    "incomplete": false,
+    "version": 1
+  },
+  "sessions": {
+    "data": {
+      "count": 6,
+      "sessions": [
+        {
+          "agent": "antigravity",
+          "archived": false,
+          "branch": null,
+          "cwd": "/fixture/project",
+          "first_ts": "2026-08-10T10:00:00Z",
+          "id": "agy-main",
+          "last_ts": "2026-08-10T10:00:00Z",
+          "parent_ref": null,
+          "ref": "antigravity:agy-main",
+          "source": "/fixture/store/antigravity/conversations/agy-main.pb",
+          "title": "Antigravity title"
+        },
+        {
+          "agent": "antigravity",
+          "archived": false,
+          "branch": null,
+          "cwd": "/fixture/project",
+          "first_ts": "2026-08-10T10:01:00Z",
+          "id": "agy-native",
+          "last_ts": "2026-08-10T10:02:00Z",
+          "parent_ref": null,
+          "ref": "antigravity:agy-native",
+          "source": "/fixture/store/antigravity/conversations/agy-native.db",
+          "title": "Native database title"
+        },
+        {
+          "agent": "devin",
+          "archived": false,
+          "branch": null,
+          "cwd": "/fixture/project",
+          "first_ts": "2026-08-10T10:10:00Z",
+          "id": "devin-main",
+          "last_ts": "2026-08-10T10:15:00Z",
+          "parent_ref": null,
+          "ref": "devin:devin-main",
+          "source": "/fixture/store/devin/cli/sessions.db#session=devin-main",
+          "title": "Devin title"
+        },
+        {
+          "agent": "devin",
+          "archived": false,
+          "branch": null,
+          "cwd": "/fixture/project",
+          "first_ts": "2026-08-10T10:13:00Z",
+          "id": "devin-main/helper",
+          "last_ts": "2026-08-10T10:14:00Z",
+          "parent_ref": "devin:devin-main",
+          "ref": "devin:devin-main/helper",
+          "source": "/fixture/store/devin/cli/sessions.db#session=devin-main/helper",
+          "title": "dbcase devin task"
+        },
+        {
+          "agent": "opencode",
+          "archived": false,
+          "branch": null,
+          "cwd": "/fixture/project",
+          "first_ts": "2026-08-10T10:16:00Z",
+          "id": "opencode-child",
+          "last_ts": "2026-08-10T10:17:00Z",
+          "parent_ref": "opencode:opencode-main",
+          "ref": "opencode:opencode-child",
+          "source": "/fixture/store/data/opencode/opencode.db#session=opencode-child",
+          "title": "Child title"
+        },
+        {
+          "agent": "opencode",
+          "archived": false,
+          "branch": null,
+          "cwd": "/fixture/project",
+          "first_ts": "2026-08-10T10:15:00Z",
+          "id": "opencode-main",
+          "last_ts": "2026-08-10T10:20:00Z",
+          "parent_ref": null,
+          "ref": "opencode:opencode-main",
+          "source": "/fixture/store/data/opencode/opencode.db#session=opencode-main",
+          "title": "OpenCode title"
+        }
+      ]
+    },
+    "diagnostics": [],
+    "incomplete": false,
+    "version": 1
+  },
+  "timeline": {
+    "data": {
+      "daily_active_minutes": {
+        "2026-08-10": 1.0
+      },
+      "sessions": [
+        {
+          "active_minutes": 0.0,
+          "agent": "antigravity",
+          "archived": false,
+          "branch": null,
+          "cwd": "/fixture/project",
+          "end": "2026-08-10T10:00:00Z",
+          "first_ts": "2026-08-10T10:00:00Z",
+          "id": "agy-main",
+          "last_ts": "2026-08-10T10:00:00Z",
+          "parent_ref": null,
+          "ref": "antigravity:agy-main",
+          "source": "/fixture/store/antigravity/conversations/agy-main.pb",
+          "spans": [
+            {
+              "end": "2026-08-10T10:00:00Z",
+              "minutes": 0.0,
+              "prompts": 1,
+              "start": "2026-08-10T10:00:00Z"
+            }
+          ],
+          "start": "2026-08-10T10:00:00Z",
+          "title": "Antigravity title"
+        },
+        {
+          "active_minutes": 1.0,
+          "agent": "antigravity",
+          "archived": false,
+          "branch": null,
+          "cwd": "/fixture/project",
+          "end": "2026-08-10T10:02:00Z",
+          "first_ts": "2026-08-10T10:01:00Z",
+          "id": "agy-native",
+          "last_ts": "2026-08-10T10:02:00Z",
+          "parent_ref": null,
+          "ref": "antigravity:agy-native",
+          "source": "/fixture/store/antigravity/conversations/agy-native.db",
+          "spans": [
+            {
+              "end": "2026-08-10T10:02:00Z",
+              "minutes": 1.0,
+              "prompts": 1,
+              "start": "2026-08-10T10:01:00Z"
+            }
+          ],
+          "start": "2026-08-10T10:01:00Z",
+          "title": "Native database title"
+        },
+        {
+          "active_minutes": 0.0,
+          "agent": "devin",
+          "archived": false,
+          "branch": null,
+          "cwd": "/fixture/project",
+          "end": "2026-08-10T10:11:00Z",
+          "first_ts": "2026-08-10T10:10:00Z",
+          "id": "devin-main",
+          "last_ts": "2026-08-10T10:15:00Z",
+          "parent_ref": null,
+          "ref": "devin:devin-main",
+          "source": "/fixture/store/devin/cli/sessions.db#session=devin-main",
+          "spans": [
+            {
+              "end": "2026-08-10T10:11:00Z",
+              "minutes": 0.0,
+              "prompts": 1,
+              "start": "2026-08-10T10:11:00Z"
+            }
+          ],
+          "start": "2026-08-10T10:11:00Z",
+          "title": "Devin title"
+        },
+        {
+          "active_minutes": 0.0,
+          "agent": "opencode",
+          "archived": false,
+          "branch": null,
+          "cwd": "/fixture/project",
+          "end": "2026-08-10T10:15:01Z",
+          "first_ts": "2026-08-10T10:15:00Z",
+          "id": "opencode-main",
+          "last_ts": "2026-08-10T10:20:00Z",
+          "parent_ref": null,
+          "ref": "opencode:opencode-main",
+          "source": "/fixture/store/data/opencode/opencode.db#session=opencode-main",
+          "spans": [
+            {
+              "end": "2026-08-10T10:15:01Z",
+              "minutes": 0.0,
+              "prompts": 1,
+              "start": "2026-08-10T10:15:01Z"
+            }
+          ],
+          "start": "2026-08-10T10:15:01Z",
+          "title": "OpenCode title"
+        }
+      ]
+    },
+    "diagnostics": [],
+    "incomplete": false,
+    "version": 1
+  }
+}

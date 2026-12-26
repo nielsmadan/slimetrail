@@ -132,19 +132,20 @@ fn inventory_search_and_timeline() {
     );
 }
 
+fn session_output(fixture: &Fixture, session: &str) -> Value {
+    json!({
+        "read": fixture.run(&["read", session, "--mode", "full"], 0),
+        "entries": fixture.run(&["entries", session], 0),
+        "tail": fixture.run(&["tail", session, "--entries", "2"], 0),
+    })
+}
+
 #[test]
 fn read_entries_and_tail() {
     let fixture = Fixture::new();
     for session in SESSIONS {
         let name = session.replace(':', "-");
-        golden(
-            &name,
-            json!({
-                "read": fixture.run(&["read", session, "--mode", "full"], 0),
-                "entries": fixture.run(&["entries", session], 0),
-                "tail": fixture.run(&["tail", session, "--entries", "2"], 0),
-            }),
-        );
+        golden(&name, session_output(&fixture, session));
     }
 }
 
@@ -217,6 +218,94 @@ fn excluded_session_disappears_from_an_existing_index() {
             "search": fixture.run(&[search.as_slice(), &list].concat(), 0),
             "timeline": fixture.run(&[TIMELINE, &list].concat(), 0),
             "read": fixture.run(&[&["read", "claude:held"][..], &list].concat(), 2),
+        }),
+    );
+}
+
+#[test]
+fn native_database_conversation_and_shared_database_children() {
+    let fixture = Fixture::new();
+    corpus::add_native_database_sessions(fixture.root());
+    let agents = ["--agent", "antigravity,devin,opencode"];
+    golden(
+        "database-sessions",
+        json!({
+            "index": fixture.run(&[&["index"][..], &agents].concat(), 0),
+            "sessions": fixture.run(&[&["sessions"][..], &agents].concat(), 0),
+            "search": fixture.run(&[&["search", "dbcase", "--with-locations"][..], &agents].concat(), 0),
+            "timeline": fixture.run(&[TIMELINE, &agents].concat(), 0),
+        }),
+    );
+    for (name, session) in [
+        ("antigravity-agy-native", "antigravity:agy-native"),
+        ("devin-helper", "devin:devin-main/helper"),
+        ("opencode-child", "opencode:opencode-child"),
+    ] {
+        golden(name, session_output(&fixture, session));
+    }
+}
+
+#[test]
+fn exclusion_applies_to_sessions_inside_shared_databases() {
+    let fixture = Fixture::new();
+    corpus::add_native_database_sessions(fixture.root());
+    let agents = ["--agent", "devin,opencode"];
+    fixture.run(&[&["index"][..], &agents].concat(), 0);
+    let search = &["search", "-e", "dbcase", "-e", "needle"];
+    let before = fixture.run(&[search.as_slice(), &agents].concat(), 0);
+    let excluded = json!({
+        "version": 1,
+        "sessions": ["devin:devin-main/helper", "opencode:opencode-child"],
+        "paths": []
+    });
+    corpus::write(fixture.root(), "excluded.json", excluded.to_string());
+    let path = fixture.root().join("excluded.json");
+    let list = ["--exclude-file", path.to_str().unwrap()];
+    golden(
+        "database-excluded",
+        json!({
+            "before_search": before,
+            "index": fixture.run(&[&["index"][..], &agents, &list].concat(), 0),
+            "sessions": fixture.run(&[&["sessions"][..], &agents, &list].concat(), 0),
+            "search": fixture.run(&[search.as_slice(), &agents, &list].concat(), 0),
+            "read_devin": fixture.run(&[&["read", "devin:devin-main/helper"][..], &list].concat(), 2),
+            "read_opencode": fixture.run(&[&["read", "opencode:opencode-child"][..], &list].concat(), 2),
+        }),
+    );
+}
+
+#[test]
+fn archive_only_transcript_and_live_duplicate() {
+    let fixture = Fixture::new();
+    corpus::add_archive(fixture.root());
+    let selection = [
+        "--session",
+        "claude:claude-archived,claude:claude-canonical",
+    ];
+    golden(
+        "archive",
+        json!({
+            "sessions": fixture.run(&[&["sessions"][..], &selection].concat(), 0),
+            "search": fixture.run(&[&["search", "-e", "archivecase", "-e", "Please find the needle"][..], &selection].concat(), 0),
+            "archived": session_output(&fixture, "claude:claude-archived"),
+            "duplicate_resolution": fixture.run(&["entries", "claude:claude-canonical"], 0),
+        }),
+    );
+}
+
+#[test]
+fn derived_titles_and_prompts_from_wrapper_first_records() {
+    let fixture = Fixture::new();
+    corpus::add_wrapper_first_sessions(fixture.root());
+    let selection = ["--session", "claude:reminder-first,codex:environment-first"];
+    golden(
+        "wrapper-first",
+        json!({
+            "sessions": fixture.run(&[&["sessions"][..], &selection].concat(), 0),
+            "search": fixture.run(&[&["search", "wrappercase", "--with-locations"][..], &selection].concat(), 0),
+            "timeline": fixture.run(&[TIMELINE, &selection].concat(), 0),
+            "claude": session_output(&fixture, "claude:reminder-first"),
+            "codex": session_output(&fixture, "codex:environment-first"),
         }),
     );
 }

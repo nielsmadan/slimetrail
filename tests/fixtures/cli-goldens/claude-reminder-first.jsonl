@@ -1,0 +1,2 @@
+{"type":"user","sessionId":"reminder-first","uuid":"reminder-first","cwd":"/fixture/project","timestamp":"2026-08-10T10:25:00Z","message":{"content":"<system-reminder>wrappercase synthetic instructions</system-reminder>"}}
+{"type":"user","sessionId":"reminder-first","uuid":"reminder-real","cwd":"/fixture/project","timestamp":"2026-08-10T10:26:00Z","message":{"content":"wrappercase real Claude prompt"}}
