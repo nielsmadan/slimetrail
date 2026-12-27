@@ -44,6 +44,9 @@ class PreparationTests(unittest.TestCase):
             (helper / "Cargo.toml").write_text(
                 '[package]\nname = "helper"\nversion = "2.3.4"\nedition = "2024"\n'
             )
+            toolchain = Path(__file__).resolve().parent.parent / "rust-toolchain.toml"
+            if toolchain.is_file():
+                (root / "rust-toolchain.toml").write_text(toolchain.read_text())
             subprocess.run(
                 ["cargo", "metadata", "--offline", "--format-version", "1"],
                 cwd=root,
