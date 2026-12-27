@@ -5,6 +5,7 @@
 - [Refreshes before answering](#refreshes-before-answering)
 - [Build the index explicitly](#build-the-index-explicitly)
 - [Choose search coverage](#choose-search-coverage)
+- [Additional session folders](#additional-session-folders)
 - [Several slimetrail processes](#several-slimetrail-processes)
 - [Upgrades and disk space](#upgrades-and-disk-space)
 
@@ -98,16 +99,17 @@ coverage = "full"
 Both coverages keep all text readable with `read` and `entries`. On large histories, compact builds
 run several times faster and produce much smaller indexes; see [performance](../performance.md).
 
-The file accepts only `coverage` and [`exclude_file`](excluding.md). Any other key, another value or
-invalid TOML is a fatal error (exit 2) that names the file. So is a file that `SLIMETRAIL_CONFIG`
-names but that does not exist, or a `config.toml` that is a symlink to nothing: it might have named
-an exclusion list. Without a `config.toml` in the default place, the defaults apply.
+The file accepts only `coverage`, [`exclude_file`](excluding.md) and
+[`[stores]`](#additional-session-folders). Any other key, another value or invalid TOML is a fatal
+error (exit 2) that names the file. So is a file that `SLIMETRAIL_CONFIG` names but that does not
+exist, or a `config.toml` that is a symlink to nothing: it might have named an exclusion list.
+Without a `config.toml` in the default place, the defaults apply.
 
 `slimetrail index --coverage full` (or `compact`) saves the setting, writing through a symlinked
-config to its target. It keeps `exclude_file` and drops comments. It replaces an invalid value of
-`coverage`, but only in a file that is valid TOML and has no other key. Any other invalid file might
-name an exclusion list, so it leaves the file alone and exits 2. It then rebuilds the
-searchable text from what is already indexed, without rereading transcripts, and refreshes the
+config to its target. It keeps `exclude_file` and `[stores]`, and drops comments. It replaces an
+invalid value of `coverage`, but only in a file that is valid TOML and has no other key. Any other
+invalid file might name an exclusion list, so it leaves the file alone and exits 2. It then rebuilds
+the searchable text from what is already indexed, without rereading transcripts, and refreshes the
 selected stores.
 
 Coverage applies to the whole index and changes only through `slimetrail index`. Other commands keep
@@ -115,6 +117,62 @@ using the index's coverage and add a `coverage_mismatch` note when the config as
 one. If a coverage rebuild is interrupted, `sessions` and `timeline` report
 `coverage_rebuild_pending` and exit 1, and search scans the stores directly, until the next
 `slimetrail index` restarts the rebuild.
+
+## Additional session folders
+
+To read sessions from more than one home or config directory in a single command, list the folders
+under `[stores]` in `config.toml`:
+
+```toml
+[stores]
+claude = ["/path/to/first/.claude", "/path/to/second/.claude"]
+codex = [
+  "/path/to/first/.codex",
+  { path = "/path/to/second/.codex", title_index = false },
+]
+pi = ["/path/to/first/.pi/agent", "/path/to/second/.pi/agent"]
+antigravity = ["/path/to/first/.gemini/antigravity-cli", "/path/to/second/.gemini/antigravity-cli"]
+archive = ["/path/to/ringleader/archive"]
+```
+
+Every path must be absolute. Each key accepts an array of the same store directories that the agent
+uses by default; slimetrail resolves only the session subdirectories or databases it already reads
+inside each folder and never walks a whole harness home:
+
+| Key | Directory to pass | Reads inside it |
+| --- | --- | --- |
+| `antigravity` | Antigravity data directory (for example `~/.gemini/antigravity-cli`) | `conversations`, `brain`, `annotations`, `conversation_summaries.db` |
+| `claude` | Claude config directory (for example `~/.claude`) | `projects` |
+| `codex` | Codex home (for example `~/.codex`), or `{ path = "…", title_index = false }` | `sessions`, `archived_sessions`, and `session_index.jsonl` unless `title_index = false` |
+| `cursor` | Cursor directory (for example `~/.cursor`) | `projects` and `chats` |
+| `devin` | Devin data directory (for example `~/.local/share/devin`) | `cli/sessions.db` |
+| `droid` | Droid `.factory` directory (for example `~/.factory`) | `sessions` |
+| `opencode` | OpenCode data directory (for example `~/.local/share/opencode`) | `opencode.db` and legacy `storage` |
+| `pi` | Pi agent directory (for example `~/.pi/agent`) | `sessions` |
+| `archive` | Ringleader archive directory | Archived transcripts for archive-capable agents |
+
+Configured folders are merged with the folders resolved from `HOME` and the environment into one
+set for `search`, `sessions`, `timeline`, `read`, `entries`, `tail`, `index` and `forget`:
+
+- **Deduplication and conflicts.** A folder named twice, reached through a symlink, or matching the
+  environment default is read once. If two live stores hold the same session ID, slimetrail reports
+  `duplicate_identity` with `incomplete: true` and exit 1 instead of crashing or silently dropping
+  one. A live session wins over an archived copy; duplicate archived copies keep the newest copy
+  (breaking ties by path).
+- **Missing folders.** A folder named in `[stores]` that does not exist or cannot be read is
+  reported with `source_unavailable` and exit 1. An absent `HOME` or environment default is omitted
+  when `[stores]` configures that agent (and an absent default ringleader archive is omitted
+  whenever `[stores]` is set), so two callers with different `HOME` or environment variables see the
+  same sessions and share the same index namespace for those agents when the config lists every
+  folder.
+- **Codex title index.** Set `{ path = "…", title_index = false }` on a Codex entry to read its
+  `sessions` and `archived_sessions` without opening its `session_index.jsonl`. The folder is still
+  protected against `--index-dir` overlap.
+- **No rebuild when unset.** Without `[stores]`, nothing changes and an existing index is not
+  rebuilt. Configuring `[stores]` for one agent leaves unconfigured agents in their existing
+  namespace.
+- **Exclusions and overlap.** The [exclusion list](excluding.md) and `forget` apply to every
+  configured folder, and `--index-dir` refuses to overlap any of them.
 
 ## Several slimetrail processes
 
@@ -138,5 +196,7 @@ open with exclusive access removes older index files, including v8 and v9. Clear
 
 The index holds the original entry text plus search postings. On one large history it was 0.09–1.45
 × the size of each agent's sessions in compact coverage and 0.09–3.15 × in full; check free space
-before indexing large stores. Each distinct set of store roots, for example after changing
-`CODEX_HOME`, gets its own namespace in the index; old namespaces stay until the index is deleted.
+before indexing large stores. Without `[stores]`, each distinct set of store roots, for example
+after changing `CODEX_HOME`, gets its own namespace in the index. When `[stores]` configures an
+agent, that agent gets a per-agent namespace from its resolved folders so callers with different
+`HOME` or environment variables can share it. Old namespaces stay until the index is deleted.

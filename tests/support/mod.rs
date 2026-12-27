@@ -86,7 +86,10 @@ pub(crate) fn search_options(query: &str, filter: Filter) -> SearchOptions {
 }
 
 pub(crate) fn antigravity_summary(ctx: &Context) -> Connection {
-    let root = &ctx.roots.antigravity_data;
+    antigravity_summary_at(&ctx.roots.antigravity_data)
+}
+
+pub(crate) fn antigravity_summary_at(root: &Path) -> Connection {
     fs::create_dir_all(root.join("conversations")).unwrap();
     let store = Connection::open(root.join("conversation_summaries.db")).unwrap();
     store
@@ -96,7 +99,10 @@ pub(crate) fn antigravity_summary(ctx: &Context) -> Connection {
 }
 
 pub(crate) fn antigravity_legacy(ctx: &Context, store: &Connection, id: &str, text: &str) {
-    let root = &ctx.roots.antigravity_data;
+    antigravity_legacy_at(&ctx.roots.antigravity_data, store, id, text);
+}
+
+pub(crate) fn antigravity_legacy_at(root: &Path, store: &Connection, id: &str, text: &str) {
     fs::write(
         root.join("conversations").join(format!("{id}.pb")),
         "synthetic legacy data",

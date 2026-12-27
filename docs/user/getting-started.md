@@ -92,5 +92,8 @@ The optional [ringleader](https://github.com/nielsmadan/ringleader) archive can 
 folder. Recognized Antigravity, Claude, Codex, Cursor, Droid and Pi transcripts appear under their
 own agent with `archived: true`. For duplicate refs, the live transcript wins.
 
+To search and read several session homes at once, list additional folders under `[stores]` in
+`config.toml`; see [additional session folders](index.md#additional-session-folders).
+
 What slimetrail reads from each store, and what it leaves out, is in the [native session
 stores](../reference/overview.md) reference.

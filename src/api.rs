@@ -11,7 +11,7 @@ use crate::{
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::{ControlFlow, RangeInclusive},
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
 };
 
 #[doc(hidden)]
@@ -339,7 +339,7 @@ pub(crate) fn accepts(ctx: &Context, filter: &Filter, session: &Session) -> bool
     let Some(cwd) = session.cwd.as_ref().filter(|s| !s.as_os_str().is_empty()) else {
         return filter.scope == Scope::All && app.is_none();
     };
-    let actual = normalized(cwd, &ctx.cwd);
+    let actual = crate::paths::normalized(cwd, &ctx.cwd);
     if let Some(app) = app {
         return actual
             .to_string_lossy()
@@ -360,26 +360,7 @@ fn effective_app(filter: &Filter) -> Option<&str> {
 }
 
 fn scope_target(ctx: &Context, filter: &Filter) -> PathBuf {
-    normalized(&filter.cwd, &ctx.cwd)
-}
-
-fn normalized(path: &Path, base: &Path) -> PathBuf {
-    let absolute = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        base.join(path)
-    };
-    let mut output = PathBuf::new();
-    for component in absolute.components() {
-        match component {
-            Component::ParentDir => {
-                output.pop();
-            }
-            Component::CurDir => {}
-            component => output.push(component),
-        }
-    }
-    output
+    crate::paths::normalized(&filter.cwd, &ctx.cwd)
 }
 
 #[cfg(test)]

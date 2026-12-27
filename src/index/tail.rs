@@ -4,8 +4,7 @@ use super::{
 };
 use crate::{
     Context, Diagnostic, Entry, Envelope, Error, RawSession, RefreshOptions, Result, SessionKey,
-    TailOptions, TailResult, exclude,
-    sources::{Source, source_for, source_for_in},
+    TailOptions, TailResult, exclude, sources::Source,
 };
 use std::collections::VecDeque;
 
@@ -14,35 +13,43 @@ pub(crate) fn tail(
     key: &SessionKey,
     options: &TailOptions,
 ) -> Result<Envelope<TailResult>> {
-    scrub::ensure_existing(ctx, RefreshOptions::QUERY.wait)?;
+    let resolved = crate::roots::ResolvedStores::resolve(ctx)?;
+    scrub::ensure_existing(ctx, &resolved, RefreshOptions::QUERY.wait)?;
     crate::exclude::check(&ctx.exclusions, key)?;
-    let staging = matches!(
+    let needs_db_staging = matches!(
         key.agent,
         crate::Agent::Antigravity
             | crate::Agent::Cursor
             | crate::Agent::Devin
             | crate::Agent::Opencode
-    )
-    .then(|| snapshot_staging(ctx))
-    .transpose()?;
-    let discovery = ctx.discovery();
-    let reader = staging
-        .as_ref()
-        .map_or_else(
-            || source_for(&discovery, key.agent),
-            |staging| source_for_in(&discovery, key.agent, &staging.path),
-        )
-        .ok_or_else(|| Error::InvalidArgument("unknown session agent".into()))?;
-    read(reader.as_ref(), ctx, key, options)
+    );
+    let staging = (needs_db_staging || resolved.needs_staging(key.agent))
+        .then(|| snapshot_staging(ctx, &resolved, needs_db_staging))
+        .transpose()?;
+    let reader = super::multi::source(
+        ctx,
+        &resolved,
+        key.agent,
+        staging.as_ref().map(|staging| staging.path.as_path()),
+    )?;
+    let matcher_roots = resolved.matcher_roots(ctx);
+    read(reader.as_ref(), ctx, &matcher_roots, key, options)
 }
 
-fn snapshot_staging(ctx: &Context) -> Result<lock::Staging> {
+fn snapshot_staging(
+    ctx: &Context,
+    resolved: &crate::roots::ResolvedStores,
+    needs_db_staging: bool,
+) -> Result<lock::Staging> {
     let root = ctx.scratch_dir.as_ref().ok_or_else(|| {
-        Error::InvalidArgument(
-            "a scratch directory is needed to read sessions stored in a database".into(),
-        )
+        let message = if needs_db_staging {
+            "a scratch directory is needed to read sessions stored in a database"
+        } else {
+            "a scratch directory is needed to stage overflow archive readers"
+        };
+        Error::InvalidArgument(message.into())
     })?;
-    let root = lock::validate_destination(ctx, root, "scratch")?;
+    let root = lock::validate_destination(ctx, resolved, root, "scratch")?;
     let staging = lock::Staging::create(&root)?;
     lock::sweep(&root, &staging.path)?;
     Ok(staging)
@@ -51,17 +58,26 @@ fn snapshot_staging(ctx: &Context) -> Result<lock::Staging> {
 fn read(
     reader: &dyn Source,
     ctx: &Context,
+    matcher_roots: &[crate::Roots],
     key: &SessionKey,
     options: &TailOptions,
 ) -> Result<Envelope<TailResult>> {
-    let first = select(super::inventory(reader, ctx, None, Some(key)), key, None);
+    let first = select(
+        super::inventory(reader, ctx, matcher_roots, None, Some(key)),
+        key,
+        None,
+    );
     let Some(raw) = first.raw else {
         return none(first.diagnostics, first.excluded);
     };
     if let Some(read) = last_entries(reader, &raw, options) {
         return Ok(finish(read, first.diagnostics));
     }
-    let retry = select(super::inventory(reader, ctx, None, Some(key)), key, None);
+    let retry = select(
+        super::inventory(reader, ctx, matcher_roots, None, Some(key)),
+        key,
+        None,
+    );
     let mut diagnostics = retry.diagnostics;
     let source = match retry.raw {
         Some(raw) => match last_entries(reader, &raw, options) {
@@ -134,7 +150,7 @@ mod tests {
     use super::*;
     use crate::{
         Agent, Kind,
-        sources::{Discovery, ParsedSession},
+        sources::{Discovery, ParsedSession, source_for},
         testing::context,
     };
     use std::{collections::BTreeSet, fs, path::Path, sync::Mutex};
@@ -264,12 +280,21 @@ mod tests {
         assert_eq!(texts(&result.data.unwrap()), ["third"]);
     }
 
+    fn read_default(
+        reader: &dyn Source,
+        ctx: &Context,
+        key: &SessionKey,
+        options: &TailOptions,
+    ) -> Result<Envelope<TailResult>> {
+        read(reader, ctx, &[ctx.reader_roots()], key, options)
+    }
+
     #[test]
     fn one_inconsistent_parse_is_retried() {
         let dir = tempfile::tempdir().unwrap();
         let (ctx, key) = fixture(dir.path());
         let reader = faulty(&ctx, Fault::WrongKey, 1);
-        let result = read(&reader, &ctx, &key, &options(10)).unwrap();
+        let result = read_default(&reader, &ctx, &key, &options(10)).unwrap();
         assert!(!result.incomplete);
         assert_eq!(
             texts(result.data.as_ref().unwrap()),
@@ -282,7 +307,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (ctx, key) = fixture(dir.path());
         let reader = faulty(&ctx, Fault::Replace, 2);
-        let result = read(&reader, &ctx, &key, &options(2)).unwrap();
+        let result = read_default(&reader, &ctx, &key, &options(2)).unwrap();
         assert!(result.incomplete);
         assert_eq!(result.diagnostics[0].code, "source_unavailable");
     }
@@ -292,7 +317,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (ctx, key) = fixture(dir.path());
         let reader = faulty(&ctx, Fault::Vanish, 1);
-        let result = read(&reader, &ctx, &key, &options(2)).unwrap();
+        let result = read_default(&reader, &ctx, &key, &options(2)).unwrap();
         assert!(result.incomplete);
         assert_eq!(result.data, None);
         assert_eq!(result.diagnostics[0].code, "source_unavailable");
@@ -303,7 +328,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (ctx, key) = fixture(dir.path());
         let reader = faulty(&ctx, Fault::WrongKey, 2);
-        let result = read(&reader, &ctx, &key, &options(2)).unwrap();
+        let result = read_default(&reader, &ctx, &key, &options(2)).unwrap();
         assert!(result.incomplete);
         assert_eq!(result.data, None);
         assert_eq!(result.diagnostics[0].code, "source_unavailable");
@@ -324,7 +349,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (ctx, key) = fixture(dir.path());
         let reader = faulty(&ctx, Fault::Gap, 2);
-        let result = read(&reader, &ctx, &key, &options(2)).unwrap();
+        let result = read_default(&reader, &ctx, &key, &options(2)).unwrap();
         assert_eq!(result.diagnostics[0].code, "source_unavailable");
     }
 
@@ -333,7 +358,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (ctx, key) = fixture(dir.path());
         let reader = faulty(&ctx, Fault::Partial, 1);
-        let result = read(&reader, &ctx, &key, &options(1)).unwrap();
+        let result = read_default(&reader, &ctx, &key, &options(1)).unwrap();
         assert!(result.incomplete);
         assert_eq!(result.diagnostics[0].code, "partial_source");
         assert_eq!(texts(result.data.as_ref().unwrap()), ["third"]);

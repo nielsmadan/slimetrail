@@ -128,7 +128,9 @@ slimetrail index
 The default `compact` coverage skips reasoning and searches the last 2 KB of each tool result.
 Set `coverage = "full"` in `~/.config/slimetrail/config.toml` or run
 `slimetrail index --coverage full` to include reasoning and whole tool results. Both modes keep
-all entries readable. See [the index and configuration](docs/user/index.md).
+all entries readable. You can also list additional session folders under `[stores]` in
+`config.toml` to search and read several agent homes together. See [the index and
+configuration](docs/user/index.md).
 
 ## Keep sessions out
 

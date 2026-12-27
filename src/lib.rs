@@ -7,6 +7,7 @@ mod model;
 mod paths;
 pub mod roots;
 
+pub use config::{CodexStore, Stores};
 pub use error::{Error, Result};
 pub use exclude::Exclusions;
 pub use model::*;

@@ -124,8 +124,7 @@ fn check_namespace(connection: &Connection, namespace: &str, roots: &str) -> Res
 
 pub(super) fn open(
     directory: &Path,
-    namespace: &str,
-    roots: &str,
+    namespaces: &lock::Namespaces,
     coverage: Coverage,
 ) -> Result<Connection> {
     let path = directory.join(DATABASE);
@@ -156,12 +155,17 @@ pub(super) fn open(
             return Err(version_mismatch());
         }
     }
-    transaction.execute("INSERT INTO meta(namespace,version,roots) VALUES(?1,?2,?3) ON CONFLICT(namespace) DO NOTHING", (namespace,VERSION,roots))?;
+    for (namespace, roots) in namespaces.metas() {
+        transaction.execute(
+            "INSERT INTO meta(namespace,version,roots) VALUES(?1,?2,?3) ON CONFLICT(namespace) DO NOTHING",
+            (namespace, VERSION, roots),
+        )?;
+        check_namespace(&transaction, namespace, roots)?;
+    }
     transaction.execute(
         "INSERT INTO settings(id,refresh_seq,coverage) VALUES(1,0,?1) ON CONFLICT(id) DO NOTHING",
         [coverage.as_str()],
     )?;
-    check_namespace(&transaction, namespace, roots)?;
     transaction.commit()?;
     Ok(connection)
 }
@@ -176,12 +180,14 @@ fn unbuilt() -> Result<Connection> {
     Ok(connection)
 }
 
-pub(super) fn read(directory: &Path, namespace: &str, roots: &str) -> Result<Connection> {
+pub(super) fn read(directory: &Path, namespaces: &lock::Namespaces) -> Result<Connection> {
     preflight(directory)?;
     let Some(connection) = existing(directory)? else {
         return unbuilt();
     };
-    check_namespace(&connection, namespace, roots)?;
+    for (namespace, roots) in namespaces.metas() {
+        check_namespace(&connection, namespace, roots)?;
+    }
     Ok(connection)
 }
 

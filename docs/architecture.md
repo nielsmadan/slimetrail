@@ -22,9 +22,12 @@ projects the shared types onto that contract, including `automated` for entries.
 
 The CLI captures environment, current directory, clock and IANA time zone once. `src/roots.rs`
 passes Slimetrail's `ANTIGRAVITY_DATA_DIR` to Slugline as `ANTIGRAVITY_APP_DATA_DIR` and delegates
-root resolution. `Context::discovery` resolves relative roots against the working directory. It
-sets exclusions and indexing mode for every reader, including `tail`, so Antigravity reads
-reconcile whole conversations.
+default root resolution. When `config.toml` sets `[stores]`, `ResolvedStores` merges configured
+folders with the resolved defaults per agent, deduplicating by canonicalized identity and omitting
+absent `HOME`/environment defaults for configured agents (and an absent default archive) so callers
+with different environments resolve the same set. `Context::discovery` and `Context::discovery_for`
+resolve relative roots against the working directory and set exclusions and indexing mode for every
+reader, including `tail`, so Antigravity reads reconcile whole conversations.
 
 Refresh options include the mode (`RefreshMode::Query` or `Full`), writer-lock wait, build policy
 and an optional `Observer`. The CLI renders `RefreshEvent`s for waits, rebuilds and ingest progress.
@@ -90,9 +93,14 @@ whose `owner.lock` can be locked belongs to a dead process and is removed; one w
 is left alone. Different indexes have independent snapshot staging.
 
 Slimetrail supplies its private staging directory to `slugline::sources::registry_in` or
-`source_for_in`. `Source::inventory` returns the discovered sessions, diagnostics, advisories
-and exclusion matches. A `RawSession` carries a key, source path, dependencies, fingerprint and
-optional snapshot. Native header or row identity takes precedence over a filename guess.
+`source_for_in`. When `[stores]` is configured for an agent, `src/index/multi.rs` wraps one Slugline
+reader per resolved root (plus overflow archives and extra Codex `archived_sessions` roots) in a
+`MultiSource` that merges inventories, reports missing configured archives, enforces cross-store
+Antigravity archive lineage exclusions when exclusions are active across multiple Antigravity
+stores, and deduplicates archived copies while preserving live-vs-live duplicate identities.
+`Source::inventory` returns the discovered sessions, diagnostics, advisories and exclusion matches.
+A `RawSession` carries a key, source path, dependencies, fingerprint and optional snapshot. Native
+header or row identity takes precedence over a filename guess.
 
 Each `Entry` has a dense display index and a source-specific ID. A split record can produce several
 entries. The `--human-only` filter and timeline prompt counts use `role=user`, `kind=message` and
@@ -109,9 +117,12 @@ Its fingerprint includes local files and a digest of resolved metadata and diagn
 summary changes can leave a session reusable. History and cache failures can appear as advisories.
 Slimetrail reports them as incomplete and can still reconcile deletions from a complete inventory.
 
-The index hashes the serialized roots into a namespace. Available prefixes are canonicalized.
-Missing or inaccessible suffixes retain their lexical identity. Every source, session, entry and
-document belongs to one namespace, so identical IDs from different roots stay separate.
+Without `[stores]`, the index hashes the serialized `Roots` into one legacy namespace so existing
+indexes are not rebuilt. When `[stores]` configures an agent (or archives for an archive-capable
+agent), that agent hashes its sorted per-agent `AgentRoots` into its own namespace while
+unconfigured agents keep the legacy namespace. Available prefixes are canonicalized; missing or
+inaccessible suffixes retain their lexical identity. Every source, session, entry and document
+belongs to one namespace, so identical IDs from different root sets stay separate.
 
 Refresh covers the selected agents before cwd/date/kind filtering. It discovers all of them first
 and estimates each agent's pending work (see [build estimates](performance.md#build-estimates)); the
@@ -167,10 +178,11 @@ Callback failures such as index write errors propagate directly.
 
 `Context::exclusions` holds the [exclusion list](user/excluding.md) parsed by Slugline. Readers
 check paths and companion files before opening them and filter listed session payloads in shared
-databases. `IndexSession` also applies Slugline's `ExclusionMatcher` to discovered keys and
-dependencies. `Inventory.matches` reports omissions separately from coverage diagnostics.
-`src/exclude.rs` tracks which stores the run examined and which list entries matched. The API
-adds the informational `sessions_excluded` note after computing completeness.
+databases. `IndexSession` also applies `MultiMatcher` (combining Slugline's `ExclusionMatcher`
+across all resolved store roots) to discovered keys and dependencies. `Inventory.matches` reports
+omissions separately from coverage diagnostics. `src/exclude.rs` tracks which stores the run
+examined and which list entries matched. The API adds the informational `sessions_excluded` note
+after computing completeness.
 
 Each `sources.policy` value is the SHA-256 digest of the serialized effective list, including
 path aliases. A change to the list invalidates reuse and resume for sources indexed under another
@@ -181,11 +193,12 @@ against Slugline's list. A link to an unindexed parent still counts.
 
 `src/index/scrub.rs` clears the index before `IndexSession::open` takes its shared lock. `tail`
 checks an existing index. `slimetrail forget` forces a scrub for a nonempty list. Under an exclusive
-`lifecycle.lock`, the scrub checks each namespace using its stored roots. It removes matching
-sources and diagnostics, using `matching_path` for stored paths and `mentioned_in` for text such as
-a `#session=` locator. It merges FTS5 segments, checks a `VACUUM INTO` copy and removes the
-checkpointed WAL before replacing the file. Other index versions and leftover staging are removed.
-Queued background jobs inherit the exclusions. A worker rechecks the queue after opening the index.
+`lifecycle.lock`, the scrub checks each namespace using its stored roots (either legacy `Roots` or
+per-agent `AgentRoots`). It removes matching sources and diagnostics, using `matching_path` for
+stored paths and `mentioned_in` for text such as a `#session=` locator. It merges FTS5 segments,
+checks a `VACUUM INTO` copy and removes the checkpointed WAL before replacing the file. Other index
+versions and leftover staging are removed. Queued background jobs inherit both exclusions and
+configured `[stores]`. A worker rechecks the queue after opening the index.
 
 `exclusions.json` records the cleared list and the index's current `refresh_seq`. A later open
 whose list the record covers checks for matching rows. A writer advances the sequence and drops
