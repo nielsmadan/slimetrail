@@ -130,6 +130,15 @@ Every other command does the same before it answers, if the index has not been c
 sessions yet. It waits up to 5 s for other processes, then fails with exit 2. `tail` does so only
 when an index exists.
 
+**The exception is a file that moved to a listed path after it was indexed, when its session ID
+is not listed.** The index still has its text under the old path, which the list does not match, so
+`forget`, `read`, `entries` and `tail` leave it there. It goes when `index`, `search`, `sessions`
+or `timeline` next updates that agent after reading its whole store; `search` does this in the
+background, after it answers. Until then results can still include the text, for example while part
+of the store cannot be read, or when `sessions` or `timeline`
+[skip that agent](index.md#refreshes-before-answering). To remove it at once, list the ID too and
+run `slimetrail forget`.
+
 Allow about as much free space as the index uses. `forget` rewrites the index every time. Other
 commands do so once after entries are added to the list, and then only check the index. They rewrite
 it again when an indexed session is gone or moved, or a run without the list has indexed a listed
