@@ -1,7 +1,7 @@
 use super::{
     IndexSession,
     coverage::{parse_searchable, searchable_name, searchable_start, stored_split},
-    schema,
+    schema, scrub,
 };
 use crate::{
     Agent, CachedSource, Coverage, Diagnostic, DiscoveryCache, Entry, EntryFilter, Error, Kind,
@@ -842,12 +842,12 @@ impl IndexSession {
                 "index must be refreshed by this index session before querying".into(),
             ));
         }
+        let matcher = self.matcher()?;
         let sql = format!(
-            "SELECT x.metadata,s.dependencies FROM sessions x {VISIBLE} ORDER BY x.agent,x.id"
+            "SELECT x.metadata,s.dependencies,s.policy FROM sessions x {VISIBLE} ORDER BY x.agent,x.id"
         );
         let mut statement = self.connection.prepare(&sql)?;
         let mut rows = statement.query([&self.namespace])?;
-        let matcher = self.matcher();
         while let Some(row) = rows.next()? {
             let session: Session = decode(&row.get::<_, String>(0)?)?;
             if self.readable(session.key.agent)
@@ -860,7 +860,7 @@ impl IndexSession {
     }
 
     pub fn session(&self, key: &SessionKey) -> Result<Option<Session>> {
-        self.session_with(key, self.matcher().as_ref())
+        self.session_with(key, self.matcher()?.as_ref())
     }
 
     fn session_with(
@@ -870,7 +870,7 @@ impl IndexSession {
     ) -> Result<Option<Session>> {
         self.ready(key.agent)?;
         let sql = format!(
-            "SELECT x.metadata,s.dependencies FROM sessions x {VISIBLE} AND x.agent=?2 AND x.id=?3"
+            "SELECT x.metadata,s.dependencies,s.policy FROM sessions x {VISIBLE} AND x.agent=?2 AND x.id=?3"
         );
         let mut statement = self.connection.prepare(&sql)?;
         let mut rows = statement.query((&self.namespace, key.agent.to_string(), &key.id))?;
@@ -883,9 +883,28 @@ impl IndexSession {
         decode(&row.get::<_, String>(0)?).map(Some)
     }
 
-    pub(crate) fn matcher(&self) -> Option<slugline::ExclusionMatcher<'_>> {
+    pub(crate) fn matcher(&self) -> Result<Option<slugline::ExclusionMatcher<'_>>> {
         let ctx = &self.context;
-        (!ctx.exclusions.is_empty()).then(|| ctx.exclusions.matcher(&ctx.roots, &ctx.cwd))
+        if ctx.exclusions.is_empty() {
+            return Ok(None);
+        }
+        self.pin()?;
+        Ok(Some(ctx.exclusions.matcher(&ctx.roots, &ctx.cwd)))
+    }
+
+    fn matching_ancestor(&self, key: &SessionKey) -> Result<crate::Exclusions> {
+        let mut cached = self.descendants.borrow_mut();
+        if let Some(descendants) = cached.as_ref() {
+            return descendants.matching(&self.namespace, key);
+        }
+        let descendants = scrub::Descendants::load(
+            &self.connection,
+            Some(&self.namespace),
+            &self.context.exclusions,
+        )?;
+        let matching = descendants.matching(&self.namespace, key)?;
+        *cached = Some(descendants);
+        Ok(matching)
     }
 
     /// Covers rows another process added without this session's exclusions.
@@ -899,11 +918,22 @@ impl IndexSession {
             return Ok(false);
         };
         let dependencies: Vec<PathBuf> = decode(&row.get::<_, String>(1)?)?;
-        let matching = matcher.matching(key, &dependencies);
+        let mut matching = matcher.matching(key, &dependencies);
+        let ancestry = self.checks_ancestry(key.agent);
+        if ancestry {
+            matching = matching.union(self.matching_ancestor(key)?);
+        }
         let withheld = !matching.is_empty();
         self.matches.borrow_mut().add_entries(&matching);
         self.note_excluded(withheld);
-        Ok(withheld)
+        if withheld || !ancestry {
+            return Ok(withheld);
+        }
+        Ok(row.get::<_, String>(2)? != self.policy
+            || self
+                .deferred_antigravity
+                .as_ref()
+                .is_some_and(|seen| !seen.contains(&key.id)))
     }
 
     fn unreadable(

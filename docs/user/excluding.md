@@ -71,8 +71,9 @@ examined. Check the ID's case, the exact path and whether the session still exis
 
 - **Session refs.** The ID matches literally and case-sensitively anywhere in a file or folder
   name below any store directory or archive. This includes archived copies and Claude subagent
-  folders. The agent prefix scopes exact session and database matches. Listing a Devin parent
-  covers its children. Listing one child leaves the main chain and visible siblings available.
+  folders. The agent prefix scopes exact session and database matches. Listing an Antigravity
+  parent covers its descendants. Listing a Devin parent covers its children. Listing one Devin
+  child leaves the main chain and visible siblings available.
 - **Paths.** A path covers itself and its descendants. A listed symlink covers its own path and
   the target it had when the list was loaded. Either Codex rollout path covers both `.jsonl`
   and `.jsonl.zst`.
@@ -99,7 +100,9 @@ slimetrail forget --exclude-file held.json
 
 `forget` deletes the listed sessions from the index for every agent and every set of store roots,
 without opening a transcript or an agent's database. It takes its sessions from the list alone.
-It rejects `--session` and ignores `--agent`, `--scope` and the other filters.
+It rejects `--session` and ignores `--agent`, `--scope` and the other filters. For Antigravity,
+it follows the parent refs stored in each index namespace. A parent ref can match through a child
+even if the parent itself was never indexed.
 
 ```json
 {"version":1,"incomplete":false,"diagnostics":[],"data":{"removed":2,"indexes_removed":0,"unmatched":["claude:0b1c"],"unrecognized_files":[]}}
@@ -112,10 +115,9 @@ It rejects `--session` and ignores `--agent`, `--scope` and the other filters.
 | `unmatched` | List entries that matched no indexed session, paths with symlinks resolved. |
 | `unrecognized_files` | Files in the index directory that slimetrail did not create, such as a backup you made. It leaves them alone, and they can hold listed text. |
 
-**Check `unmatched`.** The exit code is 0 even if nothing matched. An entry is named there when its
-session was never indexed or is already gone, but also when the ID is mistyped, `--index-dir` points
-elsewhere, or the file was moved after it was indexed. The index knows a file by the path it had
-then, so list a session's ID as well as its path.
+**Check `unmatched`.** The exit code is 0 even if nothing matched. A ref appears there when no
+indexed session, descendant or dependency matches it. Check the ID and `--index-dir`. The index
+knows a file by the path it had when indexed, so list a session's ID as well as its path.
 
 It rewrites the index file, so the text cannot be recovered from deleted search postings, free pages
 or the write-ahead log. It also deletes index files of other slimetrail versions and leftover
@@ -141,6 +143,13 @@ After adding to the list, run `forget` first so that the next search does not wa
   excluded session payloads before loading or hashing them. Listing the database or any of its
   sidecars prevents the copy.
 - The Codex title index and Antigravity history can be read and filtered by ID.
+- Antigravity discovery can see a root recorded only in the native database. For `forget` and
+  reads from an existing index, list the descendant's ref too if the index lacks a parent link
+  or an intermediate conversation in the chain.
+- With Antigravity refs on the list, a partial or failed inventory omits unseen Antigravity
+  sessions. When a build is deferred, only observed sessions indexed under the same list can
+  appear. A busy writer can also limit results to sessions indexed under the same list.
+  These results still report incomplete coverage.
 - Only the index directory in use is cleared. Backups, other `--index-dir` locations and your own
   copies of slimetrail's output are not.
 - The list is compared with names as they are when slimetrail looks. A listed file that is moved to a

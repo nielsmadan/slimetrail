@@ -128,6 +128,14 @@ impl Cleared {
         self.keep(&self.known.without(&matching))
     }
 
+    pub(super) fn admit_parent(&mut self, parent: &SessionKey) -> Result<()> {
+        if parent.agent == Agent::Antigravity && self.known.lists(parent) {
+            let matching = Exclusions::new([parent.clone()].into(), [])?;
+            self.keep(&self.known.without(&matching))?;
+        }
+        Ok(())
+    }
+
     /// Ordinary deletion can leave a moved file's text under its old path.
     pub(super) fn distrust(&mut self) -> Result<()> {
         if self.known.is_empty() {
@@ -370,6 +378,79 @@ struct Listed {
     matching: Exclusions,
 }
 
+pub(super) fn lists_antigravity(exclusions: &Exclusions) -> bool {
+    exclusions
+        .entries()
+        .iter()
+        .any(|entry| entry.starts_with("antigravity:"))
+}
+
+#[derive(Default)]
+pub(super) struct Descendants(BTreeMap<String, BTreeMap<SessionKey, SessionKey>>);
+
+impl Descendants {
+    pub(super) fn load(
+        connection: &Connection,
+        namespace: Option<&str>,
+        exclusions: &Exclusions,
+    ) -> Result<Self> {
+        let query = "SELECT namespace,id,json_extract(metadata,'$.parent.id') FROM sessions
+                     WHERE agent=?1 AND json_extract(metadata,'$.parent.agent')=?1";
+        let agent = Agent::Antigravity.as_str();
+        let mut statement = match namespace {
+            Some(_) => connection.prepare(&format!("{query} AND namespace=?2"))?,
+            None => connection.prepare(query)?,
+        };
+        let mut rows = match namespace {
+            Some(namespace) => statement.query((agent, namespace))?,
+            None => statement.query([agent])?,
+        };
+        let mut families = BTreeMap::<String, BTreeMap<SessionKey, Vec<SessionKey>>>::new();
+        while let Some(row) = rows.next()? {
+            let key = |column| -> rusqlite::Result<SessionKey> {
+                Ok(SessionKey {
+                    agent: Agent::Antigravity,
+                    id: row.get(column)?,
+                })
+            };
+            families
+                .entry(row.get(0)?)
+                .or_default()
+                .entry(key(2)?)
+                .or_default()
+                .push(key(1)?);
+        }
+
+        let mut descendants = Self::default();
+        for (namespace, mut children) in families {
+            let mut hidden = BTreeMap::new();
+            let listed: Vec<_> = children
+                .keys()
+                .filter(|parent| exclusions.lists(parent))
+                .cloned()
+                .collect();
+            for ancestor in listed {
+                let mut pending = vec![ancestor.clone()];
+                while let Some(parent) = pending.pop() {
+                    for child in children.remove(&parent).into_iter().flatten() {
+                        pending.push(child.clone());
+                        hidden.insert(child, ancestor.clone());
+                    }
+                }
+            }
+            descendants.0.insert(namespace, hidden);
+        }
+        Ok(descendants)
+    }
+
+    pub(super) fn matching(&self, namespace: &str, key: &SessionKey) -> Result<Exclusions> {
+        let Some(ancestor) = self.0.get(namespace).and_then(|hidden| hidden.get(key)) else {
+            return Ok(Exclusions::default());
+        };
+        Ok(Exclusions::new([ancestor.clone()].into(), [])?)
+    }
+}
+
 fn guards<'a>(
     connection: &Connection,
     exclusions: &'a Exclusions,
@@ -396,6 +477,11 @@ fn guard<'a, 'b>(
 
 fn listed(connection: &Connection, exclusions: &Exclusions) -> Result<Listed> {
     let guards = guards(connection, exclusions)?;
+    let descendants = if lists_antigravity(exclusions) {
+        Descendants::load(connection, None, exclusions)?
+    } else {
+        Descendants::default()
+    };
     let mut statement = connection.prepare(
         "SELECT namespace,agent,source,id,dependencies FROM sources
          UNION ALL
@@ -415,7 +501,9 @@ fn listed(connection: &Connection, exclusions: &Exclusions) -> Result<Listed> {
         };
         let dependencies: Vec<PathBuf> = serde_json::from_str(&row.get::<_, String>(4)?)?;
         let guard = guard(&guards, &namespace)?;
-        let matching = guard.matching(&key, &dependencies);
+        let matching = guard
+            .matching(&key, &dependencies)
+            .union(descendants.matching(&namespace, &key)?);
         if !matching.is_empty() {
             found.matching = found.matching.union(matching);
             found.rows.insert(Row {

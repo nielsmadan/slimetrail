@@ -179,6 +179,9 @@ impl<T: Default> Inventory<T> {
         };
         let previous = &cached.discovery;
         let Ok(discovery) = super::inventory(reader, &index.context, Some(previous), None) else {
+            if index.checks_ancestry(agent) {
+                self.sessions.retain(|key, _| key.agent != agent);
+            }
             self.diagnostics.push(refresh::diagnostic(
                 agent,
                 None,
@@ -236,7 +239,7 @@ impl<T: Default> Inventory<T> {
             };
             pending.push((raw, resume));
         }
-        if complete {
+        if complete || index.checks_ancestry(agent) {
             let before = self.sessions.len();
             self.sessions
                 .retain(|key, _| key.agent != agent || seen.contains(key));

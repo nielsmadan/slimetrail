@@ -115,7 +115,7 @@ sessions](docs/user/sessions.md).
 
 Slimetrail reads agent stores without changing them. Its private index holds transcript text in
 `~/.local/share/slimetrail` or `$XDG_DATA_HOME/slimetrail`. The first build of
-`index-v9.sqlite3` reads the stores again to pick up Slugline's entry classifications and titles.
+`index-v10.sqlite3` reads the stores again to pick up Slugline's entry classifications, titles and parent links.
 
 Search reads new and changed sessions directly and updates the index in the background, so a first
 search works before any build. `sessions` and `timeline` refresh the index first, inline up to a
@@ -145,7 +145,8 @@ slimetrail search 'connection refused' --exclude-file held.json
 ```
 
 `forget` clears the listed sessions from the index. List both the ref and the file path to keep
-a renamed transcript closed. See [keeping sessions out](docs/user/excluding.md).
+a renamed transcript closed. For Antigravity, list descendants separately when the index lacks
+[parent links](docs/user/excluding.md#limits).
 
 ## Scripts and exit codes
 

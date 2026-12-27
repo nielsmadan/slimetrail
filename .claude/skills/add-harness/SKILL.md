@@ -6,8 +6,8 @@ description: Add a coding-agent store to Slimetrail. Check Slugline support, sur
 # Add a harness to slimetrail
 
 [Slugline](https://github.com/nielsmadan/slugline) owns native readers and the normalized model.
-Slimetrail indexes those sessions and exposes them through the CLI. Check the revision pinned in
-[Cargo.toml](../../../Cargo.toml) for an existing Rust reader. Use its evidence to fill the
+Slimetrail uses Slugline 0.6.0 from crates.io and owns indexing, search and the CLI. Check the
+version in [Cargo.lock](../../../Cargo.lock) for an existing Rust reader. Use its evidence to fill the
 [probe matrix](references/probes.md), and probe gaps. Record each feature or cite the source
 showing it is unsupported. If the reader is missing, implement it in Slugline first.
 
@@ -105,7 +105,7 @@ Show the user this mapping and get agreement before coding. Decisions about fork
 
 #### In Slugline
 
-Use a reader with similar storage as a guide. Check these requirements against the pinned source
+Use a reader with similar storage as a guide. Check these requirements against the published source
 or implement them in Slugline's Rust crate.
 
 - Add the agent to `Agent` and `Agent::ALL`, provide its string name and ref parsing, and resolve
@@ -125,11 +125,11 @@ or implement them in Slugline's Rust crate.
   `AppendObserver` and `AppendState` through the last complete newline. Reject a resume if
   identity, companions, the checked prefix or a late header invalidate the saved state.
 - Test each observed format and the exclusion, recovery and missing-store cases with invented
-  data. Use the resulting Slugline revision for the integration.
+  data. Use the published Slugline version containing the reader for the integration.
 
 #### In Slimetrail
 
-Update the Slugline revision in both dependency entries in `Cargo.toml` and refresh `Cargo.lock`.
+Update the Slugline version in both dependency entries in `Cargo.toml` and refresh `Cargo.lock`.
 Use the shared model and registry. The CLI derives its agent names from `Agent::ALL`.
 
 ```bash
@@ -142,7 +142,9 @@ rg -iw 'pi|eight' README.md AGENTS.md docs/user docs/reference scripts tests
   environment precedence. Use `src/roots.rs` for Slimetrail-specific overrides.
 - **Index.** Update `src/exclude.rs` for the agent's stores and archives. Add database-backed
   readers to the scratch staging check in `src/index/tail.rs`. Set compact and full calibration
-  defaults in `src/index/estimate.rs` from measurements or a comparable agent.
+  defaults in `src/index/estimate.rs` from measurements or a comparable agent. If listing a
+  parent hides children, check how `src/index/scrub.rs` and indexed reads apply that rule to
+  stored sessions.
 - **Timeline.** Check child inclusion in `src/timeline.rs` against the mapping.
 - **Version.** Bump `VERSION` and `DATABASE` in `src/index/schema.rs` when a new root changes the
   namespace or reader changes affect stored data. Test pruning and [index upgrades](../../../docs/user/index.md#upgrades-and-disk-space).
@@ -187,7 +189,7 @@ Actions:
 3. Survey finds 3 sessions, too few. Ask the user to run a handful of real sessions, then resurvey.
 4. Probe headless for basic/tool/resume/subagent/cwd, and through tmux for compaction, saving/forking a chat and abort. Suppose the subagent probe's child marker shows up inline in the parent file: record "no separate child session; child content marked by its tool record".
 5. Present the mapping (e.g. compaction summary → automated meta; saved chats → separate sessions) and get agreement.
-6. Add the reader and probe cases in Slugline. Pin the revision in Slimetrail and check indexing.
+6. Add the reader and probe cases in Slugline. Use the published version in Slimetrail and check indexing.
 7. `just check` passes; the smoke search finds every probe marker in the expected session.
 
 Result: `slimetrail search X --agent gemini` works, and `docs/reference/gemini.md` documents its boundaries.

@@ -4,7 +4,7 @@ mod support;
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use slimetrail::{
-    index::IndexSession,
+    index::{DATABASE, IndexSession},
     sources::{ParsedSession, source_for},
     *,
 };
@@ -12,6 +12,7 @@ use std::{
     collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 const AGENT: Agent = Agent::Antigravity;
@@ -460,6 +461,301 @@ fn antigravity_child_entries_are_automated_and_inherit_recorded_parent_workspace
             .collect::<Vec<_>>(),
         [key("parent")]
     );
+}
+
+fn add_family(ctx: &Context, native: bool, include_parent: bool) {
+    let summaries = support::antigravity_summary(ctx);
+    for id in ["child", "grandchild", "visible"] {
+        summary(&summaries, id, 1, "", None);
+        let db = database(ctx, id);
+        let text = if id == "visible" {
+            "available"
+        } else {
+            "family secret"
+        };
+        Native::user(0, text).insert(&db);
+        if native && id == "child" {
+            db.execute(
+                "INSERT INTO trajectory_metadata_blob VALUES('main',?)",
+                [bytes(6, "top")],
+            )
+            .unwrap();
+        }
+    }
+    if include_parent {
+        summary(&summaries, "top", 1, "", None);
+        Native::user(0, "root").insert(&database(ctx, "top"));
+    }
+    if !native {
+        summaries
+            .execute("INSERT INTO conversation_parents VALUES('child','top')", [])
+            .unwrap();
+    }
+    summaries
+        .execute(
+            "INSERT INTO conversation_parents VALUES('grandchild','child')",
+            [],
+        )
+        .unwrap();
+    drop(summaries);
+}
+
+#[test]
+fn listing_an_antigravity_parent_clears_its_stored_descendants() {
+    for (native, include_parent) in [(false, true), (true, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path());
+        add_family(&ctx, native, include_parent);
+        let agents = BTreeSet::from([AGENT]);
+        let listing = ctx
+            .clone()
+            .with_exclusions(Exclusions::new([key("top")].into(), []).unwrap());
+        let database = ctx.index_dir.join(DATABASE);
+        let stored = || {
+            let db = Connection::open(&database).unwrap();
+            let mut rows = db.prepare("SELECT id FROM sessions ORDER BY id").unwrap();
+            rows.query_map([], |row| row.get::<_, String>(0))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+        let holds_secret = || {
+            let marker = b"family secret";
+            fs::read(&database)
+                .unwrap()
+                .windows(marker.len())
+                .any(|bytes| bytes == marker)
+        };
+        let build = || {
+            let stats = refresh(&ctx, &agents, &RefreshOptions::FULL)
+                .unwrap()
+                .data
+                .unwrap();
+            assert_eq!(stats.discovered, 3 + u64::from(include_parent));
+            assert!(holds_secret());
+        };
+        build();
+        let forgotten = forget(
+            &listing,
+            &ForgetOptions {
+                wait: Duration::from_secs(5),
+                observer: None,
+            },
+        )
+        .unwrap()
+        .data
+        .unwrap();
+        assert_eq!(forgotten.removed, 2 + u64::from(include_parent));
+        assert_eq!(forgotten.unmatched, Vec::<String>::new());
+        assert_eq!(stored(), ["visible"]);
+        assert!(!holds_secret());
+
+        let mut waiting = IndexSession::open(&listing).unwrap();
+        build();
+        let writer = fs::File::open(ctx.index_dir.join("writer.lock")).unwrap();
+        writer.try_lock().unwrap();
+        let options = RefreshOptions {
+            wait: Duration::ZERO,
+            ..RefreshOptions::QUERY
+        };
+        assert!(waiting.refresh(&agents, &options).unwrap().incomplete);
+        let mut visible = Vec::new();
+        waiting
+            .visit_sessions(&mut |session| {
+                visible.push(session.key.id);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(visible, Vec::<String>::new());
+        for id in ["child", "grandchild"] {
+            assert_eq!(waiting.session(&key(id)).unwrap(), None);
+            waiting
+                .visit_entries(&key(id), &mut |_| panic!("returned a listed descendant"))
+                .unwrap();
+        }
+        drop(writer);
+        drop(waiting);
+
+        let result = tail(
+            &listing,
+            &key("visible"),
+            &TailOptions {
+                max_entries: 1,
+                kinds: BTreeSet::new(),
+            },
+        )
+        .unwrap();
+        assert_eq!(texts(&result.data.unwrap().entries), ["available"]);
+        assert_eq!(stored(), ["visible"]);
+    }
+}
+
+#[test]
+fn a_stale_read_checks_stored_parents_even_under_the_same_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx =
+        context(dir.path()).with_exclusions(Exclusions::new([key("top")].into(), []).unwrap());
+    let summaries = support::antigravity_summary(&ctx);
+    for id in ["child", "visible"] {
+        summary(&summaries, id, 1, "", None);
+        Native::user(0, id).insert(&database(&ctx, id));
+    }
+    let agents = BTreeSet::from([AGENT]);
+    refresh(&ctx, &agents, &RefreshOptions::FULL).unwrap();
+    let mut waiting = IndexSession::open(&ctx).unwrap();
+    let writer = fs::File::open(ctx.index_dir.join("writer.lock")).unwrap();
+    writer.try_lock().unwrap();
+    let db = Connection::open(ctx.index_dir.join(DATABASE)).unwrap();
+    db.execute(
+        "UPDATE sessions SET metadata=json_set(metadata,'$.parent',json(?1)) WHERE id='child'",
+        [serde_json::to_string(&key("top")).unwrap()],
+    )
+    .unwrap();
+    drop(db);
+    let options = RefreshOptions {
+        wait: Duration::ZERO,
+        ..RefreshOptions::QUERY
+    };
+    assert!(waiting.refresh(&agents, &options).unwrap().incomplete);
+    let mut visible = Vec::new();
+    waiting
+        .visit_sessions(&mut |session| {
+            visible.push(session.key.id);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(visible, ["visible"]);
+    assert_eq!(waiting.session(&key("child")).unwrap(), None);
+    waiting
+        .visit_entries(&key("child"), &mut |_| {
+            panic!("returned a listed descendant")
+        })
+        .unwrap();
+}
+
+#[test]
+fn antigravity_parent_links_stay_within_their_index_namespace() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    add_family(&ctx, true, false);
+    let mut other = context(&dir.path().join("other"));
+    other.index_dir.clone_from(&ctx.index_dir);
+    let summaries = support::antigravity_summary(&other);
+    summary(&summaries, "child", 1, "", Some("independent"));
+    Native::user(0, "other namespace").insert(&database(&other, "child"));
+    let agents = BTreeSet::from([AGENT]);
+    for store in [&ctx, &other] {
+        refresh(store, &agents, &RefreshOptions::FULL).unwrap();
+    }
+    let listing = ctx.with_exclusions(Exclusions::new([key("top")].into(), []).unwrap());
+    let forgotten = forget(
+        &listing,
+        &ForgetOptions {
+            wait: Duration::from_secs(5),
+            observer: None,
+        },
+    )
+    .unwrap()
+    .data
+    .unwrap();
+    assert_eq!(forgotten.removed, 2);
+    let stats = refresh(&other, &agents, &RefreshOptions::FULL)
+        .unwrap()
+        .data
+        .unwrap();
+    assert_eq!(stats.reused, 1);
+    let mut kept = Vec::new();
+    entries(
+        &other,
+        &key("child"),
+        &RefreshOptions::QUERY,
+        &mut |entry| {
+            kept.push(entry.text);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(kept, ["other namespace"]);
+}
+
+#[test]
+fn incomplete_antigravity_discovery_with_a_list_withholds_unseen_sessions() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    let summaries = support::antigravity_summary(&ctx);
+    summary(&summaries, "child", 1, "", None);
+    summary(&summaries, "visible", 1, "", None);
+    Native::user(0, "available").insert(&database(&ctx, "visible"));
+    let db = database(&ctx, "child");
+    Native::user(0, "family secret").insert(&db);
+    let listing = ctx
+        .clone()
+        .with_exclusions(Exclusions::new([key("top")].into(), []).unwrap());
+    let stats = refresh(&listing, &BTreeSet::from([AGENT]), &RefreshOptions::FULL)
+        .unwrap()
+        .data
+        .unwrap();
+    assert_eq!(stats.reparsed, 2);
+    db.execute(
+        "INSERT INTO trajectory_metadata_blob VALUES('main',?)",
+        [bytes(5, "top")],
+    )
+    .unwrap();
+    drop(db);
+    fs::write(
+        ctx.roots.antigravity_data.join("conversations/broken.db"),
+        "unreadable",
+    )
+    .unwrap();
+
+    let gated = RefreshOptions {
+        build: BuildPolicy::Limit {
+            max_ms: 0,
+            admission: Admission::PerAgent,
+        },
+        ..RefreshOptions::QUERY
+    };
+    let deferred = sessions(&listing, &filter(), &gated).unwrap();
+    assert!(deferred.incomplete);
+    let deferred_ids: Vec<_> = deferred
+        .data
+        .unwrap()
+        .into_iter()
+        .map(|session| session.key.id)
+        .collect();
+    assert_eq!(deferred_ids, ["visible"]);
+
+    let mut emitted = Vec::new();
+    let result = entries(
+        &listing,
+        &key("child"),
+        &RefreshOptions::QUERY,
+        &mut |entry| {
+            emitted.push(entry.text);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(result.incomplete);
+    assert_eq!(result.data, None);
+    assert_eq!(emitted, Vec::<String>::new());
+    let hits = search(
+        &listing,
+        &support::search_options("family secret", filter()),
+        &RefreshOptions::QUERY,
+    )
+    .unwrap();
+    assert!(hits.incomplete);
+    assert_eq!(hits.data.unwrap().count, 0);
+    let selected = sessions(&listing, &filter(), &RefreshOptions::QUERY).unwrap();
+    assert!(selected.incomplete);
+    let ids: Vec<_> = selected
+        .data
+        .unwrap()
+        .into_iter()
+        .map(|session| session.key.id)
+        .collect();
+    assert_eq!(ids, ["broken", "visible"]);
 }
 
 #[test]

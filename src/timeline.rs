@@ -15,7 +15,7 @@ pub(crate) fn run(
     let mut filter = options.filter.clone();
     filter.days = None;
     let mut omissions = BTreeMap::<(Agent, String), u64>::new();
-    let matcher = index.matcher();
+    let matcher = index.matcher()?;
     index.visit_sessions(&mut |session| {
         if !accepts(ctx, &filter, &session)
             || session

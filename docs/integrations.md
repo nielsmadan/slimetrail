@@ -65,7 +65,7 @@ exit 1. Use `--agent opencode`, `--agent current` with `AGENT_HARNESS=opencode`,
 `opencode:…` ref. The pre-0.2.0 `--opencode` flag is still invalid. Argument parsing errors write
 to stderr before JSON output is available.
 
-The v9 index stores Slugline's entry origins. JSON v1 exposes `automated` and the normalized
+The v10 index stores Slugline's entry origins. JSON v1 exposes `automated` and the normalized
 `role`, `kind` and `subtype`. A record containing a reminder and a question can now yield two
 entries. Recompute saved entry positions, offsets and prompt counts after upgrading. Compare
 [synthetic CLI results](../tests/fixtures/cli-goldens/README.md) when checking an integration.

@@ -175,7 +175,9 @@ adds the informational `sessions_excluded` note after computing completeness.
 Each `sources.policy` value is the SHA-256 digest of the serialized effective list, including
 path aliases. A change to the list invalidates reuse and resume for sources indexed under another
 policy. The matcher also checks admitted sources and stored keys and dependencies before reads,
-including rows added by a concurrent process.
+including rows added by a concurrent process. For Antigravity session refs, scrub and indexed
+reads follow the stored `Session.parent` links within each namespace. Each ancestor is checked
+against Slugline's list. A link to an unindexed parent still counts.
 
 `src/index/scrub.rs` clears the index before `IndexSession::open` takes its shared lock. `tail`
 checks an existing index. `slimetrail forget` forces a scrub for a nonempty list. Under an exclusive
@@ -241,23 +243,26 @@ new transcript bytes. Compressed Codex rollouts, Cursor and Antigravity use full
 
 ## Generations and visibility
 
-Each agent's refresh generation is bumped, and persisted as incomplete, only after its discovery
-succeeds and before source changes commit. A discovery that fails outright leaves the generation and
-the visible sources untouched and records the failure diagnostics with status incomplete, so the
-previous state stays queryable with `incomplete: true`. A source is visible when its status is fresh
+Each agent's refresh generation is bumped and persisted as incomplete before source changes commit.
+A discovery that fails outright normally leaves the generation and visible sources untouched and
+records the failure diagnostics with status incomplete. With Antigravity refs listed, a failed
+Antigravity discovery publishes an empty incomplete generation. A source is visible when its status is fresh
 or partial and its generation is at least its agent's last published generation, so a killed run
 never hides the rows it already replaced. A normal read comes after the process's own refresh (or a
 coalesced one) and therefore sees one published generation. A stale read, which is always exit 1,
 may also see sources that another live run has already replaced. Only complete discovery permits
 deletion of missing sources. When enumeration is incomplete, fresh and partial sources not seen in
 the run whose generation is at least the published one are moved up to the new generation at the end
-of the agent's run, so a source a partial inventory omitted stays visible. A restart refreshes again
+of the agent's run, so a source a partial inventory omitted stays visible. With Antigravity refs
+on the list, only sources seen in discovery advance to the new generation. If the build limit
+defers Antigravity, indexed reads check its observed session IDs as well as the stored policy and
+parents. A restart refreshes again
 before querying, so interrupted ingestion does not silently present mixed generations as complete.
 Slugline receives cache metadata through `DiscoveryLookup`. Slimetrail alone opens the index.
 
 ## Index storage and search
 
-The current file is `index-v9.sqlite3`, created with `auto_vacuum=INCREMENTAL` before any table and
+The current file is `index-v10.sqlite3`, created with `auto_vacuum=INCREMENTAL` before any table and
 kept in WAL mode, so the `-wal` and `-shm` sidecars sit beside it. Every connection uses
 `synchronous=NORMAL` (corruption-safe in WAL, and the index is disposable), `foreign_keys=ON`,
 `secure_delete=FAST`, a 64 MiB `journal_size_limit` and a 30 s busy timeout. `secure_delete=FAST`
@@ -266,14 +271,14 @@ refresh that writes ends with `PRAGMA incremental_vacuum`, which removes free pa
 so deleted transcript text does not linger in the database file's free pages. Deleted postings do
 linger in the FTS5 segments until SQLite merges them.
 
-Version 9 rebuilds the cache from native stores for Slugline's entry origins, automation flags and
-titles. It adds `entries.origin` and `sources.policy`. The JSON protocol uses version 1. Schema,
+Version 10 rebuilds the cache from native stores for Slugline's entry origins, automation flags,
+titles and parent links. It adds `entries.origin` and `sources.policy` since v8. The JSON protocol uses version 1. Schema,
 reader and search normalization changes can require a new index version.
 
 Within a version, `PRAGMA application_id` marks the table layout. An index with the current version
 and an older layout is deleted at open and rebuilt once the process acquires the exclusive lifecycle
 lock. Commands fail with exit 2 if that layout is still present when they try to read it. The
-non-versioned `lifecycle.lock` covers all versions. Slimetrail keeps an older index until v9 holds a
+non-versioned `lifecycle.lock` covers all versions. Slimetrail keeps an older index until v10 holds a
 visible published session and a later open acquires the exclusive lock. Pruning removes only exact
 recognized older index filenames, with sidecars removed before their database. Newer versions are
 preserved, except when [excluded sessions](#excluded-sessions) are cleared.
@@ -348,7 +353,8 @@ an append.
 
 Search pins its reader before accessing cached source fingerprints and append checkpoints. Discovery
 reconciles the live session identities against that snapshot. Complete inventories remove missing
-sessions. Incomplete inventories retain unseen indexed sessions with a diagnostic. New or replaced
+sessions. Incomplete inventories retain unseen indexed sessions with a diagnostic. With Antigravity
+refs listed, live search and exact reads withhold unseen Antigravity sessions. New or replaced
 sessions are parsed through the native readers. Verified appends retain indexed entries below the
 checkpoint, replace the native title, and rescan the remaining entries. All paths share matching
 and coverage. Admission uses the merged indexed prefix, live tail and current native
@@ -430,7 +436,8 @@ can remain unavailable.
 ## Database change keys
 
 Antigravity opens each changed conversation database from its own private snapshot and streams
-its `steps` rows in index order. Native rows establish membership, status and text. The reader
+its `steps` rows in index order. With exclusions, discovery can also snapshot an unlisted database
+to check its parent links. Native rows establish membership, status and text. The reader
 indexes JSONL record offsets in both exports and loads candidate records for the current step as
 needed. Matching uses the native identity, timestamps at exported precision and relevant text.
 Supplemental text needs a matching precise timestamp or agreement between the full and compact

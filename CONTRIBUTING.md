@@ -47,7 +47,7 @@ scans skip symlinks; the worktree scan excludes private `.local` indexes.
 ## Code and tests
 
 [Slugline](https://github.com/nielsmadan/slugline) reads the native stores. Change readers there
-and update the pinned revision in `Cargo.toml` and `Cargo.lock` here. Slimetrail's index, search
+and update the published crate version in `Cargo.toml` and `Cargo.lock` here. Slimetrail's index, search
 and CLI live in `src/`. Integration tests and synthetic fixtures are under `tests/`. Python
 tooling and its tests live under `scripts/`. Start with [architecture](docs/architecture.md)
 and the [documentation map](docs/overview.md).

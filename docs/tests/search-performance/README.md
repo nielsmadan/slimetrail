@@ -108,6 +108,9 @@ yet.
 
 ## Recorded runs
 
+- [2026-12-27 synthetic comparison](runs/2026-12-27-slugline-0.6.0-synthetic.md) covers
+  the published Slugline 0.6.0 crate and index v10 with paired append, resume and tail
+  measurements against the same reader baseline.
 - [2026-12-26 synthetic comparison](runs/2026-12-26-slugline-synthetic.md) covers the Slugline
   migration, with paired append, resume and tail measurements against the
   [reader baseline](runs/2026-12-26-reader-baseline-synthetic.md).

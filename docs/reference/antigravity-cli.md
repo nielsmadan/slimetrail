@@ -47,8 +47,10 @@ separate line between retained prefix and suffix text.
   (`ERROR`).
 
 **Metadata.** `conversation_summaries` supplies `conversation_id`, `title`, `preview`, `step_count`,
-`workspace_uris`, `parent_conversation_id` and `last_modified_time`. `conversation_parents` can
-supply a missing parent link. The latest `conversations_fts` row with `chunk_index=-1` supplies
+`workspace_uris`, `parent_conversation_id` and `last_modified_time`. For a missing parent link,
+Slugline checks `conversation_parents.parent_id` and then field 6 of the native
+`trajectory_metadata_blob` row with `id='main'`. Field 5 identifies the root for exclusion checks.
+The latest `conversations_fts` row with `chunk_index=-1` supplies
 archive status and fallback title and workspace. Conflicting rows produce `malformed_metadata`.
 Annotation `title` and `archived` values take precedence. An annotation can also clear the archived
 flag.
@@ -116,12 +118,14 @@ annotations and resolved metadata. A changed conversation gets a full read. Slug
 dependencies again during parsing. A change to an unrelated summary can leave the conversation
 reusable.
 
-**Exclusions.** Listing a conversation file hides it. Listing the summary database, history or
+**Exclusions.** Listing a conversation ref hides it and its descendants. Listing a conversation
+file hides that conversation. Listing the summary database, history or
 cache removes that metadata source. A legacy transcript needs the summary count for verification.
 A live folder covers the conversations inside it. List archive copies separately.
 
 **Timeline.** A recorded parent makes a conversation a child. Its entries are automated and
-searchable. Timeline spans cover independent conversations, including forks with copied history.
+searchable, and `search --human-only` skips them. Timeline spans cover independent conversations,
+including forks with copied history.
 
 **Evidence.** Verified on macOS with Antigravity CLI 1.6.1 on 2026-12-19. Before probes, the explicit
 CLI inventory contained 83 conversations (78 modern SQLite, five legacy `.pb`). Comparison of the

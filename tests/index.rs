@@ -347,7 +347,7 @@ fn older_present(ctx: &Context) -> Vec<bool> {
 }
 
 #[test]
-fn v8_index_is_kept_until_v9_publishes_a_session() {
+fn older_indexes_are_kept_until_the_new_index_publishes_a_session() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = context(dir.path());
     let transcript = claude(&ctx, "one", "first text");
@@ -357,6 +357,8 @@ fn v8_index_is_kept_until_v9_publishes_a_session() {
     let v8 = Connection::open(&previous).unwrap();
     v8.pragma_update(None, "user_version", 8).unwrap();
     drop(v8);
+    let v9 = ctx.index_dir.join("index-v9.sqlite3");
+    private_file(&v9, "sentinel");
     for name in &OLDER[1..] {
         private_file(&ctx.index_dir.join(name), "sentinel");
     }
@@ -381,6 +383,7 @@ fn v8_index_is_kept_until_v9_publishes_a_session() {
     drop(db);
     drop(IndexSession::open(&ctx).unwrap());
     assert_eq!(older_present(&ctx), [true, true, true]);
+    assert!(v9.exists());
 
     fs::remove_file(transcript).unwrap();
     let empty = refresh(&ctx, &selected(Agent::Claude), &RefreshOptions::QUERY).unwrap();
@@ -396,6 +399,7 @@ fn v8_index_is_kept_until_v9_publishes_a_session() {
     drop(lease);
     drop(IndexSession::open(&ctx).unwrap());
     assert_eq!(older_present(&ctx), [false, false, false]);
+    assert!(!v9.exists());
 }
 
 fn outdated_layout(ctx: &Context) {

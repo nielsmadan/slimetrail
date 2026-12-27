@@ -1,7 +1,7 @@
 # Native session stores
 
 [Slugline](https://github.com/nielsmadan/slugline) reads the native stores. The behavior described
-here follows the revision pinned in [Cargo.toml](../../Cargo.toml). See [getting started](../user/getting-started.md#where-slimetrail-finds-sessions)
+here follows the version in [Cargo.lock](../../Cargo.lock). See [getting started](../user/getting-started.md#where-slimetrail-finds-sessions)
 for store roots and [architecture](../architecture.md) for indexing and search.
 
 | Agent | Store | Reference |
@@ -27,7 +27,7 @@ for store roots and [architecture](../architecture.md) for indexing and search.
 - **Platforms.** The initial implementation passed Linux and macOS
   [CI](https://github.com/nielsmadan/slimetrail/actions/runs/44023048762).
 
-Check reader behavior when the Slugline revision changes. Update the agent version and evidence
+Check reader behavior when the Slugline version changes. Update the agent version and evidence
 date only after a new probe.
 
 ## Rules shared by every store

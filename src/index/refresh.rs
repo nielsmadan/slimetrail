@@ -177,6 +177,9 @@ fn ingest_once(
             Outcome::Failed
         });
     };
+    if let Some(parent) = &parsed.parsed.session.parent {
+        writer.cleared.admit_parent(parent)?;
+    }
     let outcome = record(
         &transaction,
         index,
@@ -328,6 +331,18 @@ pub(super) struct Planned {
 }
 
 impl Planned {
+    fn defer(&self, index: &mut IndexSession) {
+        let agent = self.estimate.agent;
+        index.mark_stale(agent);
+        if index.checks_ancestry(agent) {
+            let mut observed = BTreeSet::new();
+            if let Inventory::Ready(discovery, _) = &self.inventory {
+                observed.extend(discovery.sessions.iter().map(|raw| raw.key.id.clone()));
+            }
+            index.deferred_antigravity = Some(observed);
+        }
+    }
+
     fn released(self) -> Self {
         match &self.inventory {
             Inventory::Ready(discovery, _)
@@ -558,8 +573,8 @@ pub(super) fn write(
             })));
         }
         Gate::Skip(pending) => {
-            for &agent in agents {
-                index.mark_stale(agent);
+            for plan in &planned {
+                plan.defer(index);
             }
             let diagnostics = pending
                 .iter()
@@ -574,13 +589,12 @@ pub(super) fn write(
     let (planned, gated): (Vec<_>, Vec<_>) = planned
         .into_iter()
         .partition(|p| admitted.contains(&p.estimate.agent));
-    let gated: Vec<_> = gated.into_iter().map(|p| p.estimate).collect();
-    for estimate in &gated {
-        index.mark_stale(estimate.agent);
+    for plan in &gated {
+        plan.defer(index);
     }
     let mut diagnostics: Vec<_> = gated
-        .iter()
-        .map(|e| estimate::required(e, coverage))
+        .into_iter()
+        .map(|plan| estimate::required(&plan.estimate, coverage))
         .collect();
     let planned: Vec<_> = planned
         .into_iter()
@@ -637,7 +651,14 @@ fn refresh_agent(
             "source_unavailable",
             "Selected source could not be enumerated",
         )];
-        store::discovery_failed(&writer.connection, &index.namespace, agent, &failed, seq)?;
+        if index.checks_ancestry(agent) {
+            let transaction = writer.connection.transaction()?;
+            store::next_generation(&transaction, &index.namespace, agent)?;
+            store::publish_run(&transaction, &index.namespace, agent, false, &failed, seq)?;
+            transaction.commit()?;
+        } else {
+            store::discovery_failed(&writer.connection, &index.namespace, agent, &failed, seq)?;
+        }
         return Ok((failed, IndexStats::default()));
     };
     let generation = store::next_generation(&writer.connection, &index.namespace, agent)?;
@@ -987,7 +1008,9 @@ fn publish_agent(
         }
         removed
     } else {
-        store::carry_forward(&transaction, namespace, agent, generation, &run.seen)?;
+        if !index.checks_ancestry(agent) {
+            store::carry_forward(&transaction, namespace, agent, generation, &run.seen)?;
+        }
         0
     };
     let complete = run.enumeration_complete && run.diagnostics.is_empty();
@@ -1944,6 +1967,44 @@ mod tests {
         assert_eq!(keys(&index), visible);
         assert_eq!(visible, ["claude:one", "claude:two"]);
         assert_eq!(run_row(&index), (generation, "incomplete".into()));
+    }
+
+    #[test]
+    fn failed_antigravity_discovery_with_a_list_withholds_the_previous_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path()).with_exclusions(
+            crate::Exclusions::parse(br#"{"version":1,"sessions":["antigravity:top"],"paths":[]}"#)
+                .unwrap(),
+        );
+        let folder = ctx.roots.antigravity_data.join("conversations");
+        fs::create_dir_all(&folder).unwrap();
+        let db = Connection::open(folder.join("child.db")).unwrap();
+        db.execute_batch(include_str!(
+            "../../tests/fixtures/antigravity-steps-schema.sql"
+        ))
+        .unwrap();
+        db.execute_batch(include_str!(
+            "../../tests/fixtures/cli-goldens/antigravity-native.sql"
+        ))
+        .unwrap();
+        let mut index = IndexSession::open(&ctx).unwrap();
+        let agents = BTreeSet::from([Agent::Antigravity]);
+        index.refresh(&agents, &RefreshOptions::QUERY).unwrap();
+        assert_eq!(keys(&index), ["antigravity:child"]);
+        let reader = EditedDiscovery {
+            reader: staged(&index, Agent::Antigravity),
+            edit: Box::new(|_| {
+                Err(slugline::Error::InvalidArgument(
+                    "synthetic discovery failure".into(),
+                ))
+            }),
+        };
+        let result = run_sources(&mut index, &agents, vec![Box::new(reader)]).unwrap();
+        assert!(result.incomplete);
+        assert_eq!(codes(&result), ["source_unavailable"]);
+        assert_eq!(keys(&index), Vec::<String>::new());
+        index.refresh(&agents, &RefreshOptions::QUERY).unwrap();
+        assert_eq!(keys(&index), ["antigravity:child"]);
     }
 
     #[test]

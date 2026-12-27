@@ -4,7 +4,7 @@ This file is the canonical coding-agent guidance for Slimetrail.
 
 ## Project
 
-Slimetrail uses [Slugline](https://github.com/nielsmadan/slugline) to read local sessions from
+Slimetrail uses [Slugline](https://github.com/nielsmadan/slugline) 0.6.0 from crates.io to read local sessions from
 Antigravity CLI, Claude Code, Codex, Cursor, Devin, Droid, OpenCode and Pi. Slimetrail builds a
 private incremental SQLite index and provides search, reads, session lists and timelines. The
 [CLI JSON v1 protocol](docs/user/json.md) and exit codes are the external contract. The Rust API
@@ -30,8 +30,8 @@ pinned tools into `.cache/tools` and the Lefthook hooks; it does not install `sl
 ## Architecture
 
 Start with [architecture](docs/architecture.md). Slugline owns discovery, format handling,
-exclusion matching, private database snapshots and the shared session and entry types. Use the
-revision pinned in `Cargo.toml` when checking a reader. The [native store references](docs/reference/overview.md)
+exclusion matching, private database snapshots and the shared session and entry types. Check a
+reader against the version in `Cargo.lock`. The [native store references](docs/reference/overview.md)
 record the supported formats and evidence.
 
 Slimetrail owns CLI configuration and JSON output (`src/cli.rs`, `src/dto.rs`), index protection,
@@ -49,7 +49,8 @@ Preserve these invariants:
   `Inventory.matches` for omission reporting and Slugline's `ExclusionMatcher` for index checks
   ([ADR 0008](docs/decisions/0008-scrub-excluded-sessions-by-rewriting-the-index.md)).
 - Keep reuse and append checkpoints scoped to the effective exclusion list. Recheck stored keys
-  and dependencies before serving indexed data.
+  and dependencies before serving indexed data. Follow stored Antigravity parent links within
+  each namespace when checking or clearing indexed sessions.
 - Keep the index private (0700 directory, 0600 files) and disposable. Bump the index version
   when a reader, schema or folded-text change affects stored data.
 - The library emits `RefreshEvent`s. The CLI reports progress on stderr and results on stdout.

@@ -14,8 +14,8 @@ normalized sessions, which it can always rebuild from the stores.
 ## Where the index lives
 
 The index directory is `$XDG_DATA_HOME/slimetrail`, falling back to `~/.local/share/slimetrail`.
-Use `--index-dir PATH` to override it. The current index file is `index-v9.sqlite3`, kept in WAL mode
-with `index-v9.sqlite3-wal` and `index-v9.sqlite3-shm` beside it.
+Use `--index-dir PATH` to override it. The current index file is `index-v10.sqlite3`, kept in WAL mode
+with `index-v10.sqlite3-wal` and `index-v10.sqlite3-shm` beside it.
 
 The index contains transcript text, so treat it as sensitive. Its directory must be mode 0700 and
 its files mode 0600. Slimetrail refuses an existing destination with looser permissions, a symlinked
@@ -128,12 +128,12 @@ scratch, subject to the same limits.
 
 ## Upgrades and disk space
 
-Version 9 rebuilds the index from the stores to capture Slugline's entry origins, automation flags
-and titles. Search works during the build. Run `slimetrail index` for a full refresh. Your configured
+Version 10 rebuilds the index from the stores to capture Slugline's entry origins, automation flags,
+titles and parent links. Search works during the build. Run `slimetrail index` for a full refresh. Your configured
 coverage applies to the new index. The [JSON protocol](json.md) uses version 1.
 
-Allow space for both versions during the rebuild. Once v9 has published a visible session, a later
-open with exclusive access removes older index files, including v8. Clearing
+Allow space for both versions during the rebuild. Once v10 has published a visible session, a later
+open with exclusive access removes older index files, including v8 and v9. Clearing
 [excluded sessions](excluding.md) removes index files of every other version, including newer ones.
 
 The index holds the original entry text plus search postings. On one large history it was 0.09–1.45

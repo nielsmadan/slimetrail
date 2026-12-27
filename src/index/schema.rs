@@ -11,8 +11,8 @@ use std::{
     time::Duration,
 };
 
-pub const VERSION: u32 = 9;
-pub const DATABASE: &str = "index-v9.sqlite3";
+pub const VERSION: u32 = 10;
+pub const DATABASE: &str = "index-v10.sqlite3";
 const LAYOUT: i32 = 2;
 const SIDECARS: [&str; 3] = ["-wal", "-shm", "-journal"];
 

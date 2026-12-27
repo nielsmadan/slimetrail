@@ -67,6 +67,9 @@ pub struct IndexSession {
     staging: lock::Staging,
     refreshed: BTreeSet<Agent>,
     stale: BTreeSet<Agent>,
+    antigravity_refs: bool,
+    descendants: RefCell<Option<scrub::Descendants>>,
+    deferred_antigravity: Option<BTreeSet<String>>,
 
     excluded: Cell<bool>,
     matches: RefCell<Matches>,
@@ -160,6 +163,9 @@ impl IndexSession {
             staging: owned,
             refreshed: BTreeSet::new(),
             stale: BTreeSet::new(),
+            antigravity_refs: scrub::lists_antigravity(&ctx.exclusions),
+            descendants: RefCell::new(None),
+            deferred_antigravity: None,
             lease,
         })
     }
@@ -187,6 +193,10 @@ impl IndexSession {
 
     pub(crate) const fn left_out(&self) -> bool {
         self.excluded.get()
+    }
+
+    fn checks_ancestry(&self, agent: Agent) -> bool {
+        agent == Agent::Antigravity && self.antigravity_refs
     }
 
     fn note_excluded(&self, excluded: bool) {
@@ -362,6 +372,9 @@ impl IndexSession {
 
     fn mark_refreshing(&mut self, agent: Agent) {
         self.refreshed.remove(&agent);
+        if agent == Agent::Antigravity {
+            self.deferred_antigravity = None;
+        }
     }
 
     fn mark_refreshed(&mut self, agent: Agent) {
@@ -369,7 +382,7 @@ impl IndexSession {
     }
 
     fn mark_stale(&mut self, agent: Agent) {
-        self.refreshed.remove(&agent);
+        self.mark_refreshing(agent);
         self.stale.insert(agent);
     }
 
@@ -417,6 +430,7 @@ impl IndexSession {
     fn unpin(&self) -> Result<()> {
         if !self.connection.is_autocommit() {
             self.connection.execute_batch("ROLLBACK")?;
+            self.descendants.take();
         }
         Ok(())
     }

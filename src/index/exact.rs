@@ -161,7 +161,11 @@ impl IndexSession {
         if let Ok(discovery) = &found {
             self.note_discovery(key.agent, discovery);
         }
-        select(found, key, indexed)
+        let mut selected = select(found, key, indexed);
+        if self.checks_ancestry(key.agent) && selected.raw.is_none() {
+            selected.indexed = None;
+        }
+        selected
     }
 
     fn stage_exact(

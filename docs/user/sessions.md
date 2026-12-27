@@ -167,7 +167,8 @@ is excluded even if its records overlap the window. An explicit window in the pa
 relative to today. Entries without a usable timestamp are skipped, with one counted note per source,
 and make the timeline incomplete. `--kind` does not remove timeline events.
 
-Antigravity child sessions (with a recorded parent), subagent sessions of Claude Code and Cursor
+Antigravity child sessions (with a parent in the summary or the conversation's own database),
+subagent sessions of Claude Code and Cursor
 (with a parent session or under a `subagents` path), Devin subagent sessions and OpenCode child
 sessions are left out of the timeline, even when named
 with `--session`; search still includes them. Other agents' child sessions are included. The
