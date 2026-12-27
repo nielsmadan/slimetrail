@@ -3,19 +3,18 @@ mod support;
 use serde_json::{Value, json};
 use slimetrail::{
     sources::{
-        AppendState, CachedSource, Discovery, DiscoveryCache, PREFIX_CHUNK, ParsedSession,
-        PrefixCheck, RawSession, Resume, Source, SourceState, jsonl::fingerprint, source_for,
+        AppendObserver, AppendState, PREFIX_CHUNK, ParsedSession, PrefixCheck, RawSession, Source,
+        fingerprint_paths as fingerprint, source_for,
     },
     *,
 };
 use std::{
-    collections::BTreeMap,
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
     time::{Duration, SystemTime},
 };
-use support::{an_hour_later, context};
+use support::{an_hour_later, cached, context, discover, parse};
 
 fn root(ctx: &Context, agent: Agent) -> &Path {
     match agent {
@@ -37,20 +36,6 @@ fn fixture(agent: Agent) -> String {
     )
     .unwrap()
 }
-fn discover(source: &dyn Source, ctx: &Context) -> Discovery {
-    source.discover(ctx, &DiscoveryCache::default()).unwrap()
-}
-fn parse(source: &dyn Source, raw: &RawSession) -> (ParsedSession, Vec<Entry>) {
-    let mut entries = Vec::new();
-    let parsed = source
-        .parse(raw, &mut |entry| {
-            entries.push(entry);
-            Ok(())
-        })
-        .unwrap();
-    (parsed, entries)
-}
-
 #[test]
 fn checked_in_reference_goldens_match_four_sources() {
     let dir = tempfile::tempdir().unwrap();
@@ -60,7 +45,7 @@ fn checked_in_reference_goldens_match_four_sources() {
             &root(&ctx, agent).join("project/mismatching-filename.jsonl"),
             &fixture(agent),
         );
-        let source = source_for(&ctx, agent).unwrap();
+        let source = source_for(&ctx.discovery(), agent).unwrap();
         let discovery = discover(source.as_ref(), &ctx);
         assert!(
             discovery.diagnostics.is_empty(),
@@ -120,7 +105,7 @@ fn malformed_and_truncated_records_preserve_good_entries_and_redact_content() {
             ),
         );
         let ctx = an_hour_later(&ctx, &path);
-        let source = source_for(&ctx, agent).unwrap();
+        let source = source_for(&ctx.discovery(), agent).unwrap();
         let discovery = discover(source.as_ref(), &ctx);
         let (parsed, entries) = parse(source.as_ref(), &discovery.sessions[0]);
         assert_ne!(entries, [] as [slimetrail::Entry; 0]);
@@ -141,7 +126,7 @@ fn ids_indices_and_metadata_stay_stable_across_rereads_and_append() {
     for agent in [Agent::Claude, Agent::Codex, Agent::Droid, Agent::Pi] {
         let path = root(&ctx, agent).join("session.jsonl");
         write(&path, &fixture(agent));
-        let source = source_for(&ctx, agent).unwrap();
+        let source = source_for(&ctx.discovery(), agent).unwrap();
         let discovery = discover(source.as_ref(), &ctx);
         let raw = &discovery.sessions[0];
         let (first, entries) = parse(source.as_ref(), raw);
@@ -208,7 +193,7 @@ fn claude_child_identity_parent_and_automation_are_retained() {
             .join("project/parent/subagents/agent-child.jsonl"),
         "{\"type\":\"user\",\"sessionId\":\"parent\",\"agentId\":\"child\",\"message\":\"Task\"}\n",
     );
-    let source = source_for(&ctx, Agent::Claude).unwrap();
+    let source = source_for(&ctx.discovery(), Agent::Claude).unwrap();
     let d = discover(source.as_ref(), &ctx);
     let (p, e) = parse(source.as_ref(), &d.sessions[0]);
     assert_eq!(p.session.key.id, "child");
@@ -228,13 +213,13 @@ fn locate_reads_only_files_named_after_the_session() {
             &format!("{{\"type\":\"user\",\"sessionId\":\"{id}\",\"message\":\"Hi\"}}\n"),
         );
     }
-    let source = source_for(&ctx, Agent::Claude).unwrap();
+    let source = source_for(&ctx.discovery(), Agent::Claude).unwrap();
     let key = SessionKey {
         agent: Agent::Claude,
         id: "main".into(),
     };
 
-    let found = source.locate(&ctx, &key).unwrap();
+    let found = source.locate(&ctx.discovery(), &key).unwrap();
 
     let ids: Vec<_> = found
         .sessions
@@ -258,7 +243,7 @@ fn claude_workflow_agents_are_children_of_their_session() {
             .join("project/parent/subagents/workflows/wf_1/agent-worker.jsonl"),
         "{\"type\":\"user\",\"sessionId\":\"parent\",\"agentId\":\"worker\",\"message\":\"Step\"}\n",
     );
-    let source = source_for(&ctx, Agent::Claude).unwrap();
+    let source = source_for(&ctx.discovery(), Agent::Claude).unwrap();
     let d = discover(source.as_ref(), &ctx);
     let sessions: Vec<_> = d
         .sessions
@@ -303,7 +288,7 @@ fn archive_duplicates_prefer_live_then_newest_then_path() {
         write(&copy, &fixture(agent));
         let old = SystemTime::UNIX_EPOCH + Duration::from_secs(10);
         fs::File::open(&live).unwrap().set_modified(old).unwrap();
-        let source = source_for(&ctx, agent).unwrap();
+        let source = source_for(&ctx.discovery(), agent).unwrap();
         let d = discover(source.as_ref(), &ctx);
         assert_eq!(d.sessions.len(), 1);
         assert_eq!(d.sessions[0].source, live.to_string_lossy());
@@ -327,7 +312,7 @@ fn droid_settings_fingerprint_and_parent_drive_automation() {
     let ctx = context(dir.path());
     let path = ctx.roots.droid_sessions.join("btw/child.jsonl");
     write(&path, &fixture(Agent::Droid));
-    let source = source_for(&ctx, Agent::Droid).unwrap();
+    let source = source_for(&ctx.discovery(), Agent::Droid).unwrap();
     let d = discover(source.as_ref(), &ctx);
     let before = &d.sessions[0];
     assert!(!parse(source.as_ref(), before).1[0].automated);
@@ -361,7 +346,7 @@ fn pi_renames_and_nested_sessions_are_included() {
             fixture(Agent::Pi)
         ),
     );
-    let source = source_for(&ctx, Agent::Pi).unwrap();
+    let source = source_for(&ctx.discovery(), Agent::Pi).unwrap();
     let d = discover(source.as_ref(), &ctx);
     let (p, _) = parse(source.as_ref(), &d.sessions[0]);
     assert_eq!(p.session.key.id, "pi-canonical");
@@ -373,7 +358,7 @@ fn missing_required_store_is_incomplete_and_symlinks_are_not_followed() {
     use std::os::unix::fs::symlink;
     let dir = tempfile::tempdir().unwrap();
     let ctx = context(dir.path());
-    let source = source_for(&ctx, Agent::Pi).unwrap();
+    let source = source_for(&ctx.discovery(), Agent::Pi).unwrap();
     let d = discover(source.as_ref(), &ctx);
     assert_eq!(d.diagnostics[0].code, "source_unavailable");
     assert!(d.complete_agents.is_empty());
@@ -394,29 +379,19 @@ fn changed_header_invalidates_cached_identity() {
     let ctx = context(dir.path());
     let path = ctx.roots.pi_sessions.join("date_wrong.jsonl");
     write(&path, &fixture(Agent::Pi));
-    let source = source_for(&ctx, Agent::Pi).unwrap();
-    let mut d = discover(source.as_ref(), &ctx);
-    let raw = d.sessions.remove(0);
-    let cache = DiscoveryCache {
-        by_source: BTreeMap::from([(
-            raw.source.clone(),
-            CachedSource {
-                key: raw.key,
-                source: raw.source,
-                dependencies: raw.dependencies,
-                fingerprint: raw.fingerprint,
-                state: None,
-            },
-        )]),
-        verify: false,
-    };
-    let same = source.discover(&ctx, &cache).unwrap();
+    let source = source_for(&ctx.discovery(), Agent::Pi).unwrap();
+    let cache = cached(&discover(source.as_ref(), &ctx));
+    let same = source
+        .discover_with(&ctx.discovery(), Some(&cache))
+        .unwrap();
     assert_eq!(same.sessions[0].key.id, "pi-canonical");
     write(
         &path,
         &fixture(Agent::Pi).replace("pi-canonical", "new-identity"),
     );
-    let changed = source.discover(&ctx, &cache).unwrap();
+    let changed = source
+        .discover_with(&ctx.discovery(), Some(&cache))
+        .unwrap();
     assert_eq!(changed.sessions[0].key.id, "new-identity");
     assert!(
         parse(source.as_ref(), &changed.sessions[0])
@@ -434,13 +409,18 @@ fn callback_failure_stops_streaming() {
         &ctx.roots.pi_sessions.join("session.jsonl"),
         &fixture(Agent::Pi),
     );
-    let source = source_for(&ctx, Agent::Pi).unwrap();
+    let source = source_for(&ctx.discovery(), Agent::Pi).unwrap();
     let d = discover(source.as_ref(), &ctx);
     let mut count = 0;
-    let result = source.parse(&d.sessions[0], &mut |_| {
-        count += 1;
-        Err(Error::InvalidArgument("stop".into()))
-    });
+    let result = source.parse(
+        &d.sessions[0],
+        &slugline::sources::ParseOptions::default(),
+        None,
+        &mut |_| {
+            count += 1;
+            Err(slugline::Error::InvalidArgument("stop".into()))
+        },
+    );
     assert!(result.is_err());
     assert_eq!(count, 1);
 }
@@ -455,7 +435,7 @@ fn completed_last_record_recovers_and_unknown_metadata_stays_searchable() {
         "{\"type\":\"user\",\"sessionId\":\"canonical\",\"message\":\"Hello\"}\n{\"type\":\"future_kind\",\"text\":\"Future metadata\"}\n{\"type\":\"assistant\",\"message\":",
     );
     let ctx = an_hour_later(&ctx, &path);
-    let source = source_for(&ctx, Agent::Claude).unwrap();
+    let source = source_for(&ctx.discovery(), Agent::Claude).unwrap();
     let d = discover(source.as_ref(), &ctx);
     let (p, e) = parse(source.as_ref(), &d.sessions[0]);
     assert!(!p.complete);
@@ -482,7 +462,7 @@ fn droid_hooks_are_automated_and_malformed_settings_are_explicit() {
         "{\"type\":\"session_start\",\"id\":\"session\"}\n{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"Hook output\",\"hookEventName\":\"SessionStart\"}}\n",
     );
     write(&path.with_extension("settings.json"), "malformed secret");
-    let source = source_for(&ctx, Agent::Droid).unwrap();
+    let source = source_for(&ctx.discovery(), Agent::Droid).unwrap();
     let d = discover(source.as_ref(), &ctx);
     let (p, e) = parse(source.as_ref(), &d.sessions[0]);
     assert!(e[0].automated);
@@ -499,7 +479,7 @@ fn pi_native_tool_result_has_tool_classification_and_name() {
         &ctx.roots.pi_sessions.join("project/session.jsonl"),
         "{\"type\":\"session\",\"id\":\"native\",\"parentSession\":\"/fixture/2026_parent.jsonl\"}\n{\"type\":\"message\",\"message\":{\"role\":\"toolResult\",\"toolName\":\"read\",\"content\":[{\"type\":\"text\",\"text\":\"File contents\"}]}}\n",
     );
-    let source = source_for(&ctx, Agent::Pi).unwrap();
+    let source = source_for(&ctx.discovery(), Agent::Pi).unwrap();
     let d = discover(source.as_ref(), &ctx);
     let (p, e) = parse(source.as_ref(), &d.sessions[0]);
     assert_eq!(p.session.parent.unwrap().id, "parent");
@@ -520,7 +500,7 @@ fn mixed_ringleader_archive_only_admits_identified_claude_records() {
             &fixture(agent),
         );
     }
-    let source = source_for(&ctx, Agent::Claude).unwrap();
+    let source = source_for(&ctx.discovery(), Agent::Claude).unwrap();
     let d = discover(source.as_ref(), &ctx);
     assert_eq!(d.sessions.len(), 1);
     assert_eq!(d.sessions[0].key.id, "claude-canonical");
@@ -557,7 +537,7 @@ fn codex_native_names_refresh_for_live_and_archived_sessions() {
         }
         .join("session.jsonl");
         write(&path, &fixture(Agent::Codex));
-        let source = source_for(&ctx, Agent::Codex).unwrap();
+        let source = source_for(&ctx.discovery(), Agent::Codex).unwrap();
         let before = discover(source.as_ref(), &ctx).sessions.remove(0);
         assert!(parse(source.as_ref(), &before).0.complete);
         for name in ["Named thread", "Renamed thread", "", "   "] {
@@ -632,7 +612,7 @@ fn codex_structured_tool_values_remain_searchable() {
                 &ctx.roots.codex_sessions.join("session.jsonl"),
                 &format!("{}\n{record}\n", fixture(Agent::Codex)),
             );
-            let source = source_for(&ctx, Agent::Codex).unwrap();
+            let source = source_for(&ctx.discovery(), Agent::Codex).unwrap();
             let raw = discover(source.as_ref(), &ctx).sessions.remove(0);
             let (parsed, entries) = parse(source.as_ref(), &raw);
             assert!(parsed.complete);
@@ -662,7 +642,7 @@ fn meaningful_metadata_is_preserved_across_agents() {
             &root(&ctx, agent).join("session.jsonl"),
             &format!("{}\n{extra}\n", fixture(agent)),
         );
-        let source = source_for(&ctx, agent).unwrap();
+        let source = source_for(&ctx.discovery(), agent).unwrap();
         let raw = discover(source.as_ref(), &ctx).sessions.remove(0);
         let (_, entries) = parse(source.as_ref(), &raw);
         let meta: Vec<_> = entries
@@ -688,7 +668,7 @@ fn pi_empty_and_whitespace_names_clear_native_titles() {
                 json!({"type":"session_info","name":name})
             ),
         );
-        let source = source_for(&ctx, Agent::Pi).unwrap();
+        let source = source_for(&ctx.discovery(), Agent::Pi).unwrap();
         let raw = discover(source.as_ref(), &ctx).sessions.remove(0);
         let (parsed, _) = parse(source.as_ref(), &raw);
         assert_eq!(parsed.session.title, None);
@@ -696,20 +676,27 @@ fn pi_empty_and_whitespace_names_clear_native_titles() {
     }
 }
 
-fn collect(source: &dyn Source, raw: &RawSession) -> (Result<ParsedSession>, Vec<Entry>) {
+fn collect(
+    source: &dyn Source,
+    raw: &RawSession,
+    resume: Option<(&AppendState, PrefixCheck)>,
+) -> (slugline::Result<(ParsedSession, AppendState)>, Vec<Entry>) {
     let mut entries = Vec::new();
-    let parsed = source.parse(raw, &mut |entry| {
+    let options = resume.map(|(state, _)| state.options()).unwrap_or_default();
+    let mut observer = resume.map_or_else(AppendObserver::default, |(state, check)| {
+        AppendObserver::resume(state, check)
+    });
+    let parsed = source.parse(raw, &options, Some(&mut observer), &mut |entry| {
         entries.push(entry);
         Ok(())
     });
-    (parsed, entries)
-}
-
-fn append_state(parsed: &ParsedSession) -> AppendState {
-    let Some(SourceState::Append(state)) = &parsed.state else {
-        panic!("expected an append state");
-    };
-    state.clone()
+    (
+        parsed.map(|parsed| {
+            let state = observer.finish(&parsed).unwrap();
+            (parsed, state)
+        }),
+        entries,
+    )
 }
 
 #[test]
@@ -720,10 +707,10 @@ fn resume_emits_only_new_entries_and_rejects_rewritten_prefixes() {
         let path = root(&ctx, agent).join("session.jsonl");
         let fixture = fixture(agent);
         write(&path, &fixture);
-        let source = source_for(&ctx, agent).unwrap();
-        let mut discovery = discover(source.as_ref(), &ctx);
-        let (first, entries) = parse(source.as_ref(), &discovery.sessions[0]);
-        let state = append_state(&first);
+        let source = source_for(&ctx.discovery(), agent).unwrap();
+        let discovery = discover(source.as_ref(), &ctx);
+        let (first, entries) = collect(source.as_ref(), &discovery.sessions[0], None);
+        let (_, state) = first.unwrap();
         assert_eq!(state.consumed, fixture.len() as u64);
         assert_eq!(state.lines, fixture.lines().count() as u64);
         assert_eq!(state.entries, entries.len() as u64);
@@ -745,12 +732,12 @@ fn resume_emits_only_new_entries_and_rejects_rewritten_prefixes() {
         )
         .unwrap();
         let (cold, all) = parse(source.as_ref(), &discovery.sessions[0]);
-        discovery.sessions[0].resume = Some(Resume {
-            state,
-            check: PrefixCheck::Ends,
-        });
-        let (resumed, tail) = collect(source.as_ref(), &discovery.sessions[0]);
-        let resumed = resumed.unwrap();
+        let (resumed, tail) = collect(
+            source.as_ref(),
+            &discovery.sessions[0],
+            Some((&state, PrefixCheck::Ends)),
+        );
+        let (resumed, _) = resumed.unwrap();
         assert_eq!(tail, all[entries.len()..], "{agent}");
         assert_eq!(resumed, cold, "{agent}");
         let original = fs::read_to_string(&path).unwrap();
@@ -762,9 +749,13 @@ fn resume_emits_only_new_entries_and_rejects_rewritten_prefixes() {
             .unwrap()
             .write_all(rewritten.as_bytes())
             .unwrap();
-        let (rejected, emitted) = collect(source.as_ref(), &discovery.sessions[0]);
+        let (rejected, emitted) = collect(
+            source.as_ref(),
+            &discovery.sessions[0],
+            Some((&state, PrefixCheck::Ends)),
+        );
         assert!(
-            matches!(&rejected, Err(Error::InvalidArgument(message)) if message == "append resume state no longer matches the source"),
+            matches!(&rejected, Err(slugline::Error::ResumeRejected)),
             "{agent}"
         );
         assert_eq!(emitted, [] as [Entry; 0]);
@@ -789,10 +780,10 @@ fn query_resumes_verify_the_prefix_ends_and_full_resumes_the_whole_prefix() {
         json!({"type":"user","sessionId":"long","message":"x".repeat(4000)}).to_string() + "\n";
     let lines = usize::try_from(5 * PREFIX_CHUNK).unwrap() / record.len() + 1;
     write(&path, &record.repeat(lines));
-    let source = source_for(&ctx, Agent::Claude).unwrap();
-    let mut raw = discover(source.as_ref(), &ctx).sessions.remove(0);
-    let (first, entries) = parse(source.as_ref(), &raw);
-    let state = append_state(&first);
+    let source = source_for(&ctx.discovery(), Agent::Claude).unwrap();
+    let raw = discover(source.as_ref(), &ctx).sessions.remove(0);
+    let (first, entries) = collect(source.as_ref(), &raw, None);
+    let (_, state) = first.unwrap();
     assert_eq!(state.chunks.len(), 6);
     let appended = json!({"type":"user","sessionId":"long","message":"resumed"}).to_string() + "\n";
     OpenOptions::new()
@@ -801,19 +792,13 @@ fn query_resumes_verify_the_prefix_ends_and_full_resumes_the_whole_prefix() {
         .unwrap()
         .write_all(appended.as_bytes())
         .unwrap();
-    let cold = append_state(&parse(source.as_ref(), &raw).0);
-    let mut resumed = |check| {
-        raw.resume = Some(Resume {
-            state: state.clone(),
-            check,
-        });
-        collect(source.as_ref(), &raw)
-    };
+    let cold = collect(source.as_ref(), &raw, None).0.unwrap().1;
+    let resumed = |check| collect(source.as_ref(), &raw, Some((&state, check)));
     for check in [PrefixCheck::Ends, PrefixCheck::Whole] {
         let (parsed, tail) = resumed(check);
         let spot_checked = check == PrefixCheck::Ends;
         assert_eq!(
-            append_state(&parsed.unwrap()),
+            parsed.unwrap().1,
             AppendState {
                 spot_checked,
                 ..cold.clone()
@@ -828,7 +813,9 @@ fn query_resumes_verify_the_prefix_ends_and_full_resumes_the_whole_prefix() {
     }
     assert!(!cold.spot_checked);
     assert_eq!(cold.chunks[..5], state.chunks[..5]);
-    let rejected = |result: &Result<ParsedSession>| matches!(result, Err(Error::InvalidArgument(message)) if message == "append resume state no longer matches the source");
+    let rejected = |result: &slugline::Result<(ParsedSession, AppendState)>| {
+        matches!(result, Err(slugline::Error::ResumeRejected))
+    };
     let original = fs::read(&path).unwrap();
     for offset in [100, state.consumed - PREFIX_CHUNK + 100] {
         rewrite_near(&path, offset);
@@ -847,24 +834,24 @@ fn torn_final_line_is_excluded_from_state_and_malformed_only_when_old() {
     let path = ctx.roots.claude_projects.join("project/session.jsonl");
     let fixture = fixture(Agent::Claude);
     write(&path, &format!("{fixture}{{\"type\":\"assistant\",\"mess"));
-    let source = source_for(&ctx, Agent::Claude).unwrap();
+    let source = source_for(&ctx.discovery(), Agent::Claude).unwrap();
     let raw = &discover(source.as_ref(), &ctx).sessions[0];
-    let (parsed, _) = parse(source.as_ref(), raw);
+    let (parsed, state) = collect(source.as_ref(), raw, None).0.unwrap();
     assert!(parsed.complete);
     assert!(parsed.recheck);
     assert_eq!(parsed.diagnostics, []);
-    let state = append_state(&parsed);
+
     assert_eq!(state.consumed, fixture.len() as u64);
     assert_eq!(state.malformed, 0);
     let ctx = an_hour_later(&ctx, &path);
-    let source = source_for(&ctx, Agent::Claude).unwrap();
-    let (parsed, _) = parse(source.as_ref(), raw);
+    let source = source_for(&ctx.discovery(), Agent::Claude).unwrap();
+    let (parsed, state) = collect(source.as_ref(), raw, None).0.unwrap();
     assert_eq!(
         parsed.diagnostics[0].message,
         "1 nonempty records were not valid JSON objects"
     );
     assert!(!parsed.recheck);
-    assert_eq!(append_state(&parsed).malformed, 0);
+    assert_eq!(state.malformed, 0);
 }
 
 #[test]
@@ -949,7 +936,7 @@ fn readers_classify_tool_results_duplicates_and_mixed_entries() {
                 .map(|record| record.to_string() + "\n")
                 .collect::<String>(),
         );
-        let source = source_for(&ctx, agent).unwrap();
+        let source = source_for(&ctx.discovery(), agent).unwrap();
         let discovery = discover(source.as_ref(), &ctx);
         let (_, entries) = parse(source.as_ref(), &discovery.sessions[0]);
         assert_eq!(

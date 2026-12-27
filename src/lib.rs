@@ -15,12 +15,12 @@ pub mod api;
 mod hex;
 mod read;
 mod search;
-pub mod sources;
+pub use slugline::sources;
 #[cfg(test)]
 mod testing;
 mod timeline;
 pub use api::{entries, forget, read, refresh, search, search_each, sessions, tail, timeline};
-pub(crate) use sources::{
-    AppendState, CachedSource, Discovery, DiscoveryCache, Fingerprint, ParsedSession,
-    PrivateSnapshot, RawSession, SourceState,
-};
+pub(crate) use index::{CachedSource, DiscoveryCache, SourceState};
+#[cfg(test)]
+use sources::PrivateSnapshot;
+pub(crate) use sources::{AppendState, Discovery, Fingerprint, ParsedSession, RawSession};

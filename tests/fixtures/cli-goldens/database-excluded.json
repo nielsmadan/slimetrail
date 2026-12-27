@@ -114,8 +114,8 @@
       "elapsed_ms": 0,
       "failed": 0,
       "removed": 0,
-      "reparsed": 1,
-      "reused": 1
+      "reparsed": 2,
+      "reused": 0
     },
     "diagnostics": [
       {

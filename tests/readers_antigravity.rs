@@ -4,7 +4,7 @@ mod support;
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use slimetrail::{
-    index::IndexSession,
+    index::{DATABASE, IndexSession},
     sources::{ParsedSession, source_for},
     *,
 };
@@ -12,6 +12,7 @@ use std::{
     collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 const AGENT: Agent = Agent::Antigravity;
@@ -232,15 +233,20 @@ fn native_fixture(ctx: &Context) {
 }
 
 fn direct(ctx: &Context, id: &str) -> (ParsedSession, Vec<Entry>) {
-    let source = source_for(ctx, AGENT).unwrap();
-    let found = source.locate(ctx, &key(id)).unwrap();
+    let source = source_for(&ctx.discovery(), AGENT).unwrap();
+    let found = source.locate(&ctx.discovery(), &key(id)).unwrap();
     assert_eq!(found.sessions.len(), 1, "{:?}", found.diagnostics);
     let mut entries = Vec::new();
     let parsed = source
-        .parse(&found.sessions[0], &mut |entry| {
-            entries.push(entry);
-            Ok(())
-        })
+        .parse(
+            &found.sessions[0],
+            &slugline::sources::ParseOptions::default(),
+            None,
+            &mut |entry| {
+                entries.push(entry);
+                Ok(())
+            },
+        )
         .unwrap();
     (parsed, entries)
 }
@@ -455,6 +461,301 @@ fn antigravity_child_entries_are_automated_and_inherit_recorded_parent_workspace
             .collect::<Vec<_>>(),
         [key("parent")]
     );
+}
+
+fn add_family(ctx: &Context, native: bool, include_parent: bool) {
+    let summaries = support::antigravity_summary(ctx);
+    for id in ["child", "grandchild", "visible"] {
+        summary(&summaries, id, 1, "", None);
+        let db = database(ctx, id);
+        let text = if id == "visible" {
+            "available"
+        } else {
+            "family secret"
+        };
+        Native::user(0, text).insert(&db);
+        if native && id == "child" {
+            db.execute(
+                "INSERT INTO trajectory_metadata_blob VALUES('main',?)",
+                [bytes(6, "top")],
+            )
+            .unwrap();
+        }
+    }
+    if include_parent {
+        summary(&summaries, "top", 1, "", None);
+        Native::user(0, "root").insert(&database(ctx, "top"));
+    }
+    if !native {
+        summaries
+            .execute("INSERT INTO conversation_parents VALUES('child','top')", [])
+            .unwrap();
+    }
+    summaries
+        .execute(
+            "INSERT INTO conversation_parents VALUES('grandchild','child')",
+            [],
+        )
+        .unwrap();
+    drop(summaries);
+}
+
+#[test]
+fn listing_an_antigravity_parent_clears_its_stored_descendants() {
+    for (native, include_parent) in [(false, true), (true, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path());
+        add_family(&ctx, native, include_parent);
+        let agents = BTreeSet::from([AGENT]);
+        let listing = ctx
+            .clone()
+            .with_exclusions(Exclusions::new([key("top")].into(), []).unwrap());
+        let database = ctx.index_dir.join(DATABASE);
+        let stored = || {
+            let db = Connection::open(&database).unwrap();
+            let mut rows = db.prepare("SELECT id FROM sessions ORDER BY id").unwrap();
+            rows.query_map([], |row| row.get::<_, String>(0))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+        let holds_secret = || {
+            let marker = b"family secret";
+            fs::read(&database)
+                .unwrap()
+                .windows(marker.len())
+                .any(|bytes| bytes == marker)
+        };
+        let build = || {
+            let stats = refresh(&ctx, &agents, &RefreshOptions::FULL)
+                .unwrap()
+                .data
+                .unwrap();
+            assert_eq!(stats.discovered, 3 + u64::from(include_parent));
+            assert!(holds_secret());
+        };
+        build();
+        let forgotten = forget(
+            &listing,
+            &ForgetOptions {
+                wait: Duration::from_secs(5),
+                observer: None,
+            },
+        )
+        .unwrap()
+        .data
+        .unwrap();
+        assert_eq!(forgotten.removed, 2 + u64::from(include_parent));
+        assert_eq!(forgotten.unmatched, Vec::<String>::new());
+        assert_eq!(stored(), ["visible"]);
+        assert!(!holds_secret());
+
+        let mut waiting = IndexSession::open(&listing).unwrap();
+        build();
+        let writer = fs::File::open(ctx.index_dir.join("writer.lock")).unwrap();
+        writer.try_lock().unwrap();
+        let options = RefreshOptions {
+            wait: Duration::ZERO,
+            ..RefreshOptions::QUERY
+        };
+        assert!(waiting.refresh(&agents, &options).unwrap().incomplete);
+        let mut visible = Vec::new();
+        waiting
+            .visit_sessions(&mut |session| {
+                visible.push(session.key.id);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(visible, Vec::<String>::new());
+        for id in ["child", "grandchild"] {
+            assert_eq!(waiting.session(&key(id)).unwrap(), None);
+            waiting
+                .visit_entries(&key(id), &mut |_| panic!("returned a listed descendant"))
+                .unwrap();
+        }
+        drop(writer);
+        drop(waiting);
+
+        let result = tail(
+            &listing,
+            &key("visible"),
+            &TailOptions {
+                max_entries: 1,
+                kinds: BTreeSet::new(),
+            },
+        )
+        .unwrap();
+        assert_eq!(texts(&result.data.unwrap().entries), ["available"]);
+        assert_eq!(stored(), ["visible"]);
+    }
+}
+
+#[test]
+fn a_stale_read_checks_stored_parents_even_under_the_same_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx =
+        context(dir.path()).with_exclusions(Exclusions::new([key("top")].into(), []).unwrap());
+    let summaries = support::antigravity_summary(&ctx);
+    for id in ["child", "visible"] {
+        summary(&summaries, id, 1, "", None);
+        Native::user(0, id).insert(&database(&ctx, id));
+    }
+    let agents = BTreeSet::from([AGENT]);
+    refresh(&ctx, &agents, &RefreshOptions::FULL).unwrap();
+    let mut waiting = IndexSession::open(&ctx).unwrap();
+    let writer = fs::File::open(ctx.index_dir.join("writer.lock")).unwrap();
+    writer.try_lock().unwrap();
+    let db = Connection::open(ctx.index_dir.join(DATABASE)).unwrap();
+    db.execute(
+        "UPDATE sessions SET metadata=json_set(metadata,'$.parent',json(?1)) WHERE id='child'",
+        [serde_json::to_string(&key("top")).unwrap()],
+    )
+    .unwrap();
+    drop(db);
+    let options = RefreshOptions {
+        wait: Duration::ZERO,
+        ..RefreshOptions::QUERY
+    };
+    assert!(waiting.refresh(&agents, &options).unwrap().incomplete);
+    let mut visible = Vec::new();
+    waiting
+        .visit_sessions(&mut |session| {
+            visible.push(session.key.id);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(visible, ["visible"]);
+    assert_eq!(waiting.session(&key("child")).unwrap(), None);
+    waiting
+        .visit_entries(&key("child"), &mut |_| {
+            panic!("returned a listed descendant")
+        })
+        .unwrap();
+}
+
+#[test]
+fn antigravity_parent_links_stay_within_their_index_namespace() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    add_family(&ctx, true, false);
+    let mut other = context(&dir.path().join("other"));
+    other.index_dir.clone_from(&ctx.index_dir);
+    let summaries = support::antigravity_summary(&other);
+    summary(&summaries, "child", 1, "", Some("independent"));
+    Native::user(0, "other namespace").insert(&database(&other, "child"));
+    let agents = BTreeSet::from([AGENT]);
+    for store in [&ctx, &other] {
+        refresh(store, &agents, &RefreshOptions::FULL).unwrap();
+    }
+    let listing = ctx.with_exclusions(Exclusions::new([key("top")].into(), []).unwrap());
+    let forgotten = forget(
+        &listing,
+        &ForgetOptions {
+            wait: Duration::from_secs(5),
+            observer: None,
+        },
+    )
+    .unwrap()
+    .data
+    .unwrap();
+    assert_eq!(forgotten.removed, 2);
+    let stats = refresh(&other, &agents, &RefreshOptions::FULL)
+        .unwrap()
+        .data
+        .unwrap();
+    assert_eq!(stats.reused, 1);
+    let mut kept = Vec::new();
+    entries(
+        &other,
+        &key("child"),
+        &RefreshOptions::QUERY,
+        &mut |entry| {
+            kept.push(entry.text);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(kept, ["other namespace"]);
+}
+
+#[test]
+fn incomplete_antigravity_discovery_with_a_list_withholds_unseen_sessions() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    let summaries = support::antigravity_summary(&ctx);
+    summary(&summaries, "child", 1, "", None);
+    summary(&summaries, "visible", 1, "", None);
+    Native::user(0, "available").insert(&database(&ctx, "visible"));
+    let db = database(&ctx, "child");
+    Native::user(0, "family secret").insert(&db);
+    let listing = ctx
+        .clone()
+        .with_exclusions(Exclusions::new([key("top")].into(), []).unwrap());
+    let stats = refresh(&listing, &BTreeSet::from([AGENT]), &RefreshOptions::FULL)
+        .unwrap()
+        .data
+        .unwrap();
+    assert_eq!(stats.reparsed, 2);
+    db.execute(
+        "INSERT INTO trajectory_metadata_blob VALUES('main',?)",
+        [bytes(5, "top")],
+    )
+    .unwrap();
+    drop(db);
+    fs::write(
+        ctx.roots.antigravity_data.join("conversations/broken.db"),
+        "unreadable",
+    )
+    .unwrap();
+
+    let gated = RefreshOptions {
+        build: BuildPolicy::Limit {
+            max_ms: 0,
+            admission: Admission::PerAgent,
+        },
+        ..RefreshOptions::QUERY
+    };
+    let deferred = sessions(&listing, &filter(), &gated).unwrap();
+    assert!(deferred.incomplete);
+    let deferred_ids: Vec<_> = deferred
+        .data
+        .unwrap()
+        .into_iter()
+        .map(|session| session.key.id)
+        .collect();
+    assert_eq!(deferred_ids, ["visible"]);
+
+    let mut emitted = Vec::new();
+    let result = entries(
+        &listing,
+        &key("child"),
+        &RefreshOptions::QUERY,
+        &mut |entry| {
+            emitted.push(entry.text);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(result.incomplete);
+    assert_eq!(result.data, None);
+    assert_eq!(emitted, Vec::<String>::new());
+    let hits = search(
+        &listing,
+        &support::search_options("family secret", filter()),
+        &RefreshOptions::QUERY,
+    )
+    .unwrap();
+    assert!(hits.incomplete);
+    assert_eq!(hits.data.unwrap().count, 0);
+    let selected = sessions(&listing, &filter(), &RefreshOptions::QUERY).unwrap();
+    assert!(selected.incomplete);
+    let ids: Vec<_> = selected
+        .data
+        .unwrap()
+        .into_iter()
+        .map(|session| session.key.id)
+        .collect();
+    assert_eq!(ids, ["broken", "visible"]);
 }
 
 #[test]
@@ -781,13 +1082,7 @@ fn antigravity_fractional_timestamps_exclude_stale_context_for_identical_prompts
     logs(&ctx, "rewind", "transcript_full.jsonl", &[latest, stale]);
     let (parsed, entries) = direct(&ctx, "rewind");
     assert!(parsed.complete, "{:?}", parsed.diagnostics);
-    assert_eq!(
-        texts(&entries),
-        [
-            "same prompt",
-            "<ADDITIONAL_METADATA>current context</ADDITIONAL_METADATA>"
-        ]
-    );
+    assert_eq!(texts(&entries), ["same prompt", "current context"]);
 }
 
 #[test]
@@ -840,13 +1135,7 @@ fn antigravity_literal_request_tags_and_ambiguous_context() {
     );
     let (parsed, entries) = direct(&ctx, "literal");
     assert!(parsed.complete);
-    assert_eq!(
-        texts(&entries),
-        [
-            prompt,
-            "<ADDITIONAL_METADATA>known context</ADDITIONAL_METADATA>"
-        ]
-    );
+    assert_eq!(texts(&entries), [prompt, "known context"]);
     assert!(entries[1].automated);
     logs(
         &ctx,
@@ -1150,12 +1439,17 @@ fn antigravity_secondary_transcript_change_rejects_mixed_parse() {
             "<USER_REQUEST>prompt</USER_REQUEST>",
         )],
     );
-    let source = source_for(&ctx, AGENT).unwrap();
-    let found = source.locate(&ctx, &key("legacy")).unwrap();
-    let result = source.parse(&found.sessions[0], &mut |_| {
-        fs::write(&compact, "replacement\n").unwrap();
-        Ok(())
-    });
+    let source = source_for(&ctx.discovery(), AGENT).unwrap();
+    let found = source.locate(&ctx.discovery(), &key("legacy")).unwrap();
+    let result = source.parse(
+        &found.sessions[0],
+        &slugline::sources::ParseOptions::default(),
+        None,
+        &mut |_| {
+            fs::write(&compact, "replacement\n").unwrap();
+            Ok(())
+        },
+    );
     assert!(result.is_err());
     let (parsed, entries) = direct(&ctx, "legacy");
     assert!(!parsed.complete);
@@ -1211,7 +1505,7 @@ fn antigravity_legacy_gaps_and_duplicate_versions_retain_available_steps() {
 }
 
 #[test]
-fn antigravity_code_action_exports_and_unsupported_native_views() {
+fn antigravity_code_action_exports_and_damaged_native_steps() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = context(dir.path());
     let summaries = support::antigravity_summary(&ctx);
@@ -1253,17 +1547,26 @@ fn antigravity_code_action_exports_and_unsupported_native_views() {
     summary(&summaries, "view", 1, "", None);
     let view = database(&ctx, "view");
     view.execute_batch("DROP TABLE steps; CREATE VIEW steps AS SELECT 0 AS idx,14 AS step_type,3 AS status,X'00' AS step_payload").unwrap();
-    let result = tail(
-        &ctx,
-        &key("view"),
-        &TailOptions {
-            max_entries: 1,
-            kinds: BTreeSet::new(),
-        },
-    )
-    .unwrap();
-    assert!(result.incomplete);
-    assert!(result.data.is_none());
+    let check_empty = |code: &str| {
+        let result = tail(
+            &ctx,
+            &key("view"),
+            &TailOptions {
+                max_entries: 1,
+                kinds: BTreeSet::new(),
+            },
+        )
+        .unwrap();
+        assert!(result.incomplete);
+        assert_eq!(result.diagnostics.len(), 1);
+        assert_eq!(result.diagnostics[0].code, code);
+        let empty = result.data.unwrap();
+        assert_eq!(empty.session.key, key("view"));
+        assert_eq!(empty.entries, [] as [Entry; 0]);
+    };
+    check_empty("malformed_records");
+    view.execute_batch("DROP VIEW steps").unwrap();
+    check_empty("source_unavailable");
 }
 
 #[test]
@@ -1323,8 +1626,8 @@ fn antigravity_discovered_metadata_cannot_be_combined_with_a_later_rewrite() {
     summary(&summaries, "changed", 1, "", None);
     let db = database(&ctx, "changed");
     Native::user(0, "old prompt").insert(&db);
-    let source = source_for(&ctx, AGENT).unwrap();
-    let found = source.locate(&ctx, &key("changed")).unwrap();
+    let source = source_for(&ctx.discovery(), AGENT).unwrap();
+    let found = source.locate(&ctx.discovery(), &key("changed")).unwrap();
     db.execute("DELETE FROM steps", []).unwrap();
     Native::user(0, "new prompt").insert(&db);
     let folder = ctx.roots.antigravity_data.join("annotations");
@@ -1333,10 +1636,15 @@ fn antigravity_discovered_metadata_cannot_be_combined_with_a_later_rewrite() {
     let mut entries = Vec::new();
     assert!(
         source
-            .parse(&found.sessions[0], &mut |entry| {
-                entries.push(entry);
-                Ok(())
-            })
+            .parse(
+                &found.sessions[0],
+                &slugline::sources::ParseOptions::default(),
+                None,
+                &mut |entry| {
+                    entries.push(entry);
+                    Ok(())
+                }
+            )
             .is_err()
     );
     assert_eq!(entries, [] as [Entry; 0]);

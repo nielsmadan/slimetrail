@@ -3,10 +3,7 @@ mod support;
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use slimetrail::{
-    sources::{
-        CachedSource, Discovery, DiscoveryCache, ParsedSession, RawSession, Source, source_for,
-        sqlite,
-    },
+    sources::{source_for, sqlite},
     *,
 };
 use std::{
@@ -15,7 +12,7 @@ use std::{
     os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
 };
-use support::{an_hour_later, context};
+use support::{an_hour_later, cached, context, discover, parse};
 
 fn write(path: &Path, text: &str) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -57,47 +54,6 @@ fn hex(value: &Value) -> String {
         })
 }
 
-fn empty_cache() -> DiscoveryCache {
-    DiscoveryCache::default()
-}
-
-fn cached(discovery: &Discovery) -> DiscoveryCache {
-    DiscoveryCache {
-        by_source: discovery
-            .sessions
-            .iter()
-            .map(|r| {
-                (
-                    r.source.clone(),
-                    CachedSource {
-                        key: r.key.clone(),
-                        source: r.source.clone(),
-                        dependencies: r.dependencies.clone(),
-                        fingerprint: r.fingerprint.clone(),
-                        state: None,
-                    },
-                )
-            })
-            .collect(),
-        verify: false,
-    }
-}
-
-fn discover(source: &dyn Source, ctx: &Context) -> Discovery {
-    source.discover(ctx, &empty_cache()).unwrap()
-}
-
-fn parse(source: &dyn Source, raw: &RawSession) -> (ParsedSession, Vec<Entry>) {
-    let mut entries = Vec::new();
-    let parsed = source
-        .parse(raw, &mut |e| {
-            entries.push(e);
-            Ok(())
-        })
-        .unwrap();
-    (parsed, entries)
-}
-
 fn files(database: &Path) -> Vec<Option<(u64, Vec<u8>)>> {
     sqlite::dependencies(database)
         .into_iter()
@@ -116,7 +72,7 @@ fn cursor_matches_the_reference_golden() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = context(dir.path());
     cursor(&ctx, "main");
-    let source = source_for(&ctx, Agent::Cursor).unwrap();
+    let source = source_for(&ctx.discovery(), Agent::Cursor).unwrap();
     let discovery = discover(source.as_ref(), &ctx);
     assert_eq!(discovery.complete_agents, [Agent::Cursor].into());
     let (parsed, entries) = parse(source.as_ref(), &discovery.sessions[0]);
@@ -299,7 +255,7 @@ fn cursor_inherits_child_cwd_and_preserves_missing_companion_state() {
         &child,
         "{\"role\":\"user\",\"message\":{\"content\":\"child prompt\"}}\n",
     );
-    let source = source_for(&ctx, Agent::Cursor).unwrap();
+    let source = source_for(&ctx.discovery(), Agent::Cursor).unwrap();
     let first = discover(source.as_ref(), &ctx);
     assert_eq!(first.sessions.len(), 2);
     let child = first.sessions.iter().find(|r| r.key.id == "child").unwrap();
@@ -331,10 +287,12 @@ fn cursor_metadata_and_database_only_changes_refresh_subagent_flags() {
     let ctx = context(dir.path());
     let (_, meta) = cursor(&ctx, "main");
     let writer = cursor_store(&meta, &json!({"name":"Store title"}));
-    let source = source_for(&ctx, Agent::Cursor).unwrap();
+    let source = source_for(&ctx.discovery(), Agent::Cursor).unwrap();
     let first = discover(source.as_ref(), &ctx);
     assert!(!parse(source.as_ref(), &first.sessions[0]).1[0].automated);
-    let unchanged = source.discover(&ctx, &cached(&first)).unwrap();
+    let unchanged = source
+        .discover_with(&ctx.discovery(), Some(&cached(&first)))
+        .unwrap();
     assert!(unchanged.sessions[0].snapshot.is_none());
     writer
         .execute(
@@ -342,7 +300,9 @@ fn cursor_metadata_and_database_only_changes_refresh_subagent_flags() {
             [hex(&json!({"name":"Store title", "subagentInfo":{}}))],
         )
         .unwrap();
-    let changed = source.discover(&ctx, &cached(&first)).unwrap();
+    let changed = source
+        .discover_with(&ctx.discovery(), Some(&cached(&first)))
+        .unwrap();
     assert_ne!(
         first.sessions[0].fingerprint,
         changed.sessions[0].fingerprint
@@ -355,7 +315,9 @@ fn cursor_metadata_and_database_only_changes_refresh_subagent_flags() {
         &meta,
         "{\"cwd\":\"/new/location\",\"title\":\"Changed title\"}",
     );
-    let renamed = source.discover(&ctx, &cached(&changed)).unwrap();
+    let renamed = source
+        .discover_with(&ctx.discovery(), Some(&cached(&changed)))
+        .unwrap();
     let parsed = parse(source.as_ref(), &renamed.sessions[0]).0;
     assert_eq!(parsed.session.title.as_deref(), Some("Changed title"));
     assert_eq!(parsed.session.cwd, Some("/new/location".into()));
@@ -379,7 +341,7 @@ fn cursor_partial_transcripts_and_metadata_errors_are_sanitized() {
         ),
     );
     let ctx = an_hour_later(&ctx, &transcript);
-    let source = source_for(&ctx, Agent::Cursor).unwrap();
+    let source = source_for(&ctx.discovery(), Agent::Cursor).unwrap();
     let discovery = discover(source.as_ref(), &ctx);
     let (parsed, entries) = parse(source.as_ref(), &discovery.sessions[0]);
     assert_eq!(entries.len(), 3);
@@ -402,7 +364,7 @@ fn unsupported_cursor_text_is_reported_and_transcript_symlinks_are_skipped() {
     let (transcript, _) = cursor(&ctx, "main");
     write(&transcript.with_extension("txt"), "user:\nlegacy data");
     symlink(&transcript, transcript.with_file_name("alias.jsonl")).unwrap();
-    let source = source_for(&ctx, Agent::Cursor).unwrap();
+    let source = source_for(&ctx.discovery(), Agent::Cursor).unwrap();
     let discovery = discover(source.as_ref(), &ctx);
     assert_eq!(discovery.sessions.len(), 1);
     assert!(discovery.complete_agents.is_empty());
@@ -414,7 +376,7 @@ fn cursor_wrapper_parses_full_month_negative_offsets_and_utc() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = context(dir.path());
     let (transcript, _) = cursor(&ctx, "main");
-    let source = source_for(&ctx, Agent::Cursor).unwrap();
+    let source = source_for(&ctx.discovery(), Agent::Cursor).unwrap();
     for (time, expected) in [
         (
             "November 16, 2026, 1:23 AM (UTC-5:30)",
@@ -438,8 +400,8 @@ fn cursor_companion_directory_symlink_reports_incomplete() {
     let unrelated = dir.path().join("unrelated");
     fs::rename(meta.parent().unwrap(), &unrelated).unwrap();
     symlink(&unrelated, ctx.roots.cursor_chats.join("main")).unwrap();
-    let source = source_for(&ctx, Agent::Cursor).unwrap();
-    let found = source.discover(&ctx, &DiscoveryCache::default()).unwrap();
+    let source = source_for(&ctx.discovery(), Agent::Cursor).unwrap();
+    let found = discover(source.as_ref(), &ctx);
     assert!(found.sessions.is_empty());
     assert!(found.complete_agents.is_empty());
     assert_eq!(found.diagnostics[0].code, "source_unavailable");
@@ -462,7 +424,7 @@ fn cursor_entries_of_only_tool_results_are_tool_results() {
             .map(|r| r.to_string() + "\n")
             .collect::<String>(),
     );
-    let source = source_for(&ctx, Agent::Cursor).unwrap();
+    let source = source_for(&ctx.discovery(), Agent::Cursor).unwrap();
     let discovery = discover(source.as_ref(), &ctx);
     let (_, entries) = parse(source.as_ref(), &discovery.sessions[0]);
     assert_eq!(

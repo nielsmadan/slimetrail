@@ -1,14 +1,15 @@
 # check-agent-logs reference reader
 
-Loadout's `skills/check-agent-logs/scripts/search_agent_logs.py` is the Python reader slimetrail's
-JSONL readers were checked against. Its output generates the synthetic goldens
-(`tests/fixtures/jsonl/generate.py` and `tests/fixtures/query/generate.py` take the script's path as
-their first argument). Regenerating them means reviewing the intentional differences below, not
-treating the script's output as authoritative for every field.
+Loadout's `skills/check-agent-logs/scripts/search_agent_logs.py` supplied the original Python
+reference for synthetic JSONL and query fixtures. The generators
+[`jsonl/generate.py`](../../tests/fixtures/jsonl/generate.py) and
+[`query/generate.py`](../../tests/fixtures/query/generate.py) take the script's path as their
+first argument. Review differences against Slugline and the [CLI goldens](../../tests/fixtures/cli-goldens/README.md)
+before updating expected values.
 
 ## Differences from the reference script
 
-These are the specific compatibility boundaries, not an exemption for unlisted discrepancies.
+These differences affect callers moving to Slimetrail.
 
 1. Default search is a literal substring; the script's regex behavior needs `--regex`. Rust regex
    syntax and simple case folding can differ from Python's, and zero-width matches are ignored. The
@@ -21,8 +22,8 @@ These are the specific compatibility boundaries, not an exemption for unlisted d
    differing all-agent and explicit-selector failure exits.
 4. Non-string Codex tool arguments and results render as deterministic insertion-order JSON, not
    Python `repr`; string payloads stay strings.
-5. The mixed ringleader archive is routed by format: Claude, Codex, Cursor, Droid and Pi transcripts
-   are read as archived sessions of their own agent. Native Codex archives are also read.
+5. Slimetrail routes recognized Antigravity, Claude, Codex, Cursor, Droid and Pi transcripts in
+   the mixed ringleader archive to their own readers. It also reads native Codex archives.
 6. Cursor legacy text transcripts produce incomplete coverage with an `unsupported_transcript`
    diagnostic. Cursor tool output comes from the supported JSONL records.
 7. Native `thinking` and `reasoning` blocks become metadata with subtype `reasoning`. Content arrays
@@ -33,5 +34,8 @@ These are the specific compatibility boundaries, not an exemption for unlisted d
 8. Search coverage defaults to `compact`, which the script does not have: reasoning is not searched
    and only the last 2 KB of each tool result is, so a default search can miss matches the script
    finds. `coverage = "full"` searches all text except duplicated Claude `toolUseResult` values.
-9. Agents are selected with `--agent NAME[,NAME…]` (repeatable; `all`, `current`) instead of the
-   script's `--claude` … `--pi`, `--all` and `--current` flags.
+9. Use `--agent NAME[,NAME…]` for agent selection. Repeat the flag or choose `all` or `current`.
+   The script used separate flags such as `--claude`, `--pi`, `--all` and `--current`.
+10. Slugline splits reminders, commands and output from user text. It treats Codex environment
+    context and skills as automated metadata. Entry locations, scores, derived titles and prompt
+    counts can change.

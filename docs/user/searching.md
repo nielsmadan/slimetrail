@@ -136,12 +136,13 @@ directory is not expanded.
 refs' agents are read. A ref that matches no session gives an empty result, not an error.
 
 `--branch` matches the branch the agent recorded, exactly and case-sensitively. Cursor and Devin
-record no branch, so their sessions never match it. An empty `--branch` is ignored. Archived
-sessions are those read from Codex's archived sessions or the ringleader archive.
+record no branch, so their sessions never match it. An empty `--branch` is ignored. `--archived`
+covers the ringleader archive, Codex's native archive and sessions marked archived by
+Antigravity CLI or OpenCode.
 
-`--days` uses **source freshness**, not conversation timestamps: the file's modification time for
-file-backed sessions, and the native update time for database-backed ones. A session you touched
-recently but whose conversation is older still counts.
+`--days` uses **source freshness**. File-backed sessions use modification times. Devin and OpenCode
+use native update times. Antigravity CLI also considers summary updates, conversation files and
+step timestamps. A recently changed session can match even when its conversation is older.
 
 An empty result in `siblings` scope without `--app` or `--session` adds a `siblings_scope` note
 naming the parent directory that was searched and suggesting `--scope all`. Use `--scope all` when
@@ -175,9 +176,12 @@ appear as session metadata. `--days` can be combined with them and still tests s
 ## Ranking
 
 Results are grouped by session. A session's score sums its non-overlapping occurrences, weighted
-**native title 5, message 3, metadata 2, tool 1**. Only titles the agent stored count as titles; a
-title slimetrail derived from the first prompt is shown but never matched. `--kind` alone does not
-exclude native-title matches.
+**native title 5, message 3, metadata 2, tool 1**. Only native titles count as titles. Slimetrail
+displays derived titles and scores their text where it occurs in entries. `--kind` alone keeps
+native-title matches.
+
+A term in a Claude system reminder or Codex environment record scores as metadata. A term in the
+question scores as a message. `--human-only` matches just the question in this example.
 
 | `--sort` | Order |
 | --- | --- |
@@ -234,7 +238,7 @@ snippets have no entry number. JSON adds a [parallel array](json.md#command-data
 changing the snippet strings. Refs-only output is unchanged.
 
 The number is a zero-based position among the session's normalized entries, the same `index`
-printed by `entries`. It is not a permanent ID; a rewrite can move it or make it refer to a different
+printed by `entries`. A rewrite or reader upgrade can move it or make it refer to a different
 entry. Re-run the search if the target is stale. See [read an entry window](sessions.md#read-an-entry-window).
 
 ## Print only refs

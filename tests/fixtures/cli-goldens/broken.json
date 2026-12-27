@@ -33,7 +33,8 @@
           "archived": false,
           "branch": "feature",
           "by_kind": {
-            "message": 4,
+            "message": 2,
+            "meta": 2,
             "tool": 2
           },
           "cwd": "/fixture/project",
@@ -44,11 +45,11 @@
           "matches": 6,
           "parent_ref": null,
           "ref": "claude:claude-canonical",
-          "score": 14,
+          "score": 12,
           "snippets": [
             "[user/tool] Shell {\"command\": \"echo needle\", \"cwd\": \"/fixture\"} result needle",
             "[user/tool] Shell {\"command\": \"echo needle\", \"cwd\": \"/fixture\"} result needle",
-            "[user/message] <system-reminder>needle reminder text</system-reminder> Please find the needle."
+            "[user/meta] needle reminder text"
           ],
           "source": "/fixture/store/claude/projects/project/claude-canonical.jsonl",
           "title": "Native title"

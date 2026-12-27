@@ -60,8 +60,12 @@ treat missing data from a partial result as proof that something does not exist.
 | `coverage_rebuild_pending` | A coverage change was interrupted. `sessions` and `timeline` report it with exit 1 until `slimetrail index` completes the rebuild; retrying does not clear it. | Search scans the stores instead and reports it as informational. |
 | `unsupported_legacy_store` | The selected OpenCode store uses the 1.x format. | Start OpenCode 2 to migrate the store. |
 | `migration_pending` | The OpenCode move to the 2.x schema is unfinished. | OpenCode 2.x rows remain available; start OpenCode 2 to complete migration. |
-| `unsupported_transcript` | Available records cannot establish complete transcript coverage, including opaque Antigravity CLI histories and unverifiable export supplements. | Returns the text the reader can establish, with exit 1. |
-| `source_unavailable`, `malformed_metadata`, … | A selected store, or a file in it, could not be read or parsed. | Names the agent and source when known. An unreadable or malformed Codex title index is reported once per agent. |
+| `unsupported_transcript` | Available records cannot establish complete transcript coverage, including opaque Antigravity CLI histories and unverifiable export supplements. | Returns available text with exit 1. |
+| `source_unavailable`, `metadata_unavailable` | A store, file or metadata source could not be read consistently. | Names the agent and source when known. A damaged Antigravity database can yield entries from exports or an empty conversation. |
+| `malformed_records`, `malformed_metadata` | The reader found invalid records or metadata. | Returns usable data. A malformed native Antigravity step can leave a conversation with zero entries. |
+
+An unreadable or malformed Codex title index produces one shared diagnostic. A cached partial
+session keeps its diagnostics and exit 1 until the source changes or a required recheck succeeds.
 
 When nothing selected has data to answer from, `data` is the command's empty shape: `{"count": 0,
 "sessions": []}` for `sessions`, `{"sessions": [], "daily_active_minutes": {}}` for `timeline`.
@@ -74,13 +78,13 @@ cannot take the shared lifecycle lock within 5 s, or cannot get the index to its
 
 For an exact `read`, `entries` or `tail` ref that does not exist, a complete inventory produces a
 fatal not-found error. If the inventory is partial, `read` returns `data: null`, and `entries` and
-`tail` return empty entries with `session: null`, all incomplete. `tail` takes its inventory only
-from the transcripts it reads to find the session; see [read the last
-entries](sessions.md#read-the-last-entries). A ref that was indexed earlier can still be
-returned while discovery is incomplete; if discovery finds a replacement at the same path, the old
-entries are excluded. On an incomplete window read, a missing, hidden or unrenderable target
-returns `data: null` with exit 1. A renderable target can return a partial page; unrenderable
-neighbors are omitted and invalid optional session timestamps are null, with diagnostics.
+`tail` return empty entries with `session: null`, all incomplete. A known session with zero readable
+entries can still carry a session object. See [read the last entries](sessions.md#read-the-last-entries).
+
+`read` and `entries` can return an earlier indexed session during incomplete discovery. A
+replacement at the same path displaces its old entries. On an incomplete window read, a missing,
+hidden or unrenderable target returns `data: null` with exit 1. A renderable target can return a
+partial page with invalid optional timestamps set to null and unrenderable neighbors omitted.
 
 ## Informational diagnostics
 
@@ -178,14 +182,18 @@ merges overlapping spans across sessions rather than summing them.
 | Field | Meaning |
 | --- | --- |
 | `index` | Zero-based position among the session's normalized entries |
-| `source_id` | Stable through unchanged rereads and appends, not through arbitrary rewrites |
+| `source_id` | Source-specific identifier stable across unchanged rereads and ordinary appends with the same reader |
 | `timestamp` | Original timestamp string when present, otherwise an RFC 3339 fallback, or null |
 | `timestamp_ms` | UTC epoch milliseconds, or null; can be null while `timestamp` is set |
 | `role` | String |
 | `kind` | `message`, `tool` or `meta` |
 | `subtype`, `tool_name` | String or null; reasoning and compaction are `meta` entries with a subtype |
-| `automated` | Boolean; true for subagent and automation sessions and for injected or hook content, which do not count as a person's prompts |
-| `text` | Full original text |
+| `automated` | Boolean marking automated content such as subagent prompts, injected context and hooks |
+| `text` | Full normalized entry text |
+
+The Rust API exposes each entry's `origin` alongside `automated`. JSON v1 carries the fields in
+this table. A reader upgrade can change entry boundaries, titles, locations, search scores and
+timeline prompt counts. See [reading and listing sessions](sessions.md#stream-entries).
 
 ## Streamed entries
 

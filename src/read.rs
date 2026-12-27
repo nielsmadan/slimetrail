@@ -173,6 +173,7 @@ mod tests {
             subtype: None,
             tool_name: None,
             automated: false,
+            origin: slugline::EntryOrigin::Unknown,
             text: "private synthetic marker".into(),
             searchable: Searchable::Text,
         };

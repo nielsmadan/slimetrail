@@ -112,64 +112,6 @@ pub struct EntryDto {
     pub text: String,
 }
 
-impl SessionKey {
-    pub fn reference(&self) -> String {
-        format!("{}:{}", self.agent, self.id)
-    }
-}
-
-impl Agent {
-    pub const ALL: [Self; 8] = [
-        Self::Antigravity,
-        Self::Claude,
-        Self::Codex,
-        Self::Cursor,
-        Self::Devin,
-        Self::Droid,
-        Self::Opencode,
-        Self::Pi,
-    ];
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Antigravity => "antigravity",
-            Self::Claude => "claude",
-            Self::Codex => "codex",
-            Self::Cursor => "cursor",
-            Self::Devin => "devin",
-            Self::Droid => "droid",
-            Self::Opencode => "opencode",
-            Self::Pi => "pi",
-        }
-    }
-}
-
-impl std::fmt::Display for Agent {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl Kind {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Message => "message",
-            Self::Tool => "tool",
-            Self::Meta => "meta",
-        }
-    }
-}
-
-impl std::str::FromStr for Agent {
-    type Err = crate::Error;
-    fn from_str(value: &str) -> Result<Self> {
-        Self::ALL
-            .into_iter()
-            .find(|agent| agent.as_str() == value)
-            .ok_or_else(|| crate::Error::InvalidArgument("unknown agent".into()))
-    }
-}
-
 impl Coverage {
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -257,20 +199,6 @@ impl std::str::FromStr for Archived {
             .into_iter()
             .find(|archived| archived.as_str() == value)
             .ok_or_else(|| crate::Error::InvalidArgument("archived is invalid".into()))
-    }
-}
-
-impl std::str::FromStr for SessionKey {
-    type Err = crate::Error;
-    fn from_str(value: &str) -> Result<Self> {
-        let (agent, id) = value
-            .split_once(':')
-            .filter(|(_, id)| !id.is_empty())
-            .ok_or_else(|| crate::Error::InvalidArgument("expected agent:id".into()))?;
-        Ok(Self {
-            agent: agent.parse()?,
-            id: id.into(),
-        })
     }
 }
 

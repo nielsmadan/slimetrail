@@ -7,9 +7,11 @@
 
 **Format marker.** `session`.
 
-**Identity.** A filename guess never replaces a known header identity.
+**Identity.** The header ID takes precedence over the filename. A parent can come from
+`parentSessionId` or `parentSession`. The header and a `subagents` path can mark the session
+automated. Unknown records with text can become automated metadata.
 
-**Appends.** A transcript that only grew is parsed from where the last parse stopped.
+**Appends.** A plain transcript can [resume at the last complete newline](../architecture.md#append-mode).
 
 **Evidence.** Synthetic fixtures generated from the check-agent-logs reader; see
 [overview](overview.md#how-the-evidence-was-established).

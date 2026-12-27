@@ -4,13 +4,11 @@ use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use slimetrail::{
     index::{self, IndexSession},
-    sources::{
-        CachedSource, Discovery, DiscoveryCache, ParsedSession, RawSession, Source, source_for,
-    },
+    sources::{ParsedSession, RawSession, source_for},
     *,
 };
 use std::{collections::BTreeSet, fs, os::unix::fs::PermissionsExt, path::Path};
-use support::{context_at, opencode_session, opencode_store as store};
+use support::{cached, context_at, discover, opencode_session, opencode_store as store, parse};
 
 fn context(base: &Path) -> Context {
     context_at(base).without_codex_home().build()
@@ -105,23 +103,8 @@ fn mapping_session(connection: &Connection) {
     );
 }
 
-fn discover(source: &dyn Source, ctx: &Context) -> Discovery {
-    source.discover(ctx, &DiscoveryCache::default()).unwrap()
-}
-
-fn parse(source: &dyn Source, raw: &RawSession) -> (ParsedSession, Vec<Entry>) {
-    let mut entries = Vec::new();
-    let parsed = source
-        .parse(raw, &mut |entry| {
-            entries.push(entry);
-            Ok(())
-        })
-        .unwrap();
-    (parsed, entries)
-}
-
 fn parsed(ctx: &Context, id: &str) -> (ParsedSession, Vec<Entry>) {
-    let source = source_for(ctx, Agent::Opencode).unwrap();
+    let source = source_for(&ctx.discovery(), Agent::Opencode).unwrap();
     let found = discover(source.as_ref(), ctx);
     let raw = found.sessions.iter().find(|r| r.key.id == id).unwrap();
     parse(source.as_ref(), raw)
@@ -450,34 +433,20 @@ fn opencode_reuses_unchanged_snapshot_and_rereads_changes() {
     let ctx = context(dir.path());
     let connection = store(&ctx);
     opencode_session(&connection, "main", "initial prompt");
-    let source = source_for(&ctx, Agent::Opencode).unwrap();
+    let source = source_for(&ctx.discovery(), Agent::Opencode).unwrap();
     let initial = discover(source.as_ref(), &ctx);
-    let cache = DiscoveryCache {
-        by_source: initial
-            .sessions
-            .iter()
-            .map(|raw| {
-                (
-                    raw.source.clone(),
-                    CachedSource {
-                        key: raw.key.clone(),
-                        source: raw.source.clone(),
-                        dependencies: raw.dependencies.clone(),
-                        fingerprint: raw.fingerprint.clone(),
-                        state: None,
-                    },
-                )
-            })
-            .collect(),
-        verify: false,
-    };
-    let unchanged = source.discover(&ctx, &cache).unwrap();
+    let cache = cached(&initial);
+    let unchanged = source
+        .discover_with(&ctx.discovery(), Some(&cache))
+        .unwrap();
     assert_eq!(unchanged.sessions.len(), 1);
     assert!(unchanged.sessions.iter().all(|raw| raw.snapshot.is_none()));
     connection
         .execute("UPDATE session_v2 SET title='Renamed'", [])
         .unwrap();
-    let changed = source.discover(&ctx, &cache).unwrap();
+    let changed = source
+        .discover_with(&ctx.discovery(), Some(&cache))
+        .unwrap();
     assert!(changed.sessions.iter().all(|raw| raw.snapshot.is_some()));
     assert_eq!(
         parse(source.as_ref(), &changed.sessions[0])
@@ -511,7 +480,7 @@ fn opencode_malformed_rows_are_diagnosed_without_indexing_payloads() {
 fn opencode_missing_legacy_and_pending_migration_discovery_states() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = context(dir.path());
-    let source = source_for(&ctx, Agent::Opencode).unwrap();
+    let source = source_for(&ctx.discovery(), Agent::Opencode).unwrap();
     let missing = discover(source.as_ref(), &ctx);
     assert!(missing.complete_agents.is_empty());
     assert_eq!(missing.diagnostics[0].code, "source_unavailable");
@@ -665,7 +634,7 @@ fn opencode_unsupported_columns_are_source_unavailable() {
         .unwrap()
         .execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE session_v2(id TEXT); CREATE TABLE session_message(id TEXT);")
         .unwrap();
-    let source = source_for(&ctx, Agent::Opencode).unwrap();
+    let source = source_for(&ctx.discovery(), Agent::Opencode).unwrap();
     let broken = discover(source.as_ref(), &ctx);
     assert!(broken.complete_agents.is_empty());
     assert_eq!(broken.diagnostics[0].code, "source_unavailable");
@@ -784,8 +753,6 @@ fn clone_raw(raw: &RawSession) -> RawSession {
         dependencies: raw.dependencies.clone(),
         fingerprint: raw.fingerprint.clone(),
         snapshot: raw.snapshot.clone(),
-        antigravity_metadata: raw.antigravity_metadata.clone(),
-        resume: raw.resume.clone(),
     }
 }
 
@@ -795,7 +762,7 @@ fn opencode_migration_completion_matrix() {
     let ctx = context(dir.path());
     let connection = store(&ctx);
     opencode_session(&connection, "main", "visible during migration");
-    let source = source_for(&ctx, Agent::Opencode).unwrap();
+    let source = source_for(&ctx.discovery(), Agent::Opencode).unwrap();
     connection
         .execute_batch(
             "INSERT INTO session(id) VALUES('legacy');
@@ -947,7 +914,7 @@ fn opencode_shared_snapshots_and_pinned_raw_sessions() {
     let connection = store(&ctx);
     opencode_session(&connection, "a", "first prompt");
     opencode_session(&connection, "b", "second prompt");
-    let source = source_for(&ctx, Agent::Opencode).unwrap();
+    let source = source_for(&ctx.discovery(), Agent::Opencode).unwrap();
     let initial = discover(source.as_ref(), &ctx);
     assert_eq!(initial.sessions.len(), 2);
     let first = initial.sessions[0].snapshot.as_ref().unwrap();
@@ -1055,7 +1022,7 @@ fn opencode_discovery_edge_cases_are_source_unavailable_or_malformed() {
             .unwrap()
             .execute_batch(&format!("PRAGMA journal_mode=WAL; {schema}"))
             .unwrap();
-        let source = source_for(&ctx, Agent::Opencode).unwrap();
+        let source = source_for(&ctx.discovery(), Agent::Opencode).unwrap();
         let found = discover(source.as_ref(), &ctx);
         assert_eq!(found.diagnostics[0].code, "source_unavailable", "{name}");
         assert!(found.complete_agents.is_empty(), "{name}");
@@ -1065,7 +1032,7 @@ fn opencode_discovery_edge_cases_are_source_unavailable_or_malformed() {
     let ctx = context(dir.path());
     fs::create_dir_all(ctx.roots.opencode_db.parent().unwrap()).unwrap();
     fs::write(&ctx.roots.opencode_db, b"not a sqlite database").unwrap();
-    let source = source_for(&ctx, Agent::Opencode).unwrap();
+    let source = source_for(&ctx.discovery(), Agent::Opencode).unwrap();
     assert_eq!(
         discover(source.as_ref(), &ctx).diagnostics[0].code,
         "source_unavailable"
@@ -1077,7 +1044,7 @@ fn opencode_discovery_edge_cases_are_source_unavailable_or_malformed() {
     drop(connection);
     fs::create_dir_all(&ctx.roots.opencode_legacy_storage).unwrap();
     fs::set_permissions(&ctx.roots.opencode_db, fs::Permissions::from_mode(0o000)).unwrap();
-    let source = source_for(&ctx, Agent::Opencode).unwrap();
+    let source = source_for(&ctx.discovery(), Agent::Opencode).unwrap();
     let found = discover(source.as_ref(), &ctx);
     assert_eq!(found.diagnostics[0].code, "source_unavailable");
 }

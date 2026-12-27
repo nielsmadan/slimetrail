@@ -753,7 +753,7 @@ fn configure(cli: &Cli, path: &Path) -> Result<(config::Config, Option<Exclusion
     let exclusions = [&cli.common.exclude_file, &stored.exclude_file]
         .into_iter()
         .flatten()
-        .map(|list| Exclusions::load(list))
+        .map(|list| slimetrail::exclude::load(list))
         .reduce(|all, list| Ok(all?.union(list?)))
         .transpose()?;
     let Some(coverage) = coverage else {
@@ -2123,6 +2123,7 @@ mod tests {
                 subtype: None,
                 tool_name: None,
                 automated: false,
+                origin: slugline::EntryOrigin::Unknown,
                 text: "synthetic text".into(),
                 searchable: slimetrail::Searchable::Text,
             })?;

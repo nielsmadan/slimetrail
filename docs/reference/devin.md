@@ -31,12 +31,12 @@ content hash of every row the parse reads.
 **Inventory.** Every refresh snapshots the database and enumerates its sessions, even when nothing
 changed, because cached sessions alone cannot prove the inventory is complete.
 
-**Exclusion list.** A listed session takes its subagents with it, because their messages sit among
-its rows. For a listed subagent, only the nodes on the other chains, followed through
-`summarized_from`, are read.
+**Exclusion list.** Listing a parent covers its subagents. Listing one child leaves the main
+chain and visible siblings available. Slugline follows those chains through `summarized_from`
+and limits change detection and content hashes to their reachable nodes.
 
 **Timeline.** Subagent child sessions are excluded from timeline spans, because their activity
 happens inside the parent session.
 
-**Evidence.** No reference reader exists. Expected entries in `tests/readers_devin.rs` were
-hand-written from probe sessions of Devin CLI 3000.14.
+**Evidence.** The expected entries in `tests/readers_devin.rs` were hand-written from probe
+sessions of Devin CLI 3000.14.

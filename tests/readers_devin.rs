@@ -4,14 +4,11 @@ use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use slimetrail::{
     index::{self, IndexSession},
-    sources::{
-        CachedSource, Discovery, DiscoveryCache, ParsedSession, RawSession, Source, SourceState,
-        source_for,
-    },
+    sources::{ParsedSession, source_for},
     *,
 };
 use std::{collections::BTreeSet, fs, path::Path};
-use support::{context_at, devin_store as store};
+use support::{cached, context_at, devin_store as store, discover, parse};
 
 fn context(base: &Path) -> Context {
     context_at(base).without_codex_home().build()
@@ -175,23 +172,8 @@ fn main_session(connection: &Connection, id: &str) {
     }
 }
 
-fn discover(source: &dyn Source, ctx: &Context) -> Discovery {
-    source.discover(ctx, &DiscoveryCache::default()).unwrap()
-}
-
-fn parse(source: &dyn Source, raw: &RawSession) -> (ParsedSession, Vec<Entry>) {
-    let mut entries = Vec::new();
-    let parsed = source
-        .parse(raw, &mut |e| {
-            entries.push(e);
-            Ok(())
-        })
-        .unwrap();
-    (parsed, entries)
-}
-
 fn parsed(ctx: &Context, id: &str) -> (ParsedSession, Vec<Entry>) {
-    let source = source_for(ctx, Agent::Devin).unwrap();
+    let source = source_for(&ctx.discovery(), Agent::Devin).unwrap();
     let found = discover(source.as_ref(), ctx);
     let raw = found.sessions.iter().find(|r| r.key.id == id).unwrap();
     parse(source.as_ref(), raw)
@@ -389,33 +371,19 @@ fn devin_reuses_unchanged_snapshot_and_rereads_changes() {
     let ctx = context(dir.path());
     let connection = store(&ctx);
     main_session(&connection, "main");
-    let source = source_for(&ctx, Agent::Devin).unwrap();
+    let source = source_for(&ctx.discovery(), Agent::Devin).unwrap();
     let initial = discover(source.as_ref(), &ctx);
-    let cache = DiscoveryCache {
-        by_source: initial
-            .sessions
-            .iter()
-            .map(|r| {
-                (
-                    r.source.clone(),
-                    CachedSource {
-                        key: r.key.clone(),
-                        source: r.source.clone(),
-                        dependencies: r.dependencies.clone(),
-                        fingerprint: r.fingerprint.clone(),
-                        state: None,
-                    },
-                )
-            })
-            .collect(),
-        verify: false,
-    };
-    let unchanged = source.discover(&ctx, &cache).unwrap();
+    let cache = cached(&initial);
+    let unchanged = source
+        .discover_with(&ctx.discovery(), Some(&cache))
+        .unwrap();
     assert!(unchanged.sessions.iter().all(|r| r.snapshot.is_none()));
     connection
         .execute("UPDATE sessions SET title='Renamed'", [])
         .unwrap();
-    let changed = source.discover(&ctx, &cache).unwrap();
+    let changed = source
+        .discover_with(&ctx.discovery(), Some(&cache))
+        .unwrap();
     assert!(changed.sessions.iter().all(|r| r.snapshot.is_some()));
     assert_eq!(
         parse(source.as_ref(), &changed.sessions[0])
@@ -454,7 +422,7 @@ fn devin_malformed_and_unlinked_nodes_are_diagnosed() {
 fn devin_missing_store_and_unsupported_schema_are_incomplete() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = context(dir.path());
-    let source = source_for(&ctx, Agent::Devin).unwrap();
+    let source = source_for(&ctx.discovery(), Agent::Devin).unwrap();
     let missing = discover(source.as_ref(), &ctx);
     assert!(missing.complete_agents.is_empty());
     assert_eq!(missing.diagnostics[0].code, "source_unavailable");
@@ -840,7 +808,7 @@ fn devin_fingerprint_and_content_hash_encoding_is_pinned() {
             [],
         )
         .unwrap();
-    let source = source_for(&ctx, Agent::Devin).unwrap();
+    let source = source_for(&ctx.discovery(), Agent::Devin).unwrap();
     let found = discover(source.as_ref(), &ctx);
     let by_id = |id: &str| {
         found
@@ -872,12 +840,6 @@ fn devin_fingerprint_and_content_hash_encoding_is_pinned() {
         ),
     ] {
         let (parsed, _) = parse(source.as_ref(), by_id(id));
-        assert_eq!(
-            parsed.state,
-            Some(SourceState::Content {
-                sha256: sha256.into()
-            }),
-            "{id}"
-        );
+        assert_eq!(parsed.content_hash.as_deref(), Some(sha256), "{id}");
     }
 }

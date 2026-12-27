@@ -168,6 +168,7 @@ fn timestamp_dto_preserves_original_offset_and_falls_back_to_utc() {
         subtype: None,
         tool_name: None,
         automated: false,
+        origin: slugline::EntryOrigin::Unknown,
         text: "synthetic 🐌".into(),
         searchable: Searchable::Text,
     };

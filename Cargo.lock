@@ -590,9 +590,27 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "slugline",
  "tempfile",
  "thiserror",
  "toml",
+]
+
+[[package]]
+name = "slugline"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e46ec350a062ccf69cabbd00033379917babdcd79575184129ba36d1a941f1a0"
+dependencies = [
+ "jiff",
+ "rusqlite",
+ "rustix",
+ "ruzstd",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
 ]
 
 [[package]]

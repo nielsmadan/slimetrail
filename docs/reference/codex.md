@@ -9,22 +9,26 @@ every zstd frame while reading. When a plain `<name>.jsonl` sits beside one, the
 session and the compressed copy is ignored. A rollout decompressed during a refresh is reread from
 its plain file. Compressed rollouts are always reparsed in full.
 
-**Read.** Header identity, message, tool and reasoning records, native and ringleader-archived
-rollouts.
+**Read.** Header identity, messages, tools and reasoning from live and archived rollouts.
+User records beginning with `<environment_context>` or `<skill>` become automated metadata.
+They remain searchable and the next eligible question can supply the derived title.
 
 **Format marker.** `session_meta`.
 
-**Identity.** A child session's ID is distinct from its parent's `session_id`.
+**Identity.** The header identifies the thread. Parent links can come from `parent_thread_id`,
+`forked_from_id`, spawn metadata or a distinct `session_id`. Spawned threads and execution
+sessions carry automated entries.
 
-**Titles.** Title records in `session_index.jsonl` are applied on every parse; a later record for
-the same session wins, including an empty title. A rename invalidates only the renamed session, and
-a new thread appended to the index leaves the others cached. An unreadable title index is reported
-once per refresh as `source_unavailable`, and malformed title records once as `malformed_metadata`;
-sessions keep their earlier titles meanwhile. A title index that ends in a line still being written
-makes every Codex session parsed meanwhile reread on the next refresh.
+**Titles.** The last `thread_name` in `session_index.jsonl` wins. A blank name clears the native
+title. A rename invalidates only that session's cached title. An unreadable index produces
+`source_unavailable` and unchanged sessions keep their earlier names. A changed rollout can
+temporarily show a derived title. Slimetrail rechecks sessions parsed during the outage or while
+the index ends in a partially written record. Malformed title records give one
+`malformed_metadata` diagnostic per agent.
 
-**Tool payloads.** Non-string tool arguments and results render as deterministic, insertion-order
-JSON, not Python `repr`; string payloads stay strings.
+**Tools.** Function and custom tool calls include the name and arguments or input. Their outputs
+are separate tool results. Structured payloads render as JSON in insertion order. Strings stay
+literal.
 
 **Exclusion list.** A rollout and its `.jsonl.zst` copy count as one path. A listed title index is
 treated as missing. A child thread's file name does not contain its root's ID, so it has to be listed

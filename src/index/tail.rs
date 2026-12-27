@@ -1,11 +1,11 @@
 use super::{
-    exact::{found, missing, parse_verified, select},
+    exact::{found, missing, select},
     lock, refresh, scrub,
 };
 use crate::{
     Context, Diagnostic, Entry, Envelope, Error, RawSession, RefreshOptions, Result, SessionKey,
     TailOptions, TailResult, exclude,
-    sources::{Source, reads_databases, source_at},
+    sources::{Source, source_for, source_for_in},
 };
 use std::collections::VecDeque;
 
@@ -15,16 +15,24 @@ pub(crate) fn tail(
     options: &TailOptions,
 ) -> Result<Envelope<TailResult>> {
     scrub::ensure_existing(ctx, RefreshOptions::QUERY.wait)?;
-    ctx.exclusions.check(key)?;
-    let staging = reads_databases(key.agent)
-        .then(|| snapshot_staging(ctx))
-        .transpose()?;
-    let reader = source_at(
-        ctx,
-        staging.as_ref().map(|staging| staging.path.as_path()),
+    crate::exclude::check(&ctx.exclusions, key)?;
+    let staging = matches!(
         key.agent,
+        crate::Agent::Antigravity
+            | crate::Agent::Cursor
+            | crate::Agent::Devin
+            | crate::Agent::Opencode
     )
-    .ok_or_else(|| Error::InvalidArgument("unknown session agent".into()))?;
+    .then(|| snapshot_staging(ctx))
+    .transpose()?;
+    let discovery = ctx.discovery();
+    let reader = staging
+        .as_ref()
+        .map_or_else(
+            || source_for(&discovery, key.agent),
+            |staging| source_for_in(&discovery, key.agent, &staging.path),
+        )
+        .ok_or_else(|| Error::InvalidArgument("unknown session agent".into()))?;
     read(reader.as_ref(), ctx, key, options)
 }
 
@@ -46,14 +54,14 @@ fn read(
     key: &SessionKey,
     options: &TailOptions,
 ) -> Result<Envelope<TailResult>> {
-    let first = select(reader.locate(ctx, key), key, None);
+    let first = select(super::inventory(reader, ctx, None, Some(key)), key, None);
     let Some(raw) = first.raw else {
         return none(first.diagnostics, first.excluded);
     };
     if let Some(read) = last_entries(reader, &raw, options) {
         return Ok(finish(read, first.diagnostics));
     }
-    let retry = select(reader.locate(ctx, key), key, None);
+    let retry = select(super::inventory(reader, ctx, None, Some(key)), key, None);
     let mut diagnostics = retry.diagnostics;
     let source = match retry.raw {
         Some(raw) => match last_entries(reader, &raw, options) {
@@ -94,12 +102,13 @@ fn last_entries(
     options: &TailOptions,
 ) -> Option<LastEntries> {
     let mut kept = VecDeque::new();
-    let parsed = parse_verified(reader, raw, 0, &mut |entry| {
-        keep(&mut kept, entry, options);
-        Ok(())
-    })
-    .ok()
-    .flatten()?;
+    let refresh::Verified { parsed, .. } =
+        refresh::parse_verified(reader, raw, None, false, &mut |entry| {
+            keep(&mut kept, entry, options);
+            Ok(())
+        })
+        .ok()
+        .flatten()?;
     Some(LastEntries {
         result: TailResult {
             session: parsed.session,
@@ -124,11 +133,11 @@ fn keep(kept: &mut VecDeque<Entry>, entry: Entry, options: &TailOptions) {
 mod tests {
     use super::*;
     use crate::{
-        Agent, DiscoveryCache, Kind,
-        sources::{Discovery, ParsedSession, source_for},
+        Agent, Kind,
+        sources::{Discovery, ParsedSession},
         testing::context,
     };
-    use std::{cell::Cell, collections::BTreeSet, fs, path::Path};
+    use std::{collections::BTreeSet, fs, path::Path, sync::Mutex};
 
     enum Fault {
         WrongKey,
@@ -140,7 +149,7 @@ mod tests {
 
     struct Faulty {
         reader: Box<dyn Source>,
-        faults_left: Cell<usize>,
+        faults_left: Mutex<usize>,
         fault: Fault,
     }
 
@@ -148,11 +157,20 @@ mod tests {
         fn agent(&self) -> Agent {
             self.reader.agent()
         }
-        fn discover(&self, ctx: &Context, previous: &DiscoveryCache) -> Result<Discovery> {
-            self.reader.discover(ctx, previous)
+        fn discover_with(
+            &self,
+            ctx: &slugline::DiscoveryContext,
+            previous: Option<&dyn slugline::sources::DiscoveryLookup>,
+        ) -> slugline::Result<Discovery> {
+            self.reader.discover_with(ctx, previous)
         }
-        fn locate(&self, ctx: &Context, key: &SessionKey) -> Result<Discovery> {
-            self.reader.locate(ctx, key)
+        fn inventory(
+            &self,
+            ctx: &slugline::DiscoveryContext,
+            lookup: Option<&dyn slugline::sources::DiscoveryLookup>,
+            key: Option<&SessionKey>,
+        ) -> slugline::Result<slugline::Inventory> {
+            self.reader.inventory(ctx, lookup, key)
         }
         fn transcript<'a>(&self, raw: &'a RawSession) -> Option<&'a Path> {
             self.reader.transcript(raw)
@@ -160,18 +178,23 @@ mod tests {
         fn parse(
             &self,
             raw: &RawSession,
-            emit: &mut dyn FnMut(Entry) -> Result<()>,
-        ) -> Result<ParsedSession> {
-            let faulty = self.faults_left.get() > 0;
-            self.faults_left
-                .set(self.faults_left.get().saturating_sub(1));
+            options: &slugline::sources::ParseOptions,
+            observer: Option<&mut dyn slugline::sources::ParseObserver>,
+            emit: &mut dyn FnMut(Entry) -> slugline::Result<()>,
+        ) -> slugline::Result<ParsedSession> {
+            let mut left = self.faults_left.lock().unwrap();
+            let faulty = *left > 0;
+            *left = left.saturating_sub(1);
+            drop(left);
             let gap = faulty && matches!(self.fault, Fault::Gap);
-            let mut parsed = self.reader.parse(raw, &mut |mut entry| {
-                if gap {
-                    entry.index += 1;
-                }
-                emit(entry)
-            })?;
+            let mut parsed = self
+                .reader
+                .parse(raw, options, observer, &mut |mut entry| {
+                    if gap {
+                        entry.index += 1;
+                    }
+                    emit(entry)
+                })?;
             if faulty && matches!(self.fault, Fault::WrongKey) {
                 parsed.session.key.id = "other".into();
             }
@@ -213,8 +236,8 @@ mod tests {
 
     fn faulty(ctx: &Context, fault: Fault, faults: usize) -> Faulty {
         Faulty {
-            reader: source_for(ctx, Agent::Claude).unwrap(),
-            faults_left: Cell::new(faults),
+            reader: source_for(&ctx.discovery(), Agent::Claude).unwrap(),
+            faults_left: Mutex::new(faults),
             fault,
         }
     }
@@ -228,6 +251,17 @@ mod tests {
 
     fn texts(result: &TailResult) -> Vec<&str> {
         result.entries.iter().map(|e| e.text.as_str()).collect()
+    }
+
+    #[test]
+    fn tail_resolves_relative_store_roots_against_the_context_cwd() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut ctx, key) = fixture(dir.path());
+        let root = &ctx.roots.claude_projects;
+        ctx.roots.claude_projects = root.strip_prefix(&ctx.cwd).unwrap().into();
+        let result = tail(&ctx, &key, &options(1)).unwrap();
+        assert!(!result.incomplete, "{:?}", result.diagnostics);
+        assert_eq!(texts(&result.data.unwrap()), ["third"]);
     }
 
     #[test]
@@ -308,14 +342,23 @@ mod tests {
     fn window(options: &TailOptions) -> Vec<String> {
         let dir = tempfile::tempdir().unwrap();
         let (ctx, key) = fixture(dir.path());
-        let reader = source_for(&ctx, Agent::Claude).unwrap();
-        let raw = reader.locate(&ctx, &key).unwrap().sessions.remove(0);
+        let reader = source_for(&ctx.discovery(), Agent::Claude).unwrap();
+        let raw = reader
+            .locate(&ctx.discovery(), &key)
+            .unwrap()
+            .sessions
+            .remove(0);
         let mut kept = VecDeque::new();
         reader
-            .parse(&raw, &mut |entry| {
-                keep(&mut kept, entry, options);
-                Ok(())
-            })
+            .parse(
+                &raw,
+                &slugline::sources::ParseOptions::default(),
+                None,
+                &mut |entry| {
+                    keep(&mut kept, entry, options);
+                    Ok(())
+                },
+            )
             .unwrap();
         kept.into_iter().map(|e| e.text).collect()
     }
