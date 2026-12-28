@@ -1,11 +1,12 @@
 use super::{
     IndexSession,
     coverage::{parse_searchable, searchable_name, searchable_start, stored_split},
-    schema, scrub,
+    lock, schema, scrub,
 };
 use crate::{
     Agent, CachedSource, Coverage, Diagnostic, DiscoveryCache, Entry, EntryFilter, Error, Kind,
     RawSession, Result, Searchable, Session, SessionKey, SourceState, TitleOrigin,
+    exclude::MultiMatcher,
 };
 use rusqlite::{Connection, OptionalExtension, Row, params, types::ValueRef};
 use serde::{Deserialize, Serialize};
@@ -100,14 +101,38 @@ fn fts_candidate_sql(join: &str) -> String {
     )
 }
 
+fn multi_candidate_filter() -> String {
+    format!(
+        "(x.agent,x.namespace) IN (SELECT key,value FROM json_each(?1)) AND (x.agent,x.id) IN (SELECT json_extract(value,'$.agent'),json_extract(value,'$.id') FROM json_each(?2)) AND {}",
+        kind_filter(3)
+    )
+}
+
+fn multi_fts_candidate_sql(join: &str) -> String {
+    format!(
+        "SELECT x.agent,x.id,x.document_id FROM search_fts {join} search_documents x ON x.document_id=search_fts.rowid AND x.has_nul=0 AND {} WHERE search_fts MATCH ?4",
+        multi_candidate_filter()
+    )
+}
+
 static FTS_CANDIDATE_SQL: LazyLock<String> = LazyLock::new(|| fts_candidate_sql("CROSS JOIN"));
 // Count all FTS matches when deciding whether to scan recent sessions directly.
 static RECENT_FTS_CANDIDATE_SQL: LazyLock<String> =
     LazyLock::new(|| fts_candidate_sql("LEFT JOIN"));
+static MULTI_FTS_CANDIDATE_SQL: LazyLock<String> =
+    LazyLock::new(|| multi_fts_candidate_sql("CROSS JOIN"));
+static MULTI_RECENT_FTS_CANDIDATE_SQL: LazyLock<String> =
+    LazyLock::new(|| multi_fts_candidate_sql("LEFT JOIN"));
 static NUL_CANDIDATE_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT x.agent,x.id,x.document_id FROM search_documents x INDEXED BY documents_nul WHERE x.has_nul=1 AND {}",
         candidate_filter()
+    )
+});
+static MULTI_NUL_CANDIDATE_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT x.agent,x.id,x.document_id FROM search_documents x INDEXED BY documents_nul WHERE x.has_nul=1 AND {}",
+        multi_candidate_filter()
     )
 });
 
@@ -259,7 +284,7 @@ fn cached(
 ) -> Result<BTreeMap<String, (CachedSource, Vec<Diagnostic>)>> {
     let mut statement = connection.prepare("SELECT s.id,s.source,s.dependencies,s.fingerprint,s.state,s.diagnostics FROM sources s JOIN sessions t ON t.namespace=s.namespace AND t.agent=s.agent AND t.id=s.id AND t.source=s.source WHERE s.namespace=?1 AND s.agent=?2 AND s.status IN (?3,?4) AND s.recheck=?5 AND s.policy=?6")?;
     let mut rows = statement.query(params![
-        index.namespace,
+        index.namespace_for(agent),
         agent.as_str(),
         SourceStatus::Fresh.as_str(),
         SourceStatus::Partial.as_str(),
@@ -321,14 +346,18 @@ pub(super) fn begin_run(connection: &Connection) -> Result<i64> {
 
 pub(super) fn published(
     connection: &Connection,
-    namespace: &str,
+    namespaces: &lock::Namespaces,
     agents: &BTreeSet<Agent>,
     since: i64,
 ) -> Result<Option<Vec<Diagnostic>>> {
     let mut statement = connection.prepare("SELECT diagnostics FROM refresh_runs WHERE namespace=?1 AND agent=?2 AND published=generation AND published_seq>?3")?;
     let mut diagnostics = Vec::new();
     for agent in agents {
-        let mut rows = statement.query(params![namespace, agent.to_string(), since])?;
+        let mut rows = statement.query(params![
+            namespaces.for_agent(*agent),
+            agent.to_string(),
+            since
+        ])?;
         let Some(row) = rows.next()? else {
             return Ok(None);
         };
@@ -478,7 +507,7 @@ pub(super) fn source(
     state: Option<&SourceState>,
 ) -> Result<()> {
     connection.execute("INSERT INTO sources(namespace,agent,source,id,dependencies,fingerprint,status,recheck,diagnostics,generation,state,policy) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12) ON CONFLICT(namespace,agent,source) DO UPDATE SET id=excluded.id,dependencies=excluded.dependencies,fingerprint=excluded.fingerprint,status=excluded.status,recheck=excluded.recheck,diagnostics=excluded.diagnostics,generation=excluded.generation,state=excluded.state,policy=excluded.policy",
-        params![index.namespace,raw.key.agent.as_str(),raw.source,raw.key.id,encode(&raw.dependencies)?,encode(&raw.fingerprint)?,status.as_str(),status.recheck(),encode(&diagnostics)?,generation,state.map(encode_state).transpose()?,index.policy])?;
+        params![index.namespace_for(raw.key.agent),raw.key.agent.as_str(),raw.source,raw.key.id,encode(&raw.dependencies)?,encode(&raw.fingerprint)?,status.as_str(),status.recheck(),encode(&diagnostics)?,generation,state.map(encode_state).transpose()?,index.policy])?;
     Ok(())
 }
 
@@ -844,16 +873,19 @@ impl IndexSession {
         }
         let matcher = self.matcher()?;
         let sql = format!(
-            "SELECT x.metadata,s.dependencies,s.policy FROM sessions x {VISIBLE} ORDER BY x.agent,x.id"
+            "SELECT x.metadata,s.dependencies,s.policy FROM sessions x {VISIBLE} AND x.agent=?2 ORDER BY x.id"
         );
         let mut statement = self.connection.prepare(&sql)?;
-        let mut rows = statement.query([&self.namespace])?;
-        while let Some(row) = rows.next()? {
-            let session: Session = decode(&row.get::<_, String>(0)?)?;
-            if self.readable(session.key.agent)
-                && !self.withholds(&session.key, row, matcher.as_ref())?
-            {
-                emit(session)?;
+        for agent in Agent::ALL {
+            if !self.readable(agent) {
+                continue;
+            }
+            let mut rows = statement.query((self.namespace_for(agent), agent.as_str()))?;
+            while let Some(row) = rows.next()? {
+                let session: Session = decode(&row.get::<_, String>(0)?)?;
+                if !self.withholds(&session.key, row, matcher.as_ref())? {
+                    emit(session)?;
+                }
             }
         }
         Ok(())
@@ -866,14 +898,18 @@ impl IndexSession {
     fn session_with(
         &self,
         key: &SessionKey,
-        matcher: Option<&slugline::ExclusionMatcher<'_>>,
+        matcher: Option<&MultiMatcher<'_>>,
     ) -> Result<Option<Session>> {
         self.ready(key.agent)?;
         let sql = format!(
             "SELECT x.metadata,s.dependencies,s.policy FROM sessions x {VISIBLE} AND x.agent=?2 AND x.id=?3"
         );
         let mut statement = self.connection.prepare(&sql)?;
-        let mut rows = statement.query((&self.namespace, key.agent.to_string(), &key.id))?;
+        let mut rows = statement.query((
+            self.namespace_for(key.agent),
+            key.agent.to_string(),
+            &key.id,
+        ))?;
         let Some(row) = rows.next()? else {
             return Ok(None);
         };
@@ -883,26 +919,28 @@ impl IndexSession {
         decode(&row.get::<_, String>(0)?).map(Some)
     }
 
-    pub(crate) fn matcher(&self) -> Result<Option<slugline::ExclusionMatcher<'_>>> {
+    pub(crate) fn matcher(&self) -> Result<Option<MultiMatcher<'_>>> {
         let ctx = &self.context;
         if ctx.exclusions.is_empty() {
             return Ok(None);
         }
         self.pin()?;
-        Ok(Some(ctx.exclusions.matcher(&ctx.roots, &ctx.cwd)))
+        Ok(Some(MultiMatcher::new(
+            &ctx.exclusions,
+            &self.matcher_roots,
+            &ctx.cwd,
+        )))
     }
 
     fn matching_ancestor(&self, key: &SessionKey) -> Result<crate::Exclusions> {
+        let namespace = self.namespace_for(Agent::Antigravity);
         let mut cached = self.descendants.borrow_mut();
         if let Some(descendants) = cached.as_ref() {
-            return descendants.matching(&self.namespace, key);
+            return descendants.matching(namespace, key);
         }
-        let descendants = scrub::Descendants::load(
-            &self.connection,
-            Some(&self.namespace),
-            &self.context.exclusions,
-        )?;
-        let matching = descendants.matching(&self.namespace, key)?;
+        let descendants =
+            scrub::Descendants::load(&self.connection, Some(namespace), &self.context.exclusions)?;
+        let matching = descendants.matching(namespace, key)?;
         *cached = Some(descendants);
         Ok(matching)
     }
@@ -912,7 +950,7 @@ impl IndexSession {
         &self,
         key: &SessionKey,
         row: &Row<'_>,
-        matcher: Option<&slugline::ExclusionMatcher<'_>>,
+        matcher: Option<&MultiMatcher<'_>>,
     ) -> Result<bool> {
         let Some(matcher) = matcher else {
             return Ok(false);
@@ -936,11 +974,7 @@ impl IndexSession {
                 .is_some_and(|seen| !seen.contains(&key.id)))
     }
 
-    fn unreadable(
-        &self,
-        key: &SessionKey,
-        matcher: Option<&slugline::ExclusionMatcher<'_>>,
-    ) -> Result<bool> {
+    fn unreadable(&self, key: &SessionKey, matcher: Option<&MultiMatcher<'_>>) -> Result<bool> {
         if self.context.exclusions.is_empty() {
             return Ok(false);
         }
@@ -985,11 +1019,12 @@ impl IndexSession {
             "SELECT x.entry_index,x.source_id,x.timestamp,x.timestamp_raw,x.role,x.kind,x.subtype,x.tool_name,x.automated,x.text||x.text_tail,x.searchable,x.origin FROM entries x {VISIBLE} AND x.agent=?2 AND x.id=?3{predicate} ORDER BY x.entry_index"
         );
         let mut statement = self.connection.prepare(&sql)?;
+        let namespace = self.namespace_for(key.agent);
         let agent = key.agent.to_string();
         let mut rows = if let Some((start, end)) = sqlite_bounds {
-            statement.query((&self.namespace, &agent, &key.id, start, end))?
+            statement.query((namespace, &agent, &key.id, start, end))?
         } else {
-            statement.query((&self.namespace, &agent, &key.id))?
+            statement.query((namespace, &agent, &key.id))?
         };
         while let Some(row) = rows.next()? {
             emit(read_entry(row, key)?)?;
@@ -1002,7 +1037,7 @@ impl IndexSession {
         key: &SessionKey,
         since: i64,
         until: i64,
-        matcher: Option<&slugline::ExclusionMatcher<'_>>,
+        matcher: Option<&MultiMatcher<'_>>,
         emit: &mut dyn FnMut(Event) -> Result<()>,
     ) -> Result<()> {
         self.ready(key.agent)?;
@@ -1014,7 +1049,7 @@ impl IndexSession {
         );
         let mut statement = self.connection.prepare(&sql)?;
         let mut rows = statement.query(params![
-            self.namespace,
+            self.namespace_for(key.agent),
             key.agent.to_string(),
             key.id,
             since,
@@ -1076,7 +1111,7 @@ impl IndexSession {
         let mut statement = self.connection.prepare_cached(&SESSION_SIZE_SQL)?;
         Ok(statement.query_row(
             params![
-                self.namespace,
+                self.namespace_for(key.agent),
                 key.agent.as_str(),
                 key.id,
                 DIRECT_SCAN_DOCUMENTS,
@@ -1104,6 +1139,64 @@ impl IndexSession {
         )
     }
 
+    fn fts_query_params(&self, keys: &[&SessionKey]) -> Result<(bool, String, String)> {
+        let first = keys
+            .first()
+            .map(|key| self.namespace_for(key.agent))
+            .unwrap_or_default();
+        let single = keys
+            .iter()
+            .all(|key| self.namespace_for(key.agent) == first);
+        let ns_param = if single {
+            first.to_owned()
+        } else {
+            let map: BTreeMap<&str, &str> = keys
+                .iter()
+                .map(|key| (key.agent.as_str(), self.namespace_for(key.agent)))
+                .collect();
+            encode(&map)?
+        };
+        Ok((single, ns_param, encode(&keys)?))
+    }
+
+    fn fts_statement(&self, single: bool, probe: bool) -> Result<rusqlite::CachedStatement<'_>> {
+        Ok(self.connection.prepare_cached(match (single, probe) {
+            (true, true) => &RECENT_FTS_CANDIDATE_SQL,
+            (true, false) => &FTS_CANDIDATE_SQL,
+            (false, true) => &MULTI_RECENT_FTS_CANDIDATE_SQL,
+            (false, false) => &MULTI_FTS_CANDIDATE_SQL,
+        })?)
+    }
+
+    fn collect_nul_candidates(
+        &self,
+        single: bool,
+        ns_param: &str,
+        encoded_keys: &str,
+        kinds: &str,
+        found: &mut BTreeMap<SessionKey, Vec<i64>>,
+    ) -> Result<()> {
+        let has_nul: bool = self
+            .connection
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM search_documents INDEXED BY documents_nul WHERE has_nul=1)",
+            )?
+            .query_row([], |row| row.get(0))?;
+        if !has_nul {
+            return Ok(());
+        }
+        let mut statement = self.connection.prepare_cached(if single {
+            &NUL_CANDIDATE_SQL
+        } else {
+            &MULTI_NUL_CANDIDATE_SQL
+        })?;
+        let mut rows = statement.query(params![ns_param, encoded_keys, kinds])?;
+        while let Some(row) = rows.next()? {
+            collect_candidate(row, found)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn with_prefilter<T>(
         &self,
         terms: &CandidateTerms<'_>,
@@ -1118,14 +1211,11 @@ impl IndexSession {
         if keys.is_empty() {
             return run(false, &mut || Ok(Prefilter::Candidates(BTreeMap::new())));
         }
-        let keys = encode(&keys)?;
         let kinds = encode(&kinds)?;
-        let mut statement = self.connection.prepare_cached(if probe_recent {
-            &RECENT_FTS_CANDIDATE_SQL
-        } else {
-            &FTS_CANDIDATE_SQL
-        })?;
-        let mut rows = statement.query(params![self.namespace, keys, kinds, phrase])?;
+        let borrowed: Vec<&SessionKey> = keys.iter().collect();
+        let (single, ns_param, encoded_keys) = self.fts_query_params(&borrowed)?;
+        let mut statement = self.fts_statement(single, probe_recent)?;
+        let mut rows = statement.query(params![&ns_param, &encoded_keys, &kinds, phrase])?;
         let mut found = BTreeMap::new();
         let mut common = false;
         if probe_recent {
@@ -1141,11 +1231,7 @@ impl IndexSession {
             while let Some(row) = rows.next()? {
                 collect_candidate(row, &mut found)?;
             }
-            let mut statement = self.connection.prepare_cached(&NUL_CANDIDATE_SQL)?;
-            let mut rows = statement.query(params![self.namespace, keys, kinds])?;
-            while let Some(row) = rows.next()? {
-                collect_candidate(row, &mut found)?;
-            }
+            self.collect_nul_candidates(single, &ns_param, &encoded_keys, &kinds, &mut found)?;
             self.include_negative_candidates(std::mem::take(&mut found), terms, &kinds)
         })
     }
@@ -1169,13 +1255,10 @@ impl IndexSession {
             return Ok(Prefilter::ScanCandidates(found.into_keys().collect()));
         };
         let probe = found.len() <= DIRECT_NEGATIVE_SESSIONS;
-        let keys = encode(&found.keys().collect::<Vec<_>>())?;
-        let mut statement = self.connection.prepare_cached(if probe {
-            &RECENT_FTS_CANDIDATE_SQL
-        } else {
-            &FTS_CANDIDATE_SQL
-        })?;
-        let mut rows = statement.query(params![self.namespace, keys, kinds, phrase])?;
+        let borrowed: Vec<&SessionKey> = found.keys().collect();
+        let (single, ns_param, encoded_keys) = self.fts_query_params(&borrowed)?;
+        let mut statement = self.fts_statement(single, probe)?;
+        let mut rows = statement.query(params![ns_param, encoded_keys, kinds, phrase])?;
         let mut seen = 0;
         while let Some(row) = rows.next()? {
             seen += 1;
@@ -1229,10 +1312,11 @@ impl IndexSession {
             Documents::All => &SESSION_SCAN_SQL,
             Documents::Only(_) => &SESSION_IDS_SQL,
         })?;
+        let namespace = self.namespace_for(key.agent);
         let mut rows = match documents {
-            Documents::All => statement.query(params![self.namespace, agent, key.id, kinds])?,
+            Documents::All => statement.query(params![namespace, agent, key.id, kinds])?,
             Documents::Only(ids) => {
-                statement.query(params![self.namespace, agent, key.id, kinds, encode(&ids)?])?
+                statement.query(params![namespace, agent, key.id, kinds, encode(&ids)?])?
             }
         };
         let entry_filter_active = entry_filter.is_active();
@@ -1435,14 +1519,11 @@ mod tests {
 
     #[test]
     fn bundled_candidate_plan_uses_rowids_and_the_nul_fallback() {
-        let (_dir, index, keys) = fixture(128);
-        let keys = encode(&keys).unwrap();
+        let (_dir, index, keys_raw) = fixture(128);
+        let keys = encode(&keys_raw).unwrap();
+        let namespace = index.namespace_for(Agent::Claude);
         for sql in [&*FTS_CANDIDATE_SQL, &*RECENT_FTS_CANDIDATE_SQL] {
-            let steps = plan(
-                &index,
-                sql,
-                params![index.namespace, keys, "[]", "\"missing\""],
-            );
+            let steps = plan(&index, sql, params![namespace, keys, "[]", "\"missing\""]);
             for expected in [
                 "SCAN search_fts VIRTUAL TABLE",
                 "SEARCH x USING INTEGER PRIMARY KEY",
@@ -1453,15 +1534,33 @@ mod tests {
                 );
             }
         }
-        let steps = plan(
-            &index,
-            &NUL_CANDIDATE_SQL,
-            params![index.namespace, keys, "[]"],
-        );
-        assert!(
-            steps.iter().any(|line| line.contains("documents_nul")),
-            "{steps:?}"
-        );
+        let agent_map = encode(&BTreeMap::from([(
+            Agent::Claude.as_str(),
+            index.namespace_for(Agent::Claude),
+        )]))
+        .unwrap();
+        for sql in [&*MULTI_FTS_CANDIDATE_SQL, &*MULTI_RECENT_FTS_CANDIDATE_SQL] {
+            let steps = plan(&index, sql, params![agent_map, keys, "[]", "\"missing\""]);
+            for expected in [
+                "SCAN search_fts VIRTUAL TABLE",
+                "SEARCH x USING INTEGER PRIMARY KEY",
+            ] {
+                assert!(
+                    steps.iter().any(|line| line.contains(expected)),
+                    "{steps:?}"
+                );
+            }
+        }
+        for (sql, ns) in [
+            (&*NUL_CANDIDATE_SQL, namespace),
+            (&*MULTI_NUL_CANDIDATE_SQL, agent_map.as_str()),
+        ] {
+            let steps = plan(&index, sql, params![ns, keys, "[]"]);
+            assert!(
+                steps.iter().any(|line| line.contains("documents_nul")),
+                "{steps:?}"
+            );
+        }
     }
 
     #[test]
@@ -1516,7 +1615,12 @@ mod tests {
         let scan = plan(
             &index,
             &SESSION_SCAN_SQL,
-            params![index.namespace, "claude", "session-1", "[]"],
+            params![
+                index.namespace_for(Agent::Claude),
+                "claude",
+                "session-1",
+                "[]"
+            ],
         );
         assert!(
             scan.iter().any(|line| line.contains("documents_session")),
@@ -1534,7 +1638,13 @@ mod tests {
         let seek = plan(
             &index,
             &SESSION_IDS_SQL,
-            params![index.namespace, "claude", "session-1", "[]", "[1,2]"],
+            params![
+                index.namespace_for(Agent::Claude),
+                "claude",
+                "session-1",
+                "[]",
+                "[1,2]"
+            ],
         );
         assert!(
             seek.iter()

@@ -31,6 +31,8 @@ struct Pending {
 #[derive(Clone, Deserialize, Serialize)]
 struct Job {
     roots: Roots,
+    #[serde(default, skip_serializing_if = "crate::config::Stores::is_empty")]
+    stores: crate::config::Stores,
     cwd: Vec<u8>,
     now_ms: Timestamp,
     time_zone: String,
@@ -66,7 +68,8 @@ impl Job {
             self.time_zone.clone(),
         )
         .with_coverage(self.coverage, self.coverage_explicit)
-        .with_exclusions(self.exclusions.clone());
+        .with_exclusions(self.exclusions.clone())
+        .with_stores(self.stores.clone());
         let agents = self.agents.keys().copied().collect();
         let mut index = IndexSession::open_with_timeout(&context, WORKER_WAIT)?;
         // Exclusions are added to queued jobs while no index session is open.
@@ -142,6 +145,7 @@ impl Queue {
             namespace,
             Job {
                 roots: ctx.roots.clone(),
+                stores: ctx.stores.clone(),
                 cwd: ctx.cwd.as_os_str().as_bytes().to_vec(),
                 now_ms: ctx.now_ms,
                 time_zone: ctx.time_zone.clone(),
@@ -190,8 +194,9 @@ pub fn submit(ctx: &Context, agents: &BTreeSet<Agent>) -> Result<Option<File>> {
     if agents.is_empty() {
         return Ok(None);
     }
-    let directory = lock::validate(ctx)?;
-    let (namespace, _) = lock::namespace(ctx)?;
+    let resolved = crate::roots::ResolvedStores::resolve(ctx)?;
+    let directory = lock::validate(ctx, &resolved)?;
+    let namespace = lock::namespaces(ctx, &resolved)?.context;
     let mut queue = Queue::open(&directory, SUBMIT_WAIT)?;
     queue.submit(namespace, ctx, agents)?;
     lock::exclusive(&directory.join(LEASE), Duration::ZERO)
@@ -257,8 +262,18 @@ mod tests {
         let index = directory.path().join("index");
         let first = context(&directory.path().join("first"), &index);
         let second = context(&directory.path().join("second"), &index);
-        let (first_namespace, _) = lock::namespace(&first).unwrap();
-        let (second_namespace, _) = lock::namespace(&second).unwrap();
+        let first_namespace = lock::namespaces(
+            &first,
+            &crate::roots::ResolvedStores::resolve(&first).unwrap(),
+        )
+        .unwrap()
+        .context;
+        let second_namespace = lock::namespaces(
+            &second,
+            &crate::roots::ResolvedStores::resolve(&second).unwrap(),
+        )
+        .unwrap()
+        .context;
         let claude_codex = BTreeSet::from([Agent::Claude, Agent::Codex]);
         let codex_pi = BTreeSet::from([Agent::Codex, Agent::Pi]);
         let droid = BTreeSet::from([Agent::Droid]);
@@ -346,7 +361,10 @@ mod tests {
             let list = serde_json::json!({"version": 1, "sessions": [id], "paths": []});
             Exclusions::parse(list.to_string().as_bytes()).unwrap()
         };
-        let (namespace, _) = lock::namespace(&ctx).unwrap();
+        let namespace =
+            lock::namespaces(&ctx, &crate::roots::ResolvedStores::resolve(&ctx).unwrap())
+                .unwrap()
+                .context;
         let agents = BTreeSet::from([Agent::Claude]);
         let queued = || {
             Queue::open(&index, Duration::ZERO)

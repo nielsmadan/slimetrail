@@ -217,7 +217,7 @@ mod tests {
         let full = &config::Config {
             coverage: Coverage::Full,
             explicit: true,
-            exclude_file: None,
+            ..config::Config::default()
         };
         let (chosen, output) = answer("y\n", full);
         assert_eq!(chosen, Some(chose(Coverage::Full, false)));
@@ -235,7 +235,7 @@ mod tests {
         let full = &config::Config {
             coverage: Coverage::Full,
             explicit: true,
-            exclude_file: None,
+            ..config::Config::default()
         };
         let locked = estimate_at(Coverage::Compact, true);
         let (chosen, output) = answer_for(&locked, "y\n", full);

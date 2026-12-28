@@ -172,6 +172,8 @@ pub struct Context {
     pub scratch_dir: Option<PathBuf>,
     #[serde(default)]
     pub exclusions: crate::Exclusions,
+    #[serde(default, skip_serializing_if = "crate::config::Stores::is_empty")]
+    pub stores: crate::config::Stores,
 }
 impl Context {
     pub(crate) fn reader_roots(&self) -> Roots {
@@ -194,7 +196,11 @@ impl Context {
     }
 
     pub fn discovery(&self) -> slugline::DiscoveryContext {
-        slugline::DiscoveryContext::new(self.reader_roots(), self.now_ms)
+        self.discovery_for(self.reader_roots())
+    }
+
+    pub(crate) fn discovery_for(&self, roots: Roots) -> slugline::DiscoveryContext {
+        slugline::DiscoveryContext::new(roots, self.now_ms)
             .with_indexing()
             .with_exclusions(self.exclusions.clone())
     }
@@ -215,7 +221,12 @@ impl Context {
             coverage_explicit: false,
             scratch_dir: None,
             exclusions: crate::Exclusions::default(),
+            stores: crate::config::Stores::default(),
         }
+    }
+    #[must_use]
+    pub fn with_stores(self, stores: crate::config::Stores) -> Self {
+        Self { stores, ..self }
     }
     #[must_use]
     pub fn with_coverage(self, coverage: Coverage, explicit: bool) -> Self {

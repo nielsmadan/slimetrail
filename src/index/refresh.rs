@@ -8,6 +8,7 @@ use crate::{
     DiscoveryCache, Envelope, Error, IndexStats, JobEstimate, Observer, ParsedSession, Progress,
     RawSession, Rebuild, RefreshEvent, RefreshMode, RefreshOptions, Result, SessionKey,
     SourceState,
+    exclude::MultiMatcher,
     index::cache::Resume,
     sources::{AppendObserver, PrefixCheck, Source},
 };
@@ -166,7 +167,13 @@ fn ingest_once(
         writer.cleared.distrust()?;
     }
     let Some(parsed) = parse_verified(source, raw, checkpoint, true, &mut |entry| {
-        store::entry(&transaction, &index.namespace, raw, &entry, coverage)
+        store::entry(
+            &transaction,
+            index.namespace_for(raw.key.agent),
+            raw,
+            &entry,
+            coverage,
+        )
     })?
     else {
         return Ok(if source.drifted(raw) {
@@ -210,9 +217,10 @@ fn prepare_rows(
         generation,
         None,
     )?;
+    let namespace = index.namespace_for(raw.key.agent);
     resume.map_or_else(
-        || store::delete_session(connection, &index.namespace, raw),
-        |entries| store::truncate(connection, &index.namespace, raw, entries).map(|()| false),
+        || store::delete_session(connection, namespace, raw),
+        |entries| store::truncate(connection, namespace, raw, entries).map(|()| false),
     )
 }
 
@@ -225,9 +233,10 @@ fn record(
     generation: i64,
 ) -> Result<Outcome> {
     let complete = parsed.complete && parsed.diagnostics.is_empty();
+    let namespace = index.namespace_for(raw.key.agent);
     if !resumed {
-        store::session(connection, &index.namespace, raw, &parsed.session)?;
-    } else if !store::update_session(connection, &index.namespace, raw, &parsed.session)? {
+        store::session(connection, namespace, raw, &parsed.session)?;
+    } else if !store::update_session(connection, namespace, raw, &parsed.session)? {
         return Ok(Outcome::Rejected);
     }
     let status = match (complete, parsed.recheck) {
@@ -471,6 +480,7 @@ fn plan_agent(
     let inventory = super::inventory(
         source.as_ref(),
         &index.context,
+        &index.matcher_roots,
         Some(&cached.discovery),
         None,
     )
@@ -561,7 +571,7 @@ pub(super) fn write(
     let planned = plan(index, &writer.connection, agents, readers, options.mode)?;
     let estimates: Vec<_> = planned.iter().map(|p| p.estimate.clone()).collect();
     let decision = estimate::gate(&estimates, coverage, options.build, &mut |agent| {
-        store::has_published(&writer.connection, &index.namespace, agent)
+        store::has_published(&writer.connection, index.namespace_for(agent), agent)
     })?;
     let admitted = match decision {
         Gate::Build(admitted) => admitted,
@@ -644,6 +654,7 @@ fn refresh_agent(
 ) -> Result<(Vec<Diagnostic>, IndexStats)> {
     let source = planned.source.as_ref();
     let agent = source.agent();
+    let namespace = index.namespace_for(agent);
     let Inventory::Ready(discovery, steps) = planned.inventory else {
         let failed = vec![diagnostic(
             agent,
@@ -653,15 +664,15 @@ fn refresh_agent(
         )];
         if index.checks_ancestry(agent) {
             let transaction = writer.connection.transaction()?;
-            store::next_generation(&transaction, &index.namespace, agent)?;
-            store::publish_run(&transaction, &index.namespace, agent, false, &failed, seq)?;
+            store::next_generation(&transaction, namespace, agent)?;
+            store::publish_run(&transaction, namespace, agent, false, &failed, seq)?;
             transaction.commit()?;
         } else {
-            store::discovery_failed(&writer.connection, &index.namespace, agent, &failed, seq)?;
+            store::discovery_failed(&writer.connection, namespace, agent, &failed, seq)?;
         }
         return Ok((failed, IndexStats::default()));
     };
-    let generation = store::next_generation(&writer.connection, &index.namespace, agent)?;
+    let generation = store::next_generation(&writer.connection, namespace, agent)?;
     let run = ingest_agent(
         index, writer, source, *discovery, steps, generation, tracker,
     )?;
@@ -795,12 +806,16 @@ fn attempt(
     source: &dyn Source,
     raw: &RawSession,
     generation: i64,
-    matcher: &mut Option<slugline::ExclusionMatcher<'_>>,
+    matcher: &mut Option<MultiMatcher<'_>>,
 ) -> Result<Attempt> {
     let timer = Instant::now();
-    writer
-        .cleared
-        .admit(&index.context, matcher, &raw.key, &raw.dependencies)?;
+    writer.cleared.admit(
+        &index.context,
+        &index.matcher_roots,
+        matcher,
+        &raw.key,
+        &raw.dependencies,
+    )?;
     let resumed = resume.is_some();
     let outcome = ingest_once(resume, index, writer, source, raw, generation)?;
     Ok(Attempt {
@@ -828,7 +843,8 @@ pub(super) fn rediscover(
         }
         candidates.retain(|key, _| key.agent != source.agent());
     }
-    let Ok(inventory) = super::inventory(source, &index.context, None, None) else {
+    let Ok(inventory) = super::inventory(source, &index.context, &index.matcher_roots, None, None)
+    else {
         return (None, false);
     };
     index.note_discovery(source.agent(), &inventory);
@@ -868,7 +884,7 @@ fn settle(
     (raw, resume): (RawSession, Option<&Resume>),
     generation: i64,
     run: &mut AgentRun,
-    matcher: &mut Option<slugline::ExclusionMatcher<'_>>,
+    matcher: &mut Option<MultiMatcher<'_>>,
 ) -> Result<Settled> {
     let first = attempt(resume, index, writer, source, &raw, generation, matcher)?;
     if matches!(first.outcome, Outcome::Stable { .. }) {
@@ -927,8 +943,8 @@ fn ingest_agent(
             ..IndexStats::default()
         },
     };
-    let mut known = writer.cleared.known();
-    let mut matcher = Some(known.matcher(&index.context.roots, &index.context.cwd));
+    let mut known;
+    let mut matcher: Option<MultiMatcher<'_>> = None;
     let mut identities = BTreeSet::new();
     for (raw, step) in discovery.sessions.into_iter().zip(steps) {
         run.seen.insert(raw.source.clone());
@@ -956,7 +972,11 @@ fn ingest_agent(
         if matcher.is_none() {
             drop(matcher);
             known = writer.cleared.known();
-            matcher = Some(known.matcher(&index.context.roots, &index.context.cwd));
+            matcher = Some(MultiMatcher::new(
+                &known,
+                &index.matcher_roots,
+                &index.context.cwd,
+            ));
         }
         let settled = settle(
             index,
@@ -996,7 +1016,7 @@ fn publish_agent(
     (generation, seq): (i64, i64),
     run: AgentRun,
 ) -> Result<(Vec<Diagnostic>, IndexStats)> {
-    let namespace = &index.namespace;
+    let namespace = index.namespace_for(agent);
     let coverage = writer.coverage;
     let transaction = writer.connection.transaction()?;
     store::keep_reused(&transaction, namespace, agent, generation, &run.reused)?;

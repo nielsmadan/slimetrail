@@ -1,16 +1,45 @@
 use crate::{
-    Context, Error, Result,
+    Agent, Context, Error, Result,
     hex::hex,
     model::SourceRoot,
     paths::{canonical, source_identity},
 };
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeMap,
     fs::{self, File, OpenOptions},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
+
+#[derive(Debug, Clone)]
+struct StoredNamespace {
+    id: String,
+    roots_json: String,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct Namespaces {
+    pub(super) context: String,
+    by_agent: BTreeMap<Agent, StoredNamespace>,
+}
+
+impl Namespaces {
+    pub(super) fn for_agent(&self, agent: Agent) -> &str {
+        self.by_agent
+            .get(&agent)
+            .map(|entry| entry.id.as_str())
+            .expect("every Agent::ALL variant has a namespace")
+    }
+
+    pub(super) fn metas(&self) -> BTreeMap<&str, &str> {
+        self.by_agent
+            .values()
+            .map(|entry| (entry.id.as_str(), entry.roots_json.as_str()))
+            .collect()
+    }
+}
 
 pub(super) fn io(path: &Path, source: std::io::Error) -> Error {
     Error::Io {
@@ -19,7 +48,7 @@ pub(super) fn io(path: &Path, source: std::io::Error) -> Error {
     }
 }
 
-pub(super) fn namespace(ctx: &Context) -> Result<(String, String)> {
+fn legacy_namespace(ctx: &Context) -> Result<StoredNamespace> {
     let mut roots = serde_json::to_value(&ctx.roots)?;
     for value in roots
         .as_object_mut()
@@ -30,8 +59,43 @@ pub(super) fn namespace(ctx: &Context) -> Result<(String, String)> {
             *value = serde_json::to_value(source_identity(Path::new(path), &ctx.cwd)?)?;
         }
     }
-    let encoded = serde_json::to_string(&roots)?;
-    Ok((hex(Sha256::digest(encoded.as_bytes())), encoded))
+    let roots_json = serde_json::to_string(&roots)?;
+    Ok(StoredNamespace {
+        id: hex(Sha256::digest(roots_json.as_bytes())),
+        roots_json,
+    })
+}
+
+pub(super) fn namespaces(
+    ctx: &Context,
+    resolved: &crate::roots::ResolvedStores,
+) -> Result<Namespaces> {
+    let legacy = legacy_namespace(ctx)?;
+    if ctx.stores.is_empty() {
+        let context = legacy.id.clone();
+        let by_agent = Agent::ALL
+            .into_iter()
+            .map(|agent| (agent, legacy.clone()))
+            .collect();
+        return Ok(Namespaces { context, by_agent });
+    }
+    let mut by_agent = BTreeMap::new();
+    let mut summary = BTreeMap::new();
+    for agent in Agent::ALL {
+        let entry = if let Some(agent_stores) = resolved.agent(agent) {
+            let roots_json = serde_json::to_string(&agent_stores.identity)?;
+            StoredNamespace {
+                id: hex(Sha256::digest(roots_json.as_bytes())),
+                roots_json,
+            }
+        } else {
+            legacy.clone()
+        };
+        summary.insert(agent, entry.id.clone());
+        by_agent.insert(agent, entry);
+    }
+    let context = hex(Sha256::digest(serde_json::to_vec(&summary)?));
+    Ok(Namespaces { context, by_agent })
 }
 
 pub(super) fn check_file(path: &Path) -> Result<bool> {
@@ -75,12 +139,13 @@ pub(super) fn directory(path: &Path) -> Result<()> {
     }
 }
 
-pub(super) fn validate(ctx: &Context) -> Result<PathBuf> {
-    validate_destination(ctx, &ctx.index_dir, "index")
+pub(super) fn validate(ctx: &Context, resolved: &crate::roots::ResolvedStores) -> Result<PathBuf> {
+    validate_destination(ctx, resolved, &ctx.index_dir, "index")
 }
 
 pub(super) fn validate_destination(
     ctx: &Context,
+    resolved: &crate::roots::ResolvedStores,
     destination: &Path,
     label: &str,
 ) -> Result<PathBuf> {
@@ -100,7 +165,7 @@ pub(super) fn validate_destination(
         )));
     }
     let index = canonical(&lexical, &ctx.cwd)?;
-    for root in crate::ProtectedRoots::source_roots(&ctx.roots) {
+    for root in resolved.protected_roots(ctx) {
         let paths: Vec<PathBuf> = match root {
             SourceRoot::Directory(path) => vec![path],
             SourceRoot::ParentDirectory(path) => {

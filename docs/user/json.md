@@ -62,6 +62,7 @@ treat missing data from a partial result as proof that something does not exist.
 | `migration_pending` | The OpenCode move to the 2.x schema is unfinished. | OpenCode 2.x rows remain available; start OpenCode 2 to complete migration. |
 | `unsupported_transcript` | Available records cannot establish complete transcript coverage, including opaque Antigravity CLI histories and unverifiable export supplements. | Returns available text with exit 1. |
 | `source_unavailable`, `metadata_unavailable` | A store, file or metadata source could not be read consistently. | Names the agent and source when known. A damaged Antigravity database can yield entries from exports or an empty conversation. |
+| `duplicate_identity` | Two live sources in the same agent share one session ID, for example across configured `[stores]` folders. | Keeps results incomplete (exit 1) rather than crashing or silently dropping a session. |
 | `malformed_records`, `malformed_metadata` | The reader found invalid records or metadata. | Returns usable data. A malformed native Antigravity step can leave a conversation with zero entries. |
 
 An unreadable or malformed Codex title index produces one shared diagnostic. A cached partial

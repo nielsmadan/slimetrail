@@ -1,6 +1,44 @@
 use crate::{Agent, Diagnostic, Error, Result, Roots, SessionKey, paths::source_identity};
 pub use slugline::Exclusions;
-use std::{collections::BTreeSet, fs, path::Path};
+use std::{
+    collections::BTreeSet,
+    fs,
+    path::{Path, PathBuf},
+};
+
+pub(crate) struct MultiMatcher<'a> {
+    matchers: Vec<slugline::ExclusionMatcher<'a>>,
+}
+
+impl<'a> MultiMatcher<'a> {
+    pub(crate) fn new(exclusions: &'a Exclusions, roots: &[Roots], cwd: &Path) -> Self {
+        Self {
+            matchers: roots
+                .iter()
+                .map(|root| {
+                    let safe = crate::roots::safe_matcher_root(root);
+                    exclusions.matcher(&safe, cwd)
+                })
+                .collect(),
+        }
+    }
+
+    pub(crate) fn matching(&self, key: &SessionKey, dependencies: &[PathBuf]) -> Exclusions {
+        self.matchers
+            .iter()
+            .fold(Exclusions::default(), |acc, matcher| {
+                acc.union(matcher.matching(key, dependencies))
+            })
+    }
+
+    pub(crate) fn matching_path(&self, path: &Path) -> Exclusions {
+        self.matchers
+            .iter()
+            .fold(Exclusions::default(), |acc, matcher| {
+                acc.union(matcher.matching_path(path))
+            })
+    }
+}
 pub fn load(path: &Path) -> Result<Exclusions> {
     Exclusions::load(path).map_err(|error| {
         let reason = match error {
@@ -64,9 +102,15 @@ impl Matches {
     }
 
     /// Reports omissions and unmatched exclusions in the stores checked.
-    pub(crate) fn describe(&self, left_out: bool, ctx: &crate::Context) -> Option<String> {
+    pub(crate) fn describe(
+        &self,
+        left_out: bool,
+        ctx: &crate::Context,
+        matcher_roots: &[Roots],
+        resolved: &crate::roots::ResolvedStores,
+    ) -> Option<String> {
         let rest = ctx.exclusions.without(&self.entries);
-        let matched = self.entries.matcher(&ctx.roots, &ctx.cwd);
+        let matched = MultiMatcher::new(&self.entries, matcher_roots, &ctx.cwd);
         let (paths, sessions): (Vec<_>, Vec<_>) = rest
             .entries()
             .into_iter()
@@ -78,9 +122,24 @@ impl Matches {
                     .is_ok_and(|key| self.agents.contains(&key.agent))
             })
             .collect();
+        let skipped_stores: Vec<PathBuf> = if paths.is_empty() || self.agents.is_empty() {
+            Vec::new()
+        } else {
+            Agent::ALL
+                .iter()
+                .filter(|agent| !self.agents.contains(agent))
+                .flat_map(|agent| resolved.store_dirs(ctx, *agent))
+                .filter_map(|store| source_identity(&store, &ctx.cwd).ok())
+                .collect()
+        };
         let paths: Vec<_> = paths
             .into_iter()
-            .filter(|s| self.looked_for(Path::new(s), ctx))
+            .filter(|s| {
+                !self.agents.is_empty()
+                    && !skipped_stores
+                        .iter()
+                        .any(|store| Path::new(s).starts_with(store))
+            })
             .filter(|s| {
                 matched.matching_path(Path::new(s)).is_empty() || fs::symlink_metadata(s).is_err()
             })
@@ -110,43 +169,6 @@ impl Matches {
         let message = parts.into_iter().flatten().collect::<Vec<_>>().join(". ");
         (!message.is_empty()).then_some(message)
     }
-
-    /// A path qualifies if the run checked a store and no skipped root covers it.
-    fn looked_for(&self, path: &Path, ctx: &crate::Context) -> bool {
-        !self.agents.is_empty()
-            && !Agent::ALL
-                .iter()
-                .filter(|agent| !self.agents.contains(agent))
-                .flat_map(|agent| stores(&ctx.roots, *agent))
-                .filter_map(|store| source_identity(store, &ctx.cwd).ok())
-                .any(|store| path.starts_with(store))
-    }
-}
-
-fn stores(roots: &Roots, agent: Agent) -> Vec<&Path> {
-    let archive = roots.archive.as_deref();
-    let stores: [Option<&Path>; 4] = match agent {
-        Agent::Antigravity => [Some(&roots.antigravity_data), archive, None, None],
-        Agent::Claude => [Some(&roots.claude_projects), archive, None, None],
-        Agent::Codex => [
-            Some(&roots.codex_sessions),
-            Some(&roots.codex_archived_sessions),
-            roots.codex_session_index.parent(),
-            archive,
-        ],
-        Agent::Cursor => [
-            Some(&roots.cursor_projects),
-            Some(&roots.cursor_chats),
-            archive,
-            None,
-        ],
-        Agent::Devin => [roots.devin_sessions_db.parent(), None, None, None],
-        Agent::Droid => [Some(&roots.droid_sessions), archive, None, None],
-        Agent::Opencode => [roots.opencode_db.parent(), None, None, None],
-        Agent::Pi => [Some(&roots.pi_sessions), archive, None, None],
-        _ => return Vec::new(),
-    };
-    stores.into_iter().flatten().collect()
 }
 #[cfg(test)]
 mod tests {

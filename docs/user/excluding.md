@@ -51,6 +51,8 @@ exclude_file = "/home/me/held.json"
 ```
 
 When both are set, both lists apply. Prefer the config key for a list you always want to use.
+The list applies to every folder configured under [`[stores]`](index.md#additional-session-folders)
+as well as the stores resolved from `HOME` and the environment.
 A run without the list can index the listed sessions again. Changing the effective list makes
 Slimetrail reread visible sessions indexed under a different list from the start.
 
@@ -151,7 +153,10 @@ After adding to the list, run `forget` first so that the next search does not wa
 - An unlisted shared database can be copied in full to a private directory. Queries filter
   excluded session payloads before loading or hashing them. Listing the database or any of its
   sidecars prevents the copy.
-- The Codex title index and Antigravity history can be read and filtered by ID.
+- The Codex title index and Antigravity history can be read and filtered by ID; excluded titles are
+  dropped in memory and never written to output or the index. To avoid opening a Codex store's
+  `session_index.jsonl` at all, list the file path or set `title_index = false` on that store in
+  [`[stores]`](index.md#additional-session-folders).
 - Antigravity discovery can see a root recorded only in the native database. For `forget` and
   reads from an existing index, list the descendant's ref too if the index lacks a parent link
   or an intermediate conversation in the chain.

@@ -57,11 +57,8 @@ impl IndexSession {
             return Ok(inventory);
         }
         let indexed_agents: BTreeSet<_> = inventory.sessions.keys().map(|key| key.agent).collect();
-        let readers: Vec<_> =
-            crate::sources::registry_in(&self.context.discovery(), &self.staging.path)
-                .into_iter()
-                .filter(|reader| agents.contains(&reader.agent()))
-                .collect();
+        let readers =
+            super::multi::registry(&self.context, &self.resolved, agents, &self.staging.path)?;
         let mut files = Vec::new();
         for (i, reader) in readers.iter().enumerate() {
             let changed = inventory.reconcile(self, reader.as_ref(), rebuilding)?;
@@ -178,7 +175,13 @@ impl<T: Default> Inventory<T> {
             )
         };
         let previous = &cached.discovery;
-        let Ok(discovery) = super::inventory(reader, &index.context, Some(previous), None) else {
+        let Ok(discovery) = super::inventory(
+            reader,
+            &index.context,
+            &index.matcher_roots,
+            Some(previous),
+            None,
+        ) else {
             if index.checks_ancestry(agent) {
                 self.sessions.retain(|key, _| key.agent != agent);
             }

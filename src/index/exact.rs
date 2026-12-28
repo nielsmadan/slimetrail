@@ -33,9 +33,12 @@ impl IndexSession {
     ) -> Result<Envelope<Session>> {
         crate::exclude::check(&self.context.exclusions, key)?;
         self.pin()?;
-        let reader =
-            crate::sources::source_for_in(&self.context.discovery(), key.agent, &self.staging.path)
-                .ok_or_else(|| Error::InvalidArgument("unknown session agent".into()))?;
+        let reader = super::multi::source(
+            &self.context,
+            &self.resolved,
+            key.agent,
+            Some(&self.staging.path),
+        )?;
         let cached = store::cache(&self.connection, self, key.agent)?;
         let previous = &cached.discovery;
         self.mark_stale(key.agent);
@@ -155,6 +158,7 @@ impl IndexSession {
         let found = super::inventory(
             reader,
             &self.context,
+            &self.matcher_roots,
             previous.map(|p| p as &dyn crate::sources::DiscoveryLookup),
             None,
         );

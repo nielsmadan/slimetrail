@@ -5,6 +5,7 @@ pub mod estimate;
 mod exact;
 mod live;
 mod lock;
+mod multi;
 mod postings;
 mod refresh;
 mod schema;
@@ -24,8 +25,8 @@ pub(crate) use tail::tail;
 
 use crate::{
     Agent, Context, Coverage, Diagnostic, Envelope, IndexStats, Observer, RefreshEvent,
-    RefreshMode, RefreshOptions, Result,
-    exclude::{self, Matches},
+    RefreshMode, RefreshOptions, Result, Roots,
+    exclude::{self, Matches, MultiMatcher},
     sources::{Inventory, Source},
 };
 use rusqlite::Connection;
@@ -60,9 +61,10 @@ impl Writer {
 
 pub struct IndexSession {
     connection: Connection,
-    namespace: String,
+    namespaces: lock::Namespaces,
     policy: String,
-    roots: String,
+    resolved: crate::roots::ResolvedStores,
+    matcher_roots: Vec<Roots>,
     context: Context,
     staging: lock::Staging,
     refreshed: BTreeSet<Agent>,
@@ -93,12 +95,13 @@ impl Refreshed {
 fn inventory(
     reader: &dyn Source,
     ctx: &Context,
+    matcher_roots: &[Roots],
     lookup: Option<&dyn crate::sources::DiscoveryLookup>,
     key: Option<&crate::SessionKey>,
 ) -> slugline::Result<Inventory> {
     let mut found = reader.inventory(&ctx.discovery(), lookup, key)?;
     if !ctx.exclusions.is_empty() {
-        let matcher = ctx.exclusions.matcher(&ctx.roots, &ctx.cwd);
+        let matcher = MultiMatcher::new(&ctx.exclusions, matcher_roots, &ctx.cwd);
         found.discovery.sessions.retain(|raw| {
             let entries = matcher.matching(&raw.key, &raw.dependencies);
             if entries.is_empty() {
@@ -131,31 +134,34 @@ impl IndexSession {
         observer: Option<&dyn Observer>,
     ) -> Result<Self> {
         use sha2::Digest;
-        let (namespace, roots) = lock::namespace(ctx)?;
+        let resolved = crate::roots::ResolvedStores::resolve(ctx)?;
+        let namespaces = lock::namespaces(ctx, &resolved)?;
         let policy = crate::hex::hex(sha2::Sha256::digest(serde_json::to_vec(&ctx.exclusions)?));
-        let directory = lock::validate(ctx)?;
+        let directory = lock::validate(ctx, &resolved)?;
         schema::preflight(&directory)?;
         let staging = directory.join(STAGING);
         if std::fs::symlink_metadata(&staging).is_ok() {
             lock::directory(&staging)?;
         }
-        let cleared = scrub::ensure(ctx, &directory, timeout, observer)?;
+        let cleared = scrub::ensure(ctx, &resolved, &directory, timeout, observer)?;
         let lease = lock::Lease::acquire(&directory, timeout, || {
             schema::prune(&directory)?;
             lock::cleanup(&staging)
         })?;
         let owned = lock::Staging::create(&staging)?;
         lock::sweep(&staging, &owned.path)?;
-        let connection = schema::read(&directory, &namespace, &roots)?;
+        let connection = schema::read(&directory, &namespaces)?;
         let mut context = ctx.clone();
         context.roots = ctx.reader_roots();
         context.index_dir = directory;
+        let matcher_roots = resolved.matcher_roots(&context);
 
         Ok(Self {
             connection,
-            namespace,
+            namespaces,
             policy,
-            roots,
+            resolved,
+            matcher_roots,
             context,
 
             excluded: Cell::new(false),
@@ -171,7 +177,11 @@ impl IndexSession {
     }
 
     pub fn namespace(&self) -> &str {
-        &self.namespace
+        &self.namespaces.context
+    }
+
+    pub fn namespace_for(&self, agent: Agent) -> &str {
+        self.namespaces.for_agent(agent)
     }
 
     pub(crate) fn coverage_rebuilding(&self) -> Result<bool> {
@@ -228,7 +238,8 @@ impl IndexSession {
     fn noting<T>(&self, left_out: bool, mut envelope: Envelope<T>) -> Envelope<T> {
         if !self.context.exclusions.is_empty() {
             let matches = self.matches.borrow();
-            let message = matches.describe(left_out, &self.context);
+            let message =
+                matches.describe(left_out, &self.context, &self.matcher_roots, &self.resolved);
             envelope.diagnostics.extend(message.map(exclude::note));
         }
         envelope
@@ -239,7 +250,7 @@ impl IndexSession {
         agents: &BTreeSet<Agent>,
         options: &RefreshOptions<'_>,
     ) -> Result<Refreshed> {
-        let readers = crate::sources::registry_in(&self.context.discovery(), &self.staging.path);
+        let readers = multi::registry(&self.context, &self.resolved, agents, &self.staging.path)?;
         self.refresh_from(agents, options, readers)
     }
 
@@ -261,7 +272,7 @@ impl IndexSession {
 
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn estimate(&self, agents: &BTreeSet<Agent>) -> Result<crate::JobEstimate> {
-        let readers = crate::sources::registry_in(&self.context.discovery(), &self.staging.path);
+        let readers = multi::registry(&self.context, &self.resolved, agents, &self.staging.path)?;
         let planned = refresh::plan(self, &self.connection, agents, readers, RefreshMode::Query)?;
         let effective = schema::effective_coverage(&self.connection, self.context.coverage)?;
         Ok(crate::JobEstimate {
@@ -307,7 +318,7 @@ impl IndexSession {
         writer.persist_coverage()?;
         // A run published by another process may not have had the same exclusions.
         let published = if self.context.exclusions.is_empty() {
-            store::published(&writer.connection, &self.namespace, agents, since)?
+            store::published(&writer.connection, &self.namespaces, agents, since)?
         } else {
             None
         };
@@ -338,8 +349,7 @@ impl IndexSession {
         };
         let connection = schema::open(
             &self.context.index_dir,
-            &self.namespace,
-            &self.roots,
+            &self.namespaces,
             self.context.coverage,
         )?;
         Ok(Some((lock, connection)))
@@ -414,7 +424,7 @@ impl IndexSession {
     }
 
     fn reopen(&mut self) -> Result<()> {
-        self.connection = schema::read(&self.context.index_dir, &self.namespace, &self.roots)?;
+        self.connection = schema::read(&self.context.index_dir, &self.namespaces)?;
         Ok(())
     }
 
@@ -856,9 +866,10 @@ mod guarded_tests {
             agent: Agent::Pi,
             id: "open".into(),
         };
+        let roots = [ctx.reader_roots()];
         for found in [
-            inventory(&Forgetful, &ctx, None, None).unwrap(),
-            inventory(&Forgetful, &ctx, None, Some(&key)).unwrap(),
+            inventory(&Forgetful, &ctx, &roots, None, None).unwrap(),
+            inventory(&Forgetful, &ctx, &roots, None, Some(&key)).unwrap(),
         ] {
             assert!(found.matches.left_out);
             let kept: Vec<_> = found

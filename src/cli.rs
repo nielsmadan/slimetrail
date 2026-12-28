@@ -790,6 +790,7 @@ fn context(
         time_zone,
     )
     .with_coverage(config.coverage, config.explicit)
+    .with_stores(config.stores.clone())
     .with_scratch_dir(
         env.get("TMPDIR")
             .filter(|s| !s.is_empty())

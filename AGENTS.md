@@ -37,7 +37,7 @@ record the supported formats and evidence.
 Slimetrail owns CLI configuration and JSON output (`src/cli.rs`, `src/dto.rs`), index protection,
 refresh and reuse (`src/index/`), search and activity summaries. `src/model.rs` re-exports
 Slugline's types and builds the discovery context. `src/roots.rs` preserves Slimetrail's
-`ANTIGRAVITY_DATA_DIR` override.
+`ANTIGRAVITY_DATA_DIR` override and resolves configured `[stores]` entries alongside defaults.
 
 Preserve these invariants:
 
