@@ -196,12 +196,20 @@ impl AgentRoots {
 }
 
 #[derive(Debug, Clone)]
+pub(crate) struct ExplicitStore {
+    pub(crate) read: PathBuf,
+    pub(crate) id: PathBuf,
+    pub(crate) subroots: Vec<PathBuf>,
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct ResolvedAgent {
     pub(crate) identity: AgentRoots,
     pub(crate) reader_roots: Vec<Roots>,
     pub(crate) overflow_archives: Vec<PathBuf>,
     pub(crate) extra_codex_archived: Vec<(PathBuf, Option<PathBuf>)>,
-    pub(crate) explicit_archives: Vec<PathBuf>,
+    pub(crate) explicit_stores: Vec<ExplicitStore>,
+    pub(crate) explicit_archives: Vec<ExplicitStore>,
     pub(crate) archived_prefixes: Vec<PathBuf>,
     protected: Vec<SourceRoot>,
     store_dirs: Vec<PathBuf>,
@@ -655,7 +663,7 @@ fn resolve_store_dir(agent: Agent, dir: &Path) -> Result<Roots> {
 struct Archives {
     identities: Vec<PathBuf>,
     readers: Vec<PathBuf>,
-    explicit: Vec<PathBuf>,
+    explicit: Vec<ExplicitStore>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -681,7 +689,7 @@ fn collect_archives(ctx: &Context) -> Result<Archives> {
     let primary = ctx.reader_roots().archive;
     let configured = &ctx.stores.archive;
     let mut by_id: BTreeMap<PathBuf, (PathBuf, bool)> = BTreeMap::new();
-    let mut explicit_by_id: BTreeMap<PathBuf, (PathBuf, bool)> = BTreeMap::new();
+    let mut explicit_ids: BTreeSet<PathBuf> = BTreeSet::new();
     let add = |map: &mut BTreeMap<PathBuf, (PathBuf, bool)>, probed: &ProbedPath| {
         map.entry(probed.id.clone())
             .and_modify(|(existing, symlink)| {
@@ -699,17 +707,66 @@ fn collect_archives(ctx: &Context) -> Result<Archives> {
     for archive in configured {
         let probed = probe_path(archive, &ctx.cwd)?;
         add(&mut by_id, &probed);
-        add(&mut explicit_by_id, &probed);
+        explicit_ids.insert(probed.id);
     }
 
     let identities = by_id.keys().cloned().collect();
+    let explicit = by_id
+        .iter()
+        .filter(|(id, _)| explicit_ids.contains(*id))
+        .map(|(id, (read, _))| ExplicitStore {
+            read: read.clone(),
+            id: id.clone(),
+            subroots: Vec::new(),
+        })
+        .collect();
     let readers = by_id.into_values().map(|(read, _)| read).collect();
-    let explicit = explicit_by_id.into_values().map(|(read, _)| read).collect();
     Ok(Archives {
         identities,
         readers,
         explicit,
     })
+}
+
+fn direct_subroots(agent: Agent, dir: &Path, cwd: &Path) -> Result<Vec<PathBuf>> {
+    let resolved = resolve_store_dir(agent, dir)?;
+    let raw: Vec<PathBuf> = match agent {
+        Agent::Claude => vec![resolved.claude_projects],
+        Agent::Codex => vec![resolved.codex_sessions, resolved.codex_archived_sessions],
+        Agent::Cursor => vec![resolved.cursor_projects, resolved.cursor_chats],
+        Agent::Devin => vec![resolved.devin_sessions_db],
+        Agent::Droid => vec![resolved.droid_sessions],
+        Agent::Opencode => vec![resolved.opencode_db],
+        Agent::Pi => vec![resolved.pi_sessions],
+        _ => Vec::new(),
+    };
+    raw.into_iter()
+        .map(|path| Ok(probe_path(&path, cwd)?.read))
+        .collect()
+}
+
+fn collect_explicit_stores<'a>(
+    agent: Agent,
+    dirs: impl IntoIterator<Item = &'a Path>,
+    cwd: &Path,
+) -> Result<Vec<ExplicitStore>> {
+    let mut by_id: BTreeMap<PathBuf, (PathBuf, bool)> = BTreeMap::new();
+    for dir in dirs {
+        let probed = probe_path(dir, cwd)?;
+        by_id
+            .entry(probed.id)
+            .and_modify(|(existing, symlink)| {
+                update_reader(existing, symlink, &probed.read, probed.is_leaf_symlink);
+            })
+            .or_insert((probed.read, probed.is_leaf_symlink));
+    }
+    by_id
+        .into_iter()
+        .map(|(id, (read, _))| {
+            let subroots = direct_subroots(agent, &read, cwd)?;
+            Ok(ExplicitStore { read, id, subroots })
+        })
+        .collect()
 }
 
 fn collect_single_path(
@@ -965,6 +1022,12 @@ fn resolve_codex(ctx: &Context, archives: &Archives) -> Result<ResolvedAgent> {
     store_dirs.extend(archives.readers.iter().cloned());
     archived_prefixes.extend(archives.readers.iter().cloned());
 
+    let explicit_stores = collect_explicit_stores(
+        Agent::Codex,
+        ctx.stores.codex.iter().map(|store| store.path.as_path()),
+        &ctx.cwd,
+    )?;
+
     Ok(ResolvedAgent {
         identity: AgentRoots::Codex {
             stores: ids,
@@ -973,6 +1036,7 @@ fn resolve_codex(ctx: &Context, archives: &Archives) -> Result<ResolvedAgent> {
         reader_roots,
         overflow_archives,
         extra_codex_archived,
+        explicit_stores,
         explicit_archives: archives.explicit.clone(),
         archived_prefixes,
         protected,
@@ -1093,6 +1157,9 @@ fn resolve_cursor(ctx: &Context, archives: &Archives) -> Result<ResolvedAgent> {
     let overflow_archives = attach_archives(&mut reader_roots, &archives.readers, &order);
     store_dirs.extend(archives.readers.iter().cloned());
 
+    let explicit_stores =
+        collect_explicit_stores(Agent::Cursor, extras.iter().map(PathBuf::as_path), &ctx.cwd)?;
+
     Ok(ResolvedAgent {
         identity: AgentRoots::Cursor {
             stores: ids,
@@ -1101,6 +1168,7 @@ fn resolve_cursor(ctx: &Context, archives: &Archives) -> Result<ResolvedAgent> {
         reader_roots,
         overflow_archives,
         extra_codex_archived: Vec::new(),
+        explicit_stores,
         explicit_archives: archives.explicit.clone(),
         archived_prefixes: archives.readers.clone(),
         protected,
@@ -1169,11 +1237,18 @@ fn resolve_opencode(ctx: &Context) -> Result<ResolvedAgent> {
         reader_roots.push(roots);
     }
 
+    let explicit_stores = collect_explicit_stores(
+        Agent::Opencode,
+        extras.iter().map(PathBuf::as_path),
+        &ctx.cwd,
+    )?;
+
     Ok(ResolvedAgent {
         identity: AgentRoots::Opencode { stores: ids },
         reader_roots,
         overflow_archives: Vec::new(),
         extra_codex_archived: Vec::new(),
+        explicit_stores,
         explicit_archives: Vec::new(),
         archived_prefixes: Vec::new(),
         protected,
@@ -1209,11 +1284,17 @@ fn resolve_devin(ctx: &Context) -> Result<ResolvedAgent> {
         roots.devin_sessions_db = db;
         reader_roots.push(roots);
     }
+    let explicit_stores = collect_explicit_stores(
+        Agent::Devin,
+        ctx.stores.devin.iter().map(PathBuf::as_path),
+        &ctx.cwd,
+    )?;
     Ok(ResolvedAgent {
         identity: AgentRoots::Devin { stores: ids },
         reader_roots,
         overflow_archives: Vec::new(),
         extra_codex_archived: Vec::new(),
+        explicit_stores,
         explicit_archives: Vec::new(),
         archived_prefixes: Vec::new(),
         protected,
@@ -1251,11 +1332,22 @@ fn resolve_dir_agent(
     let overflow_archives = attach_archives(&mut reader_roots, &archives.readers, &order);
     store_dirs.extend(archives.readers.iter().cloned());
 
+    let mut explicit_stores =
+        collect_explicit_stores(agent, extras.iter().map(PathBuf::as_path), &ctx.cwd)?;
+    if agent == Agent::Antigravity {
+        for entry in &mut explicit_stores {
+            if let Some(pos) = ids.iter().position(|id| id == &entry.id) {
+                entry.read.clone_from(&reader_roots[pos].antigravity_data);
+            }
+        }
+    }
+
     Ok(ResolvedAgent {
         identity: identity_fn(ids, archives.identities.clone()),
         reader_roots,
         overflow_archives,
         extra_codex_archived: Vec::new(),
+        explicit_stores,
         explicit_archives: archives.explicit.clone(),
         archived_prefixes: archives.readers.clone(),
         protected,

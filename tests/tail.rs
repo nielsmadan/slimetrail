@@ -368,11 +368,23 @@ fn cli_tail_reports_a_missing_session_as_not_found() {
 }
 
 #[test]
-fn cli_tail_of_a_missing_store_is_incomplete() {
+fn cli_tail_distinguishes_missing_default_store_from_unreadable_store() {
     let dir = tempfile::tempdir().unwrap();
 
-    let output = cli(dir.path(), &["tail", "pi:absent", "--format", "json"]);
+    let missing = cli(dir.path(), &["tail", "pi:absent", "--format", "json"]);
+    assert_eq!(missing.status.code(), Some(2));
+    let missing_value: Value = serde_json::from_slice(&missing.stdout).unwrap();
+    assert_eq!(missing_value["diagnostics"][0]["code"], "fatal");
+    assert_eq!(
+        missing_value["diagnostics"][0]["message"],
+        "invalid argument: session not found"
+    );
 
+    let pi_agent = dir.path().join(".pi/agent");
+    fs::create_dir_all(&pi_agent).unwrap();
+    fs::write(pi_agent.join("sessions"), "not a directory").unwrap();
+
+    let output = cli(dir.path(), &["tail", "pi:absent", "--format", "json"]);
     assert_eq!(output.status.code(), Some(1));
     let value: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(value["data"]["entries"], json!([]));

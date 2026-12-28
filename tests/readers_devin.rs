@@ -419,13 +419,14 @@ fn devin_malformed_and_unlinked_nodes_are_diagnosed() {
 }
 
 #[test]
-fn devin_missing_store_and_unsupported_schema_are_incomplete() {
+fn devin_missing_store_is_empty_and_unsupported_schema_is_incomplete() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = context(dir.path());
     let source = source_for(&ctx.discovery(), Agent::Devin).unwrap();
     let missing = discover(source.as_ref(), &ctx);
-    assert!(missing.complete_agents.is_empty());
-    assert_eq!(missing.diagnostics[0].code, "source_unavailable");
+    assert!(missing.complete_agents.contains(&Agent::Devin));
+    assert_eq!(missing.diagnostics, [] as [slimetrail::Diagnostic; 0]);
+    assert!(missing.sessions.is_empty());
     fs::create_dir_all(ctx.roots.devin_sessions_db.parent().unwrap()).unwrap();
     Connection::open(&ctx.roots.devin_sessions_db)
         .unwrap()

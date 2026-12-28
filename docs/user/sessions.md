@@ -113,7 +113,7 @@ exports.
 
 Completeness covers the lookup and the session read. A damaged transcript elsewhere can fall
 outside this scope. A missing ref in a complete inventory gives exit 2. Incomplete results give
-exit 1. For example, if the live Codex directory is missing, `tail` can return a matching archived
+exit 1. For example, if the live Codex directory is unreadable, `tail` can return a matching archived
 session and its entries with a diagnostic. A partial conversation can return session metadata
 with some or zero entries.
 

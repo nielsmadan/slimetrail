@@ -985,12 +985,13 @@ fn antigravity_compact_search_limits_native_tool_results_and_full_reads_keep_the
 }
 
 #[test]
-fn antigravity_missing_store_and_malformed_legacy_records_are_incomplete() {
+fn antigravity_missing_store_is_empty_and_malformed_legacy_records_are_incomplete() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = context(dir.path());
     let missing = sessions(&ctx, &filter(), &RefreshOptions::QUERY).unwrap();
-    assert!(missing.incomplete);
-    assert_eq!(missing.diagnostics[0].code, "source_unavailable");
+    assert!(!missing.incomplete, "{:?}", missing.diagnostics);
+    assert_eq!(missing.diagnostics, [] as [slimetrail::Diagnostic; 0]);
+    assert_eq!(missing.data.unwrap(), [] as [slimetrail::Session; 0]);
     let summaries = support::antigravity_summary(&ctx);
     support::antigravity_legacy(&ctx, &summaries, "old", "retained text");
     let path = ctx

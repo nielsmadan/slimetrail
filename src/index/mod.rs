@@ -446,16 +446,11 @@ impl IndexSession {
     }
 }
 
-/// A store that does not exist holds no session, so not finding one there is an answer.
 fn leaves_sessions_unseen(diagnostic: &Diagnostic) -> bool {
-    match diagnostic.code.as_str() {
-        "migration_pending" | "unsupported_legacy_store" => true,
-        code if code.ends_with("_unavailable") => diagnostic
-            .source
-            .as_ref()
-            .is_none_or(|source| std::fs::symlink_metadata(source).is_ok()),
-        _ => false,
-    }
+    matches!(
+        diagnostic.code.as_str(),
+        "migration_pending" | "unsupported_legacy_store"
+    ) || diagnostic.code.ends_with("_unavailable")
 }
 
 pub(crate) const REFRESH_IN_PROGRESS: &str = "refresh_in_progress";

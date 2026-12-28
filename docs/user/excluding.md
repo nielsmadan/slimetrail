@@ -65,7 +65,8 @@ examined. Check the ID's case, the exact path and whether the session still exis
 `entries` also report unmatched entries. `tail` looks up one session.
 
 - With `--agent claude`, the report covers Claude refs and paths in the stores it checked.
-- The report skips stores that exist but could not be read.
+- The report skips stores that could not be read, including an agent whose `[stores]` folder or
+  configured archive is missing.
 - A skipped folder can hold a listed ID. The note says which refs matched nothing outside
   skipped folders.
 

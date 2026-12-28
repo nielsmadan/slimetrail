@@ -160,11 +160,12 @@ set for `search`, `sessions`, `timeline`, `read`, `entries`, `tail`, `index` and
   one. A live session wins over an archived copy; duplicate archived copies keep the newest copy
   (breaking ties by path).
 - **Missing folders.** A folder named in `[stores]` that does not exist or cannot be read is
-  reported with `source_unavailable` and exit 1. An absent `HOME` or environment default is omitted
-  when `[stores]` configures that agent (and an absent default ringleader archive is omitted
-  whenever `[stores]` is set), so two callers with different `HOME` or environment variables see the
-  same sessions and share the same index namespace for those agents when the config lists every
-  folder.
+  reported with `source_unavailable` and exit 1, and any rows already indexed from it are kept. A
+  named folder that exists but holds no transcripts is empty (an existing Antigravity folder still
+  needs its `conversation_summaries.db`). An absent `HOME` or environment default is omitted when
+  `[stores]` configures that agent (and an absent default ringleader archive is omitted whenever
+  `[stores]` is set), so two callers with different `HOME` or environment variables see the same
+  sessions and share the same index namespace for those agents when the config lists every folder.
 - **Codex title index.** Set `{ path = "…", title_index = false }` on a Codex entry to read its
   `sessions` and `archived_sessions` without opening its `session_index.jsonl`. The folder is still
   protected against `--index-dir` overlap.
