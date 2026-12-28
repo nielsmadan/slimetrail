@@ -7,6 +7,13 @@ land in a minor release and are called out explicitly.
 Don't edit this file by hand or add an `Unreleased` section; `curtains` refuses to release while
 one is present.
 
+## 0.6.0 - 2026-12-28
+
+### Features
+
+- Read agent sessions through Slugline
+- Support additional session folders in config
+
 ## 0.5.0 - 2026-12-26
 
 ### Features
