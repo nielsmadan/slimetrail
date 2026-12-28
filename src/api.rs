@@ -156,7 +156,7 @@ fn search_result<Snippet: From<SearchSnippet>>(
     let empty = result
         .total
         .as_ref()
-        .map_or_else(|| result.results.is_empty(), |total| total.sessions == 0);
+        .map_or(result.results.is_empty(), |total| total.sessions == 0);
     let hint = siblings_hint(ctx, &options.filter, &diagnostics, empty);
     let mut envelope = Envelope {
         version: 1,
