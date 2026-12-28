@@ -354,14 +354,20 @@ fn pi_renames_and_nested_sessions_are_included() {
 }
 
 #[test]
-fn missing_required_store_is_incomplete_and_symlinks_are_not_followed() {
+fn missing_default_store_is_empty_unreadable_is_incomplete_and_symlinks_are_not_followed() {
     use std::os::unix::fs::symlink;
     let dir = tempfile::tempdir().unwrap();
     let ctx = context(dir.path());
     let source = source_for(&ctx.discovery(), Agent::Pi).unwrap();
     let d = discover(source.as_ref(), &ctx);
-    assert_eq!(d.diagnostics[0].code, "source_unavailable");
-    assert!(d.complete_agents.is_empty());
+    assert_eq!(d.diagnostics, [] as [slimetrail::Diagnostic; 0]);
+    assert!(d.complete_agents.contains(&Agent::Pi));
+    assert!(d.sessions.is_empty());
+    write(&ctx.roots.pi_sessions, "not a directory");
+    let unreadable = discover(source.as_ref(), &ctx);
+    assert_eq!(unreadable.diagnostics[0].code, "source_unavailable");
+    assert!(unreadable.complete_agents.is_empty());
+    fs::remove_file(&ctx.roots.pi_sessions).unwrap();
     fs::create_dir_all(&ctx.roots.pi_sessions).unwrap();
     let outside = dir.path().join("outside");
     write(&outside.join("session.jsonl"), &fixture(Agent::Pi));

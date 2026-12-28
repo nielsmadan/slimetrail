@@ -10,6 +10,7 @@ use slimetrail::{
 };
 use std::{
     collections::BTreeSet,
+    fmt::Write as _,
     fs::{self, File, OpenOptions, TryLockError},
     io::Write,
     os::unix::fs::{PermissionsExt, symlink},
@@ -2194,4 +2195,315 @@ fn antigravity_overflow_archive_respects_parent_lineage_exclusions() {
         &env.index,
         b"HELD_OVERFLOW_CHILD_CANARY_777"
     ));
+}
+
+#[test]
+fn never_installed_default_agents_complete_cleanly_across_commands() {
+    let env = TestEnv::new();
+    write_claude_session(
+        &env.home_a.join(".claude"),
+        "only-claude",
+        "only installed agent needle",
+        "2026-08-10T10:00:00Z",
+    );
+
+    let indexed = run_json(env.cli(&env.home_a, None), &["index"], 0);
+    assert_eq!(indexed["incomplete"], false, "{indexed}");
+    assert_eq!(indexed["diagnostics"], json!([]), "{indexed}");
+    assert_eq!(indexed["data"]["discovered"], 1);
+
+    let searched = run_json(
+        env.cli(&env.home_a, None),
+        &["search", "only installed agent needle", "--scope", "all"],
+        0,
+    );
+    assert_eq!(searched["incomplete"], false, "{searched}");
+    let search_codes: Vec<&str> = searched["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["code"].as_str().unwrap())
+        .collect();
+    assert_eq!(search_codes, ["search_coverage"], "{searched}");
+    assert_eq!(
+        ref_set(&searched, "results"),
+        BTreeSet::from(["claude:only-claude".into()])
+    );
+
+    let listed = run_json(
+        env.cli(&env.home_a, None),
+        &["sessions", "--scope", "all"],
+        0,
+    );
+    assert_eq!(listed["incomplete"], false, "{listed}");
+    assert_eq!(listed["diagnostics"], json!([]), "{listed}");
+    assert_eq!(
+        ref_set(&listed, "sessions"),
+        BTreeSet::from(["claude:only-claude".into()])
+    );
+
+    let timed = run_json(
+        env.cli(&env.home_a, None),
+        &[
+            "timeline",
+            "--scope",
+            "all",
+            "--since",
+            "2026-08-09",
+            "--until",
+            "2026-08-11",
+        ],
+        0,
+    );
+    assert_eq!(timed["incomplete"], false, "{timed}");
+    assert_eq!(timed["diagnostics"], json!([]), "{timed}");
+    assert_eq!(
+        ref_set(&timed, "sessions"),
+        BTreeSet::from(["claude:only-claude".into()])
+    );
+}
+
+#[test]
+fn missing_configured_store_reports_unavailable_and_keeps_indexed_rows() {
+    let env = TestEnv::new();
+    let extra_claude = env.path().join("extra-claude");
+    let extra_devin = env.path().join("extra-devin");
+    write_claude_session(
+        &extra_claude,
+        "named-claude",
+        "retained named needle",
+        "2026-08-10T10:00:00Z",
+    );
+    write_devin_session(&extra_devin, "named-devin", "retained named needle");
+
+    let config = env.path().join("config.toml");
+    fs::write(
+        &config,
+        format!("[stores]\nclaude = [{extra_claude:?}]\ndevin = [{extra_devin:?}]\n"),
+    )
+    .unwrap();
+
+    let first = run_json(env.cli(&env.home_a, Some(&config)), &["index"], 0);
+    assert_eq!(first["incomplete"], false, "{first}");
+    assert_eq!(first["data"]["discovered"], 2);
+
+    fs::remove_dir_all(&extra_claude).unwrap();
+    fs::remove_dir_all(&extra_devin).unwrap();
+
+    let expected_refs = BTreeSet::from(["claude:named-claude".into(), "devin:named-devin".into()]);
+
+    let reindexed = run_json(env.cli(&env.home_a, Some(&config)), &["index"], 1);
+    assert_eq!(reindexed["incomplete"], true, "{reindexed}");
+    assert_eq!(reindexed["data"]["removed"], 0, "{reindexed}");
+    let reindex_diags = reindexed["diagnostics"].as_array().unwrap();
+    assert_eq!(reindex_diags.len(), 2, "{reindexed}");
+    for expected in ["extra-claude", "extra-devin"] {
+        assert!(
+            reindex_diags.iter().any(|d| {
+                d["code"] == "source_unavailable"
+                    && d["source"].as_str().is_some_and(|s| s.contains(expected))
+            }),
+            "missing diagnostic for {expected}: {reindex_diags:?}"
+        );
+    }
+
+    let listed = run_json(
+        env.cli(&env.home_a, Some(&config)),
+        &["sessions", "--scope", "all"],
+        1,
+    );
+    assert_eq!(listed["incomplete"], true, "{listed}");
+    assert!(has_diagnostic(&listed, "source_unavailable"), "{listed}");
+    assert_eq!(ref_set(&listed, "sessions"), expected_refs);
+
+    let timed = run_json(
+        env.cli(&env.home_a, Some(&config)),
+        &[
+            "timeline",
+            "--scope",
+            "all",
+            "--since",
+            "2026-08-09",
+            "--until",
+            "2026-08-11",
+        ],
+        1,
+    );
+    assert_eq!(timed["incomplete"], true, "{timed}");
+    assert!(has_diagnostic(&timed, "source_unavailable"), "{timed}");
+    assert_eq!(ref_set(&timed, "sessions"), expected_refs);
+
+    let searched = run_json(
+        env.cli(&env.home_a, Some(&config)),
+        &["search", "retained named needle", "--scope", "all"],
+        1,
+    );
+    assert_eq!(searched["incomplete"], true, "{searched}");
+    assert!(
+        has_diagnostic(&searched, "source_unavailable"),
+        "{searched}"
+    );
+    assert_eq!(ref_set(&searched, "results"), expected_refs);
+}
+
+#[test]
+fn existing_empty_configured_stores_are_complete_and_missing_all_agents_fail() {
+    let env = TestEnv::new();
+    let agents = [
+        "antigravity",
+        "claude",
+        "codex",
+        "cursor",
+        "devin",
+        "droid",
+        "opencode",
+        "pi",
+    ];
+    let mut toml = String::from("[stores]\n");
+    for name in agents.into_iter().chain(["archive"]) {
+        let dir = env.path().join(format!("empty-{name}"));
+        fs::create_dir_all(&dir).unwrap();
+        if name == "antigravity" {
+            let _ = support::antigravity_summary_at(&dir);
+        }
+        writeln!(toml, "{name} = [{dir:?}]").unwrap();
+    }
+    let config = env.path().join("empty-stores.toml");
+    fs::write(&config, toml).unwrap();
+
+    let indexed = run_json(env.cli(&env.home_a, Some(&config)), &["index"], 0);
+    assert_eq!(indexed["incomplete"], false, "{indexed}");
+    assert_eq!(indexed["diagnostics"], json!([]), "{indexed}");
+    assert_eq!(indexed["data"]["discovered"], 0);
+
+    let mut missing_toml = String::from("[stores]\n");
+    for name in agents {
+        let missing = env.path().join(format!("missing-{name}"));
+        writeln!(missing_toml, "{name} = [{missing:?}]").unwrap();
+    }
+    let missing_config = env.path().join("missing-all-stores.toml");
+    fs::write(&missing_config, missing_toml).unwrap();
+    let missing_all = run_json(
+        env.cli_in(
+            &env.home_a,
+            Some(&missing_config),
+            &env.path().join("idx-missing-all"),
+        ),
+        &["index"],
+        1,
+    );
+    assert_eq!(missing_all["incomplete"], true, "{missing_all}");
+    let missing_diags = missing_all["diagnostics"].as_array().unwrap();
+    assert_eq!(missing_diags.len(), agents.len(), "{missing_all}");
+    for name in agents {
+        assert!(
+            missing_diags.iter().any(|d| {
+                d["code"] == "source_unavailable"
+                    && d["agent"] == name
+                    && d["source"]
+                        .as_str()
+                        .is_some_and(|s| s.contains(&format!("missing-{name}")))
+            }),
+            "missing diagnostic for {name}: {missing_diags:?}"
+        );
+    }
+}
+
+#[test]
+fn dangling_file_and_unreadable_configured_stores_report_once() {
+    let env = TestEnv::new();
+    let dangling = env.path().join("dangling-claude");
+    symlink(env.path().join("nonexistent-target"), &dangling).unwrap();
+    let not_a_dir = env.path().join("file-pi");
+    fs::write(&not_a_dir, "not a directory").unwrap();
+    let real_locked = env.path().join("real-locked-claude");
+    fs::create_dir_all(&real_locked).unwrap();
+    let link_locked = env.path().join("link-locked-claude");
+    symlink(&real_locked, &link_locked).unwrap();
+    let _locked_guard = RestoreMode::lock(&real_locked);
+    let exec_only = env.path().join("exec-only-droid");
+    fs::create_dir_all(&exec_only).unwrap();
+    fs::set_permissions(&exec_only, fs::Permissions::from_mode(0o111)).unwrap();
+    let _exec_guard = RestoreMode {
+        path: exec_only.clone(),
+        mode: 0o700,
+    };
+
+    let bad_config = env.path().join("bad-stores.toml");
+    fs::write(
+        &bad_config,
+        format!(
+            "[stores]\nclaude = [{dangling:?}, {link_locked:?}]\npi = [{not_a_dir:?}]\ndroid = [{exec_only:?}]\n"
+        ),
+    )
+    .unwrap();
+
+    let bad = run_json(
+        env.cli_in(
+            &env.home_a,
+            Some(&bad_config),
+            &env.path().join("idx-bad-stores"),
+        ),
+        &["index", "--agent=claude,pi,droid"],
+        1,
+    );
+    assert_eq!(bad["incomplete"], true, "{bad}");
+    let diags = bad["diagnostics"].as_array().unwrap();
+    assert_eq!(diags.len(), 4, "{bad}");
+    for expected in [
+        "dangling-claude",
+        "real-locked-claude",
+        "file-pi",
+        "exec-only-droid",
+    ] {
+        assert!(
+            diags.iter().any(|d| {
+                d["code"] == "source_unavailable"
+                    && d["source"].as_str().is_some_and(|s| s.contains(expected))
+            }),
+            "missing diagnostic for {expected}: {diags:?}"
+        );
+    }
+}
+
+#[test]
+fn excluded_missing_or_locked_configured_store_is_skipped_without_source_unavailable() {
+    let env = TestEnv::new();
+    let missing_claude = env.path().join("excluded-missing-claude");
+    let locked_pi = env.path().join("excluded-locked-pi");
+    fs::create_dir_all(&locked_pi).unwrap();
+    let _locked = RestoreMode::lock(&locked_pi);
+    let exclude_file = env.path().join("exclude.json");
+    fs::write(
+        &exclude_file,
+        json!({
+            "version": 1,
+            "sessions": [],
+            "paths": [missing_claude, locked_pi],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let config = env.path().join("excluded-store.toml");
+    fs::write(
+        &config,
+        format!(
+            "exclude_file = {exclude_file:?}\n[stores]\nclaude = [{missing_claude:?}]\npi = [{locked_pi:?}]\n"
+        ),
+    )
+    .unwrap();
+
+    let indexed = run_json(
+        env.cli(&env.home_a, Some(&config)),
+        &["index", "--agent=claude,pi"],
+        0,
+    );
+    assert_eq!(indexed["incomplete"], false, "{indexed}");
+    let diags = indexed["diagnostics"].as_array().unwrap();
+    assert_eq!(diags.len(), 1, "{indexed}");
+    assert_eq!(diags[0]["code"], "sessions_excluded");
+    assert_eq!(
+        diags[0]["message"],
+        "Sessions or files on the exclusion list were left out"
+    );
 }

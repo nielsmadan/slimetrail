@@ -115,6 +115,7 @@ fn partial_sources_preserve_results_and_status_across_all_apis() {
     );
     let valid = fs::read_to_string(&path).unwrap();
     write(&path, &format!("{valid}malformed\n"));
+    write(&ctx.roots.pi_sessions, "not a directory");
     let mut opt = options("needle");
     opt.filter.agents.insert(Agent::Pi);
     let found = search(&ctx, &opt, &RefreshOptions::QUERY).unwrap();
@@ -191,6 +192,7 @@ fn partial_sources_preserve_results_and_status_across_all_apis() {
     assert_eq!(data.sessions.len(), 1);
     assert_eq!(data.sessions[0].session.key, key);
     assert_eq!(data.sessions[0].spans[0].human_prompts, 1);
+    fs::remove_file(&ctx.roots.pi_sessions).unwrap();
     fs::create_dir_all(&ctx.roots.pi_sessions).unwrap();
     assert!(
         entries(
@@ -706,6 +708,7 @@ fn unavailable_inventory_can_still_read_a_published_ref_with_an_incomplete_statu
     )
     .unwrap();
     fs::rename(&ctx.roots.claude_projects, dir.path().join("offline")).unwrap();
+    write(&ctx.roots.claude_projects, "not a directory");
     let mut texts = Vec::new();
     let result = entries(
         &ctx,

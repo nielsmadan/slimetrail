@@ -53,9 +53,10 @@ narrows the selection. `current` reads `AGENT_HARNESS` and accepts any of the ei
 case; an unknown value fails before anything is written to the index or config. Agent selection is
 independent of `--scope`: `--agent all` does not widen the directories searched.
 
-A selected store that is missing or unreadable makes the response incomplete (exit 1), and stderr
-names its agent and source. A store you did not select never affects the result. If you have only
-some of these agents installed, select those to avoid the diagnostics.
+A default store that does not exist (an agent that was never installed) counts as empty and
+complete. An unreadable store, or a folder named in `[stores]` that does not exist or cannot be
+read, makes the response incomplete (exit 1), and stderr names its agent and source. A store you
+did not select never affects the result.
 
 slimetrail 0.1.0 used one flag per agent (`--codex`, `--all`, `--current`). Those flags now fail
 with a message naming the `--agent` replacement.

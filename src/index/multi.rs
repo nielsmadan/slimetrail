@@ -4,8 +4,8 @@ use crate::{
     SessionKey,
     exclude::MultiMatcher,
     roots::{
-        ResolvedStores, extra_codex_archived_roots, overflow_roots, roots_own_archive,
-        roots_own_live,
+        ExplicitStore, ResolvedStores, extra_codex_archived_roots, overflow_roots,
+        roots_own_archive, roots_own_live,
     },
     sources::{
         DiscoveryLookup, Inventory, ParseObserver, ParseOptions, Source, source_for, source_for_in,
@@ -49,7 +49,8 @@ impl InnerSource {
 struct MultiSource {
     agent: Agent,
     inner: Vec<InnerSource>,
-    explicit_archives: Vec<PathBuf>,
+    explicit_stores: Vec<ExplicitStore>,
+    explicit_archives: Vec<ExplicitStore>,
     archived_prefixes: Vec<PathBuf>,
     antigravity_archive_quorum: usize,
     cwd: PathBuf,
@@ -201,6 +202,7 @@ pub(super) fn source(
     Ok(Box::new(MultiSource {
         agent,
         inner,
+        explicit_stores: agent_stores.explicit_stores.clone(),
         explicit_archives: agent_stores.explicit_archives.clone(),
         archived_prefixes: agent_stores.archived_prefixes.clone(),
         antigravity_archive_quorum: if antigravity_live_archives {
@@ -238,41 +240,73 @@ impl MultiSource {
         &self.inner[self.owner_index(raw)]
     }
 
-    fn check_explicit_archives(
+    fn check_explicit_paths(
         &self,
         exclusions: &crate::Exclusions,
         matches: &mut slugline::ExclusionMatches,
         diagnostics: &mut Vec<Diagnostic>,
     ) -> bool {
-        if self.explicit_archives.is_empty() {
+        if self.explicit_stores.is_empty() && self.explicit_archives.is_empty() {
             return true;
         }
+        let inner_diag_count = diagnostics.len();
         let all_roots: Vec<Roots> = self.inner.iter().map(|inner| inner.roots.clone()).collect();
         let guard =
             (!exclusions.is_empty()).then(|| MultiMatcher::new(exclusions, &all_roots, &self.cwd));
         let mut all_present = true;
-        for archive in &self.explicit_archives {
-            if let Some(guard) = &guard {
-                let hit = guard.matching_path(archive);
-                if !hit.is_empty() {
-                    matches.left_out = true;
-                    matches.entries = std::mem::take(&mut matches.entries).union(hit);
-                    continue;
+        let groups = [
+            (&self.explicit_stores, "Store folder could not be read"),
+            (&self.explicit_archives, "Archive could not be enumerated"),
+        ];
+        for (entries, message) in groups {
+            for entry in entries {
+                if let Some(guard) = &guard {
+                    let hit = guard.matching_path(&entry.read);
+                    if !hit.is_empty() {
+                        matches.left_out = true;
+                        matches.folders |= entry.read.is_dir();
+                        matches.entries = std::mem::take(&mut matches.entries).union(hit);
+                        continue;
+                    }
+                    if !entry.subroots.is_empty() {
+                        let sub_hits: Vec<_> = entry
+                            .subroots
+                            .iter()
+                            .map(|sub| guard.matching_path(sub))
+                            .collect();
+                        if sub_hits.iter().all(|h| !h.is_empty()) {
+                            matches.left_out = true;
+                            matches.folders |= entry.subroots.iter().any(|sub| sub.is_dir());
+                            for h in sub_hits {
+                                matches.entries = std::mem::take(&mut matches.entries).union(h);
+                            }
+                            continue;
+                        }
+                    }
                 }
-            }
-            if fs::symlink_metadata(archive)
-                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-            {
-                all_present = false;
-                refresh::extend_diagnostics(
-                    diagnostics,
-                    [refresh::diagnostic(
-                        self.agent,
-                        Some(archive.to_string_lossy().into_owned()),
-                        "source_unavailable",
-                        "Archive could not be enumerated",
-                    )],
-                );
+                if fs::read_dir(&entry.read).is_err() {
+                    all_present = false;
+                    let already_reported = diagnostics[..inner_diag_count].iter().any(|diag| {
+                        diag.code == "source_unavailable"
+                            && diag.source.as_deref().is_some_and(|src| {
+                                let src = Path::new(src);
+                                src == entry.read
+                                    || src == entry.id
+                                    || entry.subroots.iter().any(|sub| src == sub)
+                            })
+                    });
+                    if !already_reported {
+                        refresh::extend_diagnostics(
+                            diagnostics,
+                            [refresh::diagnostic(
+                                self.agent,
+                                Some(entry.read.to_string_lossy().into_owned()),
+                                "source_unavailable",
+                                message,
+                            )],
+                        );
+                    }
+                }
             }
         }
         all_present
@@ -412,8 +446,7 @@ impl Source for MultiSource {
             });
         }
 
-        all_complete &=
-            self.check_explicit_archives(ctx.exclusions(), &mut matches, &mut diagnostics);
+        all_complete &= self.check_explicit_paths(ctx.exclusions(), &mut matches, &mut diagnostics);
         self.dedup_archived(&mut sessions);
 
         let complete_agents = if all_complete && diagnostics.is_empty() {

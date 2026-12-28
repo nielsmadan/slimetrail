@@ -121,7 +121,7 @@ directly rather than in a nested `session` member.
 | `archived` | Boolean |
 
 Consumers should accept new `agent` values in version 1. See [choose
-agents](getting-started.md#choose-agents) to limit queries to installed stores.
+agents](getting-started.md#choose-agents) to narrow queries to specific agents.
 
 Source freshness, which drives `--days`, is not a session field and differs from `last_ts`.
 

@@ -482,8 +482,9 @@ fn opencode_missing_legacy_and_pending_migration_discovery_states() {
     let ctx = context(dir.path());
     let source = source_for(&ctx.discovery(), Agent::Opencode).unwrap();
     let missing = discover(source.as_ref(), &ctx);
-    assert!(missing.complete_agents.is_empty());
-    assert_eq!(missing.diagnostics[0].code, "source_unavailable");
+    assert!(missing.complete_agents.contains(&Agent::Opencode));
+    assert_eq!(missing.diagnostics, [] as [slimetrail::Diagnostic; 0]);
+    assert!(missing.sessions.is_empty());
 
     fs::create_dir_all(&ctx.roots.opencode_legacy_storage).unwrap();
     let legacy_dir = discover(source.as_ref(), &ctx);

@@ -182,6 +182,7 @@ fn unavailable_inventory_keeps_old_rows_visible_and_incomplete() {
     refresh(&ctx, &selected(Agent::Claude), &RefreshOptions::QUERY).unwrap();
     let moved = dir.path().join("temporarily-moved");
     fs::rename(&ctx.roots.claude_projects, &moved).unwrap();
+    fs::write(&ctx.roots.claude_projects, "not a directory").unwrap();
     let mut lease = IndexSession::open(&ctx).unwrap();
     let result = lease
         .refresh(&selected(Agent::Claude), &RefreshOptions::QUERY)
@@ -197,6 +198,7 @@ fn unavailable_inventory_keeps_old_rows_visible_and_incomplete() {
         1
     );
     drop(db);
+    fs::remove_file(&ctx.roots.claude_projects).unwrap();
     fs::rename(moved, &ctx.roots.claude_projects).unwrap();
     let mut lease = IndexSession::open(&ctx).unwrap();
     assert!(

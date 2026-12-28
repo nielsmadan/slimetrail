@@ -32,8 +32,10 @@ date only after a new probe.
 
 ## Rules shared by every store
 
-- **Missing stores.** A selected store that is missing or unreadable makes the result incomplete.
-  The ringleader archive is optional and may be absent.
+- **Missing stores.** A default store root or database that does not exist counts as empty and
+  complete. Any other read error, and any folder named in `[stores]` that does not exist or cannot
+  be read, makes the result incomplete. The default ringleader archive is optional and may be
+  absent.
 - **Archive routing.** The [ringleader](https://github.com/nielsmadan/ringleader) archive mixes
   agents. Slugline identifies transcripts by record markers. With Claude selected, an ambiguous
   plain JSONL transcript produces `archive_format_unknown`. Codex reports this for compressed

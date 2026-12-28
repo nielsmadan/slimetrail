@@ -38,6 +38,12 @@ impl Fixture {
         fs::write(projects.join("claude.jsonl"), json!({"type":"user","sessionId":"claude-sample","uuid":"u1","cwd":self.root().join("work/app"),"message":{"content":text}}).to_string() + "\n").unwrap();
     }
 
+    fn make_claude_unreadable(&self) {
+        let claude = self.root().join(".claude");
+        fs::create_dir_all(&claude).unwrap();
+        fs::write(claude.join("projects"), "not a directory").unwrap();
+    }
+
     fn write(&self, text: &str) {
         self.write_at(&self.root().join("work/app"), text);
     }
@@ -456,6 +462,7 @@ fn count_search_uses_totals_for_siblings_hints_and_preserves_partial_status() {
     };
     assert_eq!(codes("needle"), ["search_coverage"]);
     assert_eq!(codes("other"), ["search_coverage", "siblings_scope"]);
+    fixture.make_claude_unreadable();
     let partial = fixture.run(&[
         "search",
         "needle",
@@ -489,6 +496,7 @@ fn search_complete_empty_partial_and_fatal_envelopes() {
     );
     let empty = fixture.json(&["search", "missing", "--agent=codex", "--scope", "all"], 0);
     assert_eq!(empty["data"]["results"], json!([]));
+    fixture.make_claude_unreadable();
     let partial = fixture.json(
         &[
             "search",
@@ -864,7 +872,8 @@ fn help_selection_scope_and_environment_are_honored() {
         0,
     );
     assert_eq!(mismatch["data"]["count"], 0);
-    let default_all = fixture.json(&["sessions", "--scope", "all"], 1);
+    let default_all = fixture.json(&["sessions", "--scope", "all"], 0);
+    assert_eq!(default_all["incomplete"], false);
     assert_eq!(default_all["data"]["count"], 1);
 }
 
@@ -965,8 +974,9 @@ fn agent_selectors_are_additive_and_all_takes_precedence() {
             "--scope",
             "all",
         ],
-        1,
+        0,
     );
+    assert_eq!(all["incomplete"], false);
     assert_eq!(
         all["data"]["agents"],
         json!([
@@ -1004,8 +1014,9 @@ fn agent_selectors_are_additive_and_all_takes_precedence() {
         ])
         .output()
         .unwrap();
-    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.status.code(), Some(0));
     let selected: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(selected["incomplete"], false);
     assert_eq!(selected["data"]["agents"], all["data"]["agents"]);
     assert_eq!(selected["data"]["count"], 2);
 }

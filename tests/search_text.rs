@@ -17,6 +17,12 @@ impl Fixture {
         Self(temp)
     }
 
+    fn make_claude_unreadable(&self) {
+        let claude = self.0.path().join(".claude");
+        fs::create_dir_all(&claude).unwrap();
+        fs::write(claude.join("projects"), "not a directory").unwrap();
+    }
+
     fn session(&self, id: &str, title: Option<&str>, cwd: Option<&str>, entries: &[(&str, &str)]) {
         let records = std::iter::once(json!({"type":"session_meta","payload":{"id":id,"cwd":cwd}}))
             .chain(entries.iter().map(|(role, text)| {
@@ -214,6 +220,7 @@ fn search_text_distinguishes_complete_and_incomplete_empty_results() {
     let complete = fixture.run(&[], 0);
     assert_eq!(complete.stdout, b"No matches.\n");
     assert_eq!(complete.stderr, COMPACT);
+    fixture.make_claude_unreadable();
     let partial = fixture.run(&["--agent=claude"], 1);
     assert_eq!(
         partial.stdout,
@@ -231,6 +238,7 @@ fn search_text_distinguishes_complete_and_incomplete_empty_results() {
 fn search_text_marks_nonempty_partial_coverage_and_preserves_diagnostics() {
     let fixture = Fixture::new();
     fixture.session("sample", None, None, &[("assistant", "needle")]);
+    fixture.make_claude_unreadable();
     let partial = fixture.run(&["--agent=claude"], 1);
     assert_eq!(
         String::from_utf8(partial.stdout).unwrap(),
@@ -298,6 +306,7 @@ fn search_text_refs_only_prints_one_ref_per_line() {
     assert_eq!(fixture.run(&["--refs-only"], 0).stdout, output.stdout);
     let capped = fixture.run(&["-l", "--max-results", "1"], 0);
     assert_eq!(capped.stdout, b"codex:z-first\n");
+    fixture.make_claude_unreadable();
     let partial = fixture.run(&["-l", "--agent=claude"], 1);
     assert_eq!(partial.stdout, output.stdout);
     assert_eq!(partial.stderr, fixture.run(&["--agent=claude"], 1).stderr);
@@ -398,6 +407,7 @@ fn search_text_refs_on_a_closed_pipe_exit_cleanly_even_when_incomplete() {
         .output()
         .unwrap();
     assert!(indexed.status.success(), "{indexed:?}");
+    fixture.make_claude_unreadable();
     let incomplete = fixture.run(&["-l", "--agent=claude"], 1);
     let output = fixture.closed_pipe(&["-l", "--agent=claude"]);
     assert_eq!(output.status.code(), Some(0), "{output:?}");

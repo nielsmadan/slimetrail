@@ -59,11 +59,11 @@ the private index schema. Pass `-i` to keep the reference script's always case-i
 slimetrail defaults to smart case.
 
 JSON v1 includes `opencode` as an agent value. Consumers should tolerate additions to the agent
-list without a protocol version change. OpenCode is selected by default; callers on machines
-without it should pass `--agent` with their installed agents to avoid `source_unavailable` and
-exit 1. Use `--agent opencode`, `--agent current` with `AGENT_HARNESS=opencode`, or an
-`opencode:…` ref. The pre-0.2.0 `--opencode` flag is still invalid. Argument parsing errors write
-to stderr before JSON output is available.
+list without a protocol version change. OpenCode is selected by default; a missing default store
+counts as empty and complete, so callers on machines without it no longer need `--agent` to avoid
+`source_unavailable` and exit 1. Use `--agent opencode`, `--agent current` with
+`AGENT_HARNESS=opencode`, or an `opencode:…` ref to narrow to OpenCode. The pre-0.2.0 `--opencode`
+flag is still invalid. Argument parsing errors write to stderr before JSON output is available.
 
 The v10 index stores Slugline's entry origins. JSON v1 exposes `automated` and the normalized
 `role`, `kind` and `subtype`. A record containing a reminder and a question can now yield two

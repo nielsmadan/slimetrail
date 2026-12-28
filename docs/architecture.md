@@ -95,7 +95,7 @@ is left alone. Different indexes have independent snapshot staging.
 Slimetrail supplies its private staging directory to `slugline::sources::registry_in` or
 `source_for_in`. When `[stores]` is configured for an agent, `src/index/multi.rs` wraps one Slugline
 reader per resolved root (plus overflow archives and extra Codex `archived_sessions` roots) in a
-`MultiSource` that merges inventories, reports missing configured archives, enforces cross-store
+`MultiSource` that merges inventories, reports missing or unreadable configured folders and archives, enforces cross-store
 Antigravity archive lineage exclusions when exclusions are active across multiple Antigravity
 stores, and deduplicates archived copies while preserving live-vs-live duplicate identities.
 `Source::inventory` returns the discovered sessions, diagnostics, advisories and exclusion matches.
