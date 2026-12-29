@@ -553,12 +553,16 @@ pub(super) fn discovery_failed(
     Ok(())
 }
 
-pub(super) fn begin_run(connection: &Connection) -> Result<i64> {
-    Ok(connection.query_row(
+pub(super) fn begin_run(connection: &mut Connection) -> Result<i64> {
+    let transaction = connection.transaction()?;
+    let seq: i64 = transaction.query_row(
         "UPDATE settings SET refresh_seq=refresh_seq+1 WHERE id=1 RETURNING refresh_seq",
         [],
         |r| r.get(0),
-    )?)
+    )?;
+    schema::advance_secure_written(&transaction, seq - 1, seq)?;
+    transaction.commit()?;
+    Ok(seq)
 }
 
 pub(super) fn published(
@@ -715,6 +719,25 @@ pub(super) fn delete_source(
         params![namespace, agent.as_str(), source],
     )?;
     Ok(())
+}
+
+pub(super) fn has_diagnostic(
+    connection: &Connection,
+    predicate: impl Fn(&str, &Diagnostic) -> Result<bool>,
+) -> Result<bool> {
+    let mut statement = connection
+        .prepare("SELECT namespace,diagnostics FROM refresh_runs WHERE diagnostics<>'[]'")?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let namespace: String = row.get(0)?;
+        let stored: String = row.get(1)?;
+        for diagnostic in decode::<Vec<Diagnostic>>(&stored)? {
+            if predicate(&namespace, &diagnostic)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 pub(super) fn retain_diagnostics(
@@ -1080,6 +1103,7 @@ pub(super) fn rebuild_documents(
     target: Coverage,
     progress: &mut dyn FnMut(u64, u64),
 ) -> Result<()> {
+    let was_secure = schema::is_secure_written(connection)?;
     connection.execute(
         "UPDATE settings SET coverage_pending=?1 WHERE id=1",
         [target.as_str()],
@@ -1127,7 +1151,11 @@ pub(super) fn rebuild_documents(
         "UPDATE settings SET coverage=?1,coverage_pending=NULL WHERE id=1",
         [target.as_str()],
     )?;
-    reclaim(connection)
+    reclaim(connection)?;
+    if was_secure {
+        schema::mark_secure_written(connection, schema::refresh_seq(connection)?)?;
+    }
+    Ok(())
 }
 
 pub(super) fn reclaim(connection: &Connection) -> Result<()> {

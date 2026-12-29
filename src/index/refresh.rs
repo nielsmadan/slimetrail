@@ -599,7 +599,7 @@ pub(super) fn write(
     started: Instant,
 ) -> Result<Refreshed> {
     let coverage = writer.coverage;
-    let seq = store::begin_run(&writer.connection)?;
+    let seq = store::begin_run(&mut writer.connection)?;
     writer.cleared.advance(seq)?;
     // Sequence zero prevents a query without exclusions from reusing this refresh.
     let seq = if index.context.exclusions.is_empty() {
@@ -677,7 +677,9 @@ pub(super) fn write(
         index.mark_refreshed(agent);
     }
     store::prune_policies(&writer.connection)?;
-    store::reclaim(&writer.connection)?;
+    if !writer.dropped || index.context.exclusions.is_empty() {
+        store::reclaim(&writer.connection)?;
+    }
     tracker.finish();
     stats.elapsed_ms = started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
     Ok(Refreshed::available(Envelope {

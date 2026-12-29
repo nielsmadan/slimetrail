@@ -64,11 +64,17 @@ CREATE TABLE throughput(agent TEXT NOT NULL, coverage TEXT NOT NULL, bytes INTEG
 const POLICIES: &str =
     "CREATE TABLE IF NOT EXISTS policies(policy TEXT PRIMARY KEY, exclusions TEXT NOT NULL);";
 
+const SECURE_WRITES: &str = "
+CREATE TABLE IF NOT EXISTS secure_writes(id INTEGER PRIMARY KEY CHECK(id=1), refresh_seq INTEGER NOT NULL);
+CREATE TRIGGER IF NOT EXISTS secure_writes_rebuild AFTER UPDATE OF coverage_pending ON settings BEGIN DELETE FROM secure_writes; END;
+";
+
 pub(super) const DOCUMENTS_DELETE: &str = "CREATE TRIGGER documents_delete AFTER DELETE ON search_documents BEGIN DELETE FROM search_fts WHERE rowid=old.document_id; END;";
 
 fn create(connection: &Connection) -> Result<()> {
     connection.execute_batch(SCHEMA)?;
     ensure_policies(connection)?;
+    mark_secure_written(connection, 0)?;
     connection.execute_batch(DOCUMENTS_DELETE)?;
     connection.pragma_update(None, "application_id", LAYOUT)?;
     connection.pragma_update(None, "user_version", VERSION)?;
@@ -100,7 +106,7 @@ pub(super) fn preflight(directory: &Path) -> Result<()> {
 fn configure(connection: &Connection) -> Result<()> {
     connection.busy_timeout(Duration::from_secs(30))?;
     connection.execute_batch(
-        "PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL; PRAGMA journal_size_limit=67108864; PRAGMA secure_delete=FAST;",
+        "PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL; PRAGMA journal_size_limit=67108864; PRAGMA secure_delete=ON;",
     )?;
     Ok(())
 }
@@ -212,12 +218,60 @@ pub(super) fn ensure_policies(connection: &Connection) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn has_policies(connection: &Connection) -> Result<bool> {
+fn has_table(connection: &Connection, name: &str) -> Result<bool> {
     Ok(connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='policies')",
-        [],
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
+        [name],
         |r| r.get(0),
     )?)
+}
+
+pub(super) fn has_policies(connection: &Connection) -> Result<bool> {
+    has_table(connection, "policies")
+}
+
+pub(super) fn is_secure_written(connection: &Connection) -> Result<bool> {
+    if !has_table(connection, "secure_writes")? {
+        return Ok(false);
+    }
+    let pending: Option<String> = connection
+        .query_row(
+            "SELECT coverage_pending FROM settings WHERE id=1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    if pending.is_some() {
+        return Ok(false);
+    }
+    let stored: Option<i64> = connection
+        .query_row(
+            "SELECT refresh_seq FROM secure_writes WHERE id=1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(stored == Some(refresh_seq(connection)?))
+}
+
+pub(super) fn advance_secure_written(connection: &Connection, from: i64, to: i64) -> Result<()> {
+    if has_table(connection, "secure_writes")? {
+        connection.execute(
+            "UPDATE secure_writes SET refresh_seq=?2 WHERE id=1 AND refresh_seq=?1",
+            (from, to),
+        )?;
+    }
+    Ok(())
+}
+
+pub(super) fn mark_secure_written(connection: &Connection, seq: i64) -> Result<()> {
+    connection.execute_batch(SECURE_WRITES)?;
+    connection.execute(
+        "INSERT INTO secure_writes(id,refresh_seq) VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET refresh_seq=excluded.refresh_seq",
+        [seq],
+    )?;
+    Ok(())
 }
 
 pub(super) fn coverage(connection: &Connection) -> Result<Option<(Coverage, Option<Coverage>)>> {
@@ -482,6 +536,35 @@ pub(super) fn editable(directory: &Path) -> Result<Option<Connection>> {
     flagged(directory, OpenFlags::SQLITE_OPEN_READ_WRITE)
 }
 
+fn checkpoint_truncate(connection: &Connection) -> Result<()> {
+    connection.busy_timeout(Duration::from_secs(1))?;
+    let (busy, log, checkpointed): (i64, i64, i64) =
+        connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?;
+    if busy != 0 || log < 0 || log != checkpointed {
+        return Err(Error::ExclusionsBusy);
+    }
+    Ok(())
+}
+
+/// The caller must be the only process using the index.
+pub(super) fn finalize_in_place(connection: Connection, directory: &Path) -> Result<()> {
+    let freelist: i64 = connection.query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
+    if freelist != 0 {
+        return Err(Error::ExclusionsRemain);
+    }
+    checkpoint_truncate(&connection)?;
+    connection.close().map_err(|(_, error)| error)?;
+    if has_active_sidecars(directory)? {
+        return Err(Error::ExclusionsBusy);
+    }
+    let path = directory.join(DATABASE);
+    fs::File::open(&path)
+        .and_then(|file| file.sync_all())
+        .map_err(|e| io(&path, e))
+}
+
 /// The caller must be the only process using the index.
 pub(super) fn replace_with_copy(
     connection: Connection,
@@ -501,17 +584,16 @@ pub(super) fn replace_with_copy(
         .to_str()
         .ok_or_else(|| Error::InvalidArgument("index directory path is not valid UTF-8".into()))?;
     // Truncate the WAL to free space for the copy.
-    connection.busy_timeout(Duration::from_secs(1))?;
-    let busy: bool = connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
-    if busy {
-        return Err(Error::ExclusionsBusy);
-    }
+    checkpoint_truncate(&connection)?;
     connection.execute("VACUUM INTO ?1", [target])?;
     connection.close().map_err(|(_, error)| error)?;
-    let fresh = Connection::open_with_flags(
+    let mut fresh = Connection::open_with_flags(
         &copy,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
+    let tx = fresh.transaction()?;
+    mark_secure_written(&tx, refresh_seq(&tx)?)?;
+    tx.commit()?;
     enter_wal(&fresh)?;
     postings::check(&fresh)?;
     fresh.close().map_err(|(_, error)| error)?;
