@@ -30,8 +30,14 @@ copy, before the copy replaces the index: no segment may have deleted rows, and 
 belong to a stored document. If the check fails, so does the command.
 
 A row can hold a listed file's text without matching the list, because the file was moved after it
-was indexed. So any run that drops a row empties the record, and a run with a list scrubs again
-before it answers.
+was indexed. Initially any run that dropped a row emptied the record, and a run with a list
+scrubbed again before answering. This was later narrowed: a refresh now inspects the dropped rows
+and removes from `exclusions.json` only entries that could be affected — all path entries, all
+entries when a dropped source (or unseen Codex `.jsonl`/`.jsonl.zst` twin) still exists on disk or
+when a summary-only Antigravity `#session=` row is dropped, that agent's entries for database-backed
+or ancestry-tracked agents (Antigravity, Devin, OpenCode, or unknown agents), and any session ref
+matching a dropped row's key or dependencies. Dropping a vanished file-backed session that matches
+no listed ID under an ID-only list preserves the record and skips the rewrite.
 
 `exclusions.json` in the index directory records what the index holds nothing of. A scrub removes it
 first and writes it last, so an interrupted scrub is done again. A later run whose list that file
@@ -56,8 +62,13 @@ Rejected alternatives:
 
 ## Consequences
 
-- Adding entries to the list costs one rewrite of the index and disk space for a second copy. With a
-  list, so does every refresh that finds an indexed session gone.
+- Adding entries to the list costs one rewrite of the index and disk space for a second copy. With
+  path entries on the list, so does every refresh that drops an indexed session; with an ID-only
+  list, deleting an unlisted file-backed session updates the index without a rewrite.
+- Under an ID-only list, manually moving an already-indexed unlisted-ID file into a listed
+  session's folder or renaming it to embed a listed ID is indistinguishable from deleting that file
+  without entering excluded paths; its rows are deleted so nothing is returned, and unreachable
+  text in deleted postings or free pages remains until the next rewrite (such as `forget`).
 - A scrub deletes newer index versions, which pruning otherwise keeps, because this version cannot
   check them.
 - A run without the list can index a listed session again. The next run with it scrubs again.

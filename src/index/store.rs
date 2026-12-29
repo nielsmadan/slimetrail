@@ -428,6 +428,41 @@ pub(super) fn keep_reused(
     Ok(())
 }
 
+pub(super) struct DroppedRow {
+    pub(super) key: SessionKey,
+    pub(super) dependencies: Vec<PathBuf>,
+    pub(super) unseen_source: Option<String>,
+}
+
+pub(super) fn unlisted(
+    connection: &Connection,
+    namespace: &str,
+    agent: Agent,
+    generation: i64,
+) -> Result<Vec<DroppedRow>> {
+    let mut statement = connection.prepare_cached(
+        "SELECT id,source,dependencies FROM sources
+         WHERE namespace=?1 AND agent=?2 AND generation<>?3
+         UNION ALL
+         SELECT t.id,t.source,s.dependencies FROM sources s
+         JOIN sessions t ON t.namespace=s.namespace AND t.agent=s.agent AND t.source=s.source
+         WHERE s.namespace=?1 AND s.agent=?2 AND s.generation<>?3 AND t.id<>s.id",
+    )?;
+    let mut rows = statement.query(params![namespace, agent.as_str(), generation])?;
+    let mut dropped = Vec::new();
+    while let Some(row) = rows.next()? {
+        dropped.push(DroppedRow {
+            key: SessionKey {
+                agent,
+                id: row.get(0)?,
+            },
+            unseen_source: Some(row.get(1)?),
+            dependencies: decode(&row.get::<_, String>(2)?)?,
+        });
+    }
+    Ok(dropped)
+}
+
 pub(super) fn remove_unlisted(
     connection: &Connection,
     namespace: &str,
@@ -511,23 +546,54 @@ pub(super) fn source(
     Ok(())
 }
 
-/// Returns true if a deleted row matched only the session ID or only the source.
+/// Rows that `delete_session` will drop because they match only the ID or only the source.
+/// Must be called before `store::source` overwrites `sources.dependencies` for `raw.source`.
+pub(super) fn replaced(
+    connection: &Connection,
+    namespace: &str,
+    raw: &RawSession,
+) -> Result<Vec<DroppedRow>> {
+    let mut statement = connection.prepare_cached(
+        "SELECT t.id,t.source,COALESCE(s.dependencies,'[]') FROM sessions t
+         LEFT JOIN sources s ON s.namespace=t.namespace AND s.agent=t.agent AND s.source=t.source
+         WHERE t.namespace=?1 AND t.agent=?2 AND t.id=?3 AND t.source<>?4
+         UNION ALL
+         SELECT t.id,t.source,COALESCE(s.dependencies,'[]') FROM sessions t
+         LEFT JOIN sources s ON s.namespace=t.namespace AND s.agent=t.agent AND s.source=t.source
+         WHERE t.namespace=?1 AND t.agent=?2 AND t.source=?4 AND t.id<>?3",
+    )?;
+    let mut rows = statement.query(params![
+        namespace,
+        raw.key.agent.as_str(),
+        raw.key.id,
+        raw.source
+    ])?;
+    let mut dropped = Vec::new();
+    while let Some(row) = rows.next()? {
+        let source: String = row.get(1)?;
+        let unseen_source = (source != raw.source).then_some(source);
+        dropped.push(DroppedRow {
+            key: SessionKey {
+                agent: raw.key.agent,
+                id: row.get(0)?,
+            },
+            dependencies: decode(&row.get::<_, String>(2)?)?,
+            unseen_source,
+        });
+    }
+    Ok(dropped)
+}
+
 pub(super) fn delete_session(
     connection: &Connection,
     namespace: &str,
     raw: &RawSession,
-) -> Result<bool> {
-    let session = params![namespace, raw.key.agent.as_str(), raw.key.id, raw.source];
-    let replaces = connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sessions WHERE namespace=?1 AND agent=?2 AND (id=?3)<>(source=?4))",
-        session,
-        |row| row.get(0),
-    )?;
+) -> Result<()> {
     connection.execute(
         "DELETE FROM sessions WHERE namespace=?1 AND agent=?2 AND (id=?3 OR source=?4)",
-        session,
+        params![namespace, raw.key.agent.as_str(), raw.key.id, raw.source],
     )?;
-    Ok(replaces)
+    Ok(())
 }
 
 #[derive(Clone, Copy)]

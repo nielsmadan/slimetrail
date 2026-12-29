@@ -158,14 +158,25 @@ fn ingest_once(
     source: &dyn Source,
     raw: &RawSession,
     generation: i64,
+    matcher: &mut Option<MultiMatcher<'_>>,
 ) -> Result<Outcome> {
     let coverage = writer.coverage;
     let transaction = writer.connection.savepoint()?;
     let resume = checkpoint.map(|resume| resume.state.entries);
-    if prepare_rows(&transaction, index, raw, resume, generation)? {
-        writer.dropped = true;
-        writer.cleared.distrust()?;
+    if resume.is_none() && writer.cleared.tracks_drops(&index.context) {
+        let replaced = store::replaced(&transaction, index.namespace_for(raw.key.agent), raw)?;
+        if !replaced.is_empty() {
+            let seen = BTreeSet::from([raw.source.clone()]);
+            writer.dropped |= writer.cleared.record_drops(
+                &index.context,
+                &index.matcher_roots,
+                Some(matcher),
+                &replaced,
+                &seen,
+            )?;
+        }
     }
+    prepare_rows(&transaction, index, raw, resume, generation)?;
     let Some(parsed) = parse_verified(source, raw, checkpoint, true, &mut |entry| {
         store::entry(
             &transaction,
@@ -207,7 +218,7 @@ fn prepare_rows(
     raw: &RawSession,
     resume: Option<u64>,
     generation: i64,
-) -> Result<bool> {
+) -> Result<()> {
     store::source(
         connection,
         index,
@@ -220,7 +231,7 @@ fn prepare_rows(
     let namespace = index.namespace_for(raw.key.agent);
     resume.map_or_else(
         || store::delete_session(connection, namespace, raw),
-        |entries| store::truncate(connection, namespace, raw, entries).map(|()| false),
+        |entries| store::truncate(connection, namespace, raw, entries),
     )
 }
 
@@ -817,7 +828,7 @@ fn attempt(
         &raw.dependencies,
     )?;
     let resumed = resume.is_some();
-    let outcome = ingest_once(resume, index, writer, source, raw, generation)?;
+    let outcome = ingest_once(resume, index, writer, source, raw, generation, matcher)?;
     Ok(Attempt {
         outcome,
         resumed,
@@ -1021,12 +1032,23 @@ fn publish_agent(
     let transaction = writer.connection.transaction()?;
     store::keep_reused(&transaction, namespace, agent, generation, &run.reused)?;
     let removed = if run.enumeration_complete {
-        let removed = store::remove_unlisted(&transaction, namespace, agent, generation)?;
-        if removed > 0 {
-            writer.dropped = true;
-            writer.cleared.distrust()?;
+        if writer.cleared.tracks_drops(&index.context) {
+            let dropped = store::unlisted(&transaction, namespace, agent, generation)?;
+            if dropped.is_empty() {
+                0
+            } else {
+                writer.dropped |= writer.cleared.record_drops(
+                    &index.context,
+                    &index.matcher_roots,
+                    None,
+                    &dropped,
+                    &run.seen,
+                )?;
+                store::remove_unlisted(&transaction, namespace, agent, generation)?
+            }
+        } else {
+            store::remove_unlisted(&transaction, namespace, agent, generation)?
         }
-        removed
     } else {
         if !index.checks_ancestry(agent) {
             store::carry_forward(&transaction, namespace, agent, generation, &run.seen)?;

@@ -202,10 +202,18 @@ configured `[stores]`. A worker rechecks the queue after opening the index.
 
 `exclusions.json` records the cleared list and the index's current `refresh_seq`. A later open
 whose list the record covers checks for matching rows. A writer advances the sequence and drops
-any list entries that match a session it is about to index. Removing a stored session invalidates
-the record because a moved file can leave text behind. With a list, `IndexSession::publish` then
-releases its shared lock, scrubs and reacquires the lock. Refreshes with exclusions publish
-sequence 0. A query with a list runs its own refresh. See [ADR 0008](decisions/0008-scrub-excluded-sessions-by-rewriting-the-index.md).
+any list entries that match a session it is about to index. When a refresh drops or replaces
+stored rows, `Cleared::record_drops` inspects the dropped `(key, dependencies)` rows and removes
+only entries that could be affected: all path entries (a moved file could now sit at a listed
+path), all entries when a dropped source path or unseen Codex `.jsonl`/`.jsonl.zst` twin still
+exists on disk or when a summary-only Antigravity `#session=` row is dropped, that agent's
+entries for database-backed or ancestry-tracked agents (Antigravity, Devin, OpenCode, or any
+unknown agent), and any session ref matching a dropped row's key or dependencies. Dropping a
+vanished file-backed session whose ID and dependencies do not match an ID-only list leaves the
+record intact and skips the rewrite. Whenever the record no longer covers the active list,
+`IndexSession::publish` releases its shared lock, scrubs and reacquires the lock. Refreshes with
+exclusions publish sequence 0. A query with a list runs its own refresh. See
+[ADR 0008](decisions/0008-scrub-excluded-sessions-by-rewriting-the-index.md).
 
 ## Reading without the index
 

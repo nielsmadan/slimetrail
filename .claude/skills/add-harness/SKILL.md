@@ -142,10 +142,10 @@ rg -iw 'pi|eight' README.md AGENTS.md docs/user docs/reference scripts tests
   destinations and environment precedence. Extend `Stores` in `src/config.rs` and add the agent to
   `src/roots.rs` (`AgentRoots`, `agent_uses_archive`, `resolve_store_dir`, `resolve_agent_with_archives`,
   `default_store_dirs`, `overflow_roots`, `roots_own_live`, `copy_agent_fields`, `agent_roots_covered_by`).
-- **Index.** Add database-backed readers to the scratch staging check in `src/index/tail.rs`. Set
-  compact and full calibration defaults in `src/index/estimate.rs` from measurements or a
-  comparable agent. If listing a parent hides children, check how `src/index/scrub.rs` and indexed
-  reads apply that rule to stored sessions.
+- **Index.** Add database-backed readers to the scratch staging check in `src/index/tail.rs` and
+  check `has_db_backed_identity` in `src/index/scrub.rs`. Set compact and full calibration defaults
+  in `src/index/estimate.rs` from measurements or a comparable agent. If listing a parent hides
+  children, check how `src/index/scrub.rs` and indexed reads apply that rule to stored sessions.
 - **Timeline.** Check child inclusion in `src/timeline.rs` against the mapping.
 - **Version.** Bump `VERSION` and `DATABASE` in `src/index/schema.rs` when a new root changes the
   namespace or reader changes affect stored data. Test pruning and [index upgrades](../../../docs/user/index.md#upgrades-and-disk-space).

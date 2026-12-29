@@ -143,9 +143,14 @@ of the store cannot be read, or when `sessions` or `timeline`
 run `slimetrail forget`.
 
 Allow about as much free space as the index uses. `forget` rewrites the index every time. Other
-commands do so once after entries are added to the list, and then only check the index. They rewrite
-it again when an indexed session is gone or moved, or a run without the list has indexed a listed
-session or dropped any session. A removed session may have come from a file that has since moved.
+commands do so once after entries are added to the list, and then only check the index. They
+rewrite it again when a dropped or replaced session could belong to the list: whenever the list
+has any path entry (a removed session may have moved to a listed path), when a dropped file still
+exists on disk (such as a changed internal session ID, symlink, companion or unseen Codex twin),
+when a database-backed or ancestry-tracked agent (Antigravity, Devin, OpenCode) drops a session
+while one of its IDs is listed, when a dropped row matches a listed ID or subagent folder, or when
+a run without the list has indexed a listed session. Deleting an unlisted file-backed session when
+the list contains only session IDs updates the index in place without rewriting the file.
 
 After adding to the list, run `forget` first so that the next search does not wait for it.
 
@@ -195,6 +200,12 @@ for all three statuses and `2` for invalid arguments (such as a missing or malfo
   copies of slimetrail's output are not.
 - The list is compared with names as they are when slimetrail looks. A listed file that is moved to a
   name the list does not cover is no longer covered by its path.
+- Under an ID-only list (no `paths` entries), manually moving an already-indexed file whose internal
+  session ID is unlisted into a listed session's folder or renaming it to contain a listed ID cannot
+  be distinguished from deleting that file without entering or opening excluded paths. Its rows are
+  still deleted from the index so nothing is returned, while unreachable text in the private index
+  remains until the next rewrite (for example `slimetrail forget`). List the target path as well if
+  you move files into a quarantine folder.
 - A result that is incomplete because another process is refreshing the index may lack the
   `sessions_excluded` note. The sessions are left out all the same.
 - slimetrail 0.4.0 and older ignore the list.
