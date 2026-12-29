@@ -96,9 +96,11 @@ measurements](tests/search-performance/runs/2026-11-24-per-agent-real.md)
 
 [Clearing listed sessions](user/excluding.md#remove-text-that-is-already-indexed) merges the index's
 postings, copies the whole file and reads every posting in the copy: every time for `forget`, and
-for other commands after entries are added or an indexed session is gone. The time depends on the
-size of the index, not on the number of sessions listed: about 8 s for a synthetic 470 MB index on
-an Apple silicon desktop. Other processes cannot use the index meanwhile.
+for other commands after entries are added or when a dropped session could match the list (any path
+entry, a surviving file on disk, a database-backed agent with a listed ID, or a matching ID or
+subagent path). Deleting an unlisted file-backed session under an ID-only list skips the rewrite.
+The time depends on the size of the index, not on the number of sessions listed: about 8 s for a
+synthetic 470 MB index on an Apple silicon desktop. Other processes cannot use the index meanwhile.
 
 ## Build estimates
 

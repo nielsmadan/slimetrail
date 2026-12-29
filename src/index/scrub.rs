@@ -76,6 +76,122 @@ fn sync(directory: &Path) -> Result<()> {
         .map_err(|e| lock::io(directory, e))
 }
 
+fn entry_matches_agent(entry: &str, agent: Agent) -> bool {
+    entry
+        .strip_prefix(agent.as_str())
+        .is_some_and(|rest| rest.starts_with(':'))
+}
+
+const fn has_db_backed_identity(agent: Agent) -> bool {
+    !matches!(
+        agent,
+        Agent::Claude | Agent::Codex | Agent::Cursor | Agent::Droid | Agent::Pi
+    )
+}
+
+fn strip_for_drop(exclusions: &Exclusions, db_agents: &BTreeSet<Agent>) -> Result<Exclusions> {
+    let mut kept = BTreeSet::new();
+    let mut changed = false;
+    for entry in exclusions.entries() {
+        if Path::new(&entry).is_absolute()
+            || db_agents
+                .iter()
+                .any(|&agent| entry_matches_agent(&entry, agent))
+        {
+            changed = true;
+            continue;
+        }
+        kept.insert(entry.parse::<SessionKey>()?);
+    }
+    if changed {
+        Ok(Exclusions::new(kept, [])?)
+    } else {
+        Ok(exclusions.clone())
+    }
+}
+
+fn codex_twin(source: &str) -> Option<PathBuf> {
+    let path = Path::new(source);
+    let name = path.file_name()?.to_str()?;
+    let twin = name.strip_suffix(".jsonl.zst").map_or_else(
+        || {
+            name.strip_suffix(".jsonl")
+                .map(|stem| format!("{stem}.jsonl.zst"))
+        },
+        |stem| Some(format!("{stem}.jsonl")),
+    )?;
+    Some(path.with_file_name(twin))
+}
+
+fn path_present(path: &Path) -> bool {
+    !matches!(
+        fs::symlink_metadata(path),
+        Err(error) if error.kind() == ErrorKind::NotFound
+    )
+}
+
+fn source_still_exists(row: &store::DroppedRow, cwd: &Path, seen: &BTreeSet<String>) -> bool {
+    let Some(source) = row.unseen_source.as_deref() else {
+        return false;
+    };
+    if source.is_empty() {
+        return false;
+    }
+    if row.key.agent == Agent::Antigravity && source.contains("#session=") {
+        return true;
+    }
+    if path_present(&cwd.join(source)) {
+        return true;
+    }
+    row.key.agent == Agent::Codex
+        && codex_twin(source).is_some_and(|twin| {
+            !seen.contains(&*twin.to_string_lossy()) && path_present(&cwd.join(&twin))
+        })
+}
+
+fn retain_after_drop(
+    exclusions: &Exclusions,
+    cwd: &Path,
+    matcher_roots: &[Roots],
+    cached_matcher: Option<&MultiMatcher<'_>>,
+    dropped: &[store::DroppedRow],
+    seen: &BTreeSet<String>,
+) -> Result<Exclusions> {
+    if dropped.is_empty() || exclusions.is_empty() {
+        return Ok(exclusions.clone());
+    }
+    let db_agents: BTreeSet<Agent> = dropped
+        .iter()
+        .map(|row| row.key.agent)
+        .filter(|&agent| has_db_backed_identity(agent))
+        .collect();
+    let mut remaining = strip_for_drop(exclusions, &db_agents)?;
+    if remaining.is_empty() {
+        return Ok(remaining);
+    }
+    if dropped
+        .iter()
+        .any(|row| source_still_exists(row, cwd, seen))
+    {
+        return Ok(Exclusions::default());
+    }
+    let match_rows = |guard: &MultiMatcher<'_>| {
+        dropped.iter().fold(Exclusions::default(), |acc, row| {
+            acc.union(guard.matching(&row.key, &row.dependencies))
+        })
+    };
+    let matched = cached_matcher
+        .filter(|_| remaining == *exclusions)
+        .map_or_else(
+            || match_rows(&MultiMatcher::new(&remaining, matcher_roots, cwd)),
+            match_rows,
+        );
+    if !matched.is_empty() {
+        remaining = remaining.without(&matched);
+    }
+    Ok(remaining)
+}
+
 /// Keeps the record true while a writer adds sessions.
 pub(super) struct Cleared {
     directory: PathBuf,
@@ -101,6 +217,10 @@ impl Cleared {
     pub(super) fn advance(&mut self, seq: i64) -> Result<()> {
         self.seq = seq;
         self.record()
+    }
+
+    pub(super) fn tracks_drops(&self, ctx: &Context) -> bool {
+        !self.known.is_empty() || !ctx.exclusions.is_empty()
     }
 
     pub(super) fn known(&self) -> Exclusions {
@@ -139,12 +259,30 @@ impl Cleared {
         Ok(())
     }
 
-    /// Ordinary deletion can leave a moved file's text under its old path.
-    pub(super) fn distrust(&mut self) -> Result<()> {
-        if self.known.is_empty() {
-            return Ok(());
+    #[must_use = "caller must schedule a scrub when this returns true"]
+    pub(super) fn record_drops(
+        &mut self,
+        ctx: &Context,
+        matcher_roots: &[Roots],
+        matcher: Option<&mut Option<MultiMatcher<'_>>>,
+        dropped: &[store::DroppedRow],
+        seen: &BTreeSet<String>,
+    ) -> Result<bool> {
+        if dropped.is_empty() {
+            return Ok(false);
         }
-        self.keep(&Exclusions::default())
+        if !self.known.is_empty() {
+            let cached = matcher.as_deref().and_then(Option::as_ref);
+            let remaining =
+                retain_after_drop(&self.known, &ctx.cwd, matcher_roots, cached, dropped, seen)?;
+            if remaining != self.known {
+                if let Some(matcher) = matcher {
+                    *matcher = None;
+                }
+                self.keep(&remaining)?;
+            }
+        }
+        Ok(!ctx.exclusions.is_empty() && !self.known.covers(&ctx.exclusions))
     }
 
     fn keep(&mut self, exclusions: &Exclusions) -> Result<()> {
@@ -399,7 +537,7 @@ pub(super) fn lists_antigravity(exclusions: &Exclusions) -> bool {
     exclusions
         .entries()
         .iter()
-        .any(|entry| entry.starts_with("antigravity:"))
+        .any(|entry| entry_matches_agent(entry, Agent::Antigravity))
 }
 
 #[derive(Default)]
