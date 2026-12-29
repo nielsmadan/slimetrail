@@ -73,9 +73,9 @@ When nothing selected has data to answer from, `data` is the command's empty sha
 
 JSON output never prompts. `slimetrail index` is never limited; it waits up to an hour for another
 refresh, and that wait timing out is a fatal exit 2. Opening an index also fails with exit 2 if it
-cannot take the shared lifecycle lock within 5 s, or cannot get the index to itself within 5 s to
+cannot take the shared lifecycle lock within 60 s, or cannot get the index to itself within 60 s to
 [clear excluded sessions](excluding.md#remove-text-that-is-already-indexed); `forget` waits up to
-60 s.
+60 s as well.
 
 For an exact `read`, `entries` or `tail` ref that does not exist, a complete inventory produces a
 fatal not-found error. If the inventory is partial, `read` returns `data: null`, and `entries` and

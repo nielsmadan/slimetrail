@@ -180,6 +180,7 @@ pub(super) fn ensure(
                 return Ok(cleared);
             }
         }
+        let left = timeout.saturating_sub(started.elapsed());
         if let Some(_alone) = lock::alone(directory, left.min(RETRY))? {
             let (_, matching) = scrub(ctx, directory, None, &Rewrite::IfNeeded, observer)?;
             cleared.add_entries(&matching);
@@ -275,9 +276,11 @@ fn clean(exclusions: &Exclusions, directory: &Path) -> Result<bool> {
         return Ok(!schema::leftover(directory)? && recorded(directory, 0)?.covers(exclusions));
     };
     let seq = schema::refresh_seq(&connection)?;
+    if !recorded(directory, seq)?.covers(exclusions) {
+        return Ok(false);
+    }
     let guards = guards(&connection, exclusions)?;
-    Ok(recorded(directory, seq)?.covers(exclusions)
-        && listed(&connection, exclusions, &guards)?.rows.is_empty())
+    Ok(listed(&connection, exclusions, &guards)?.rows.is_empty())
 }
 
 #[derive(PartialEq, Eq)]

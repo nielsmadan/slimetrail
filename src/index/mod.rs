@@ -76,6 +76,7 @@ pub struct IndexSession {
     excluded: Cell<bool>,
     matches: RefCell<Matches>,
     lease: lock::Lease,
+    wait: Duration,
 }
 
 pub(crate) struct Refreshed {
@@ -117,7 +118,7 @@ fn inventory(
 
 impl IndexSession {
     pub fn open(ctx: &Context) -> Result<Self> {
-        Self::open_with_timeout(ctx, RefreshOptions::QUERY.wait)
+        Self::open_with_timeout(ctx, lock::default_wait())
     }
 
     pub fn open_with_timeout(ctx: &Context, timeout: Duration) -> Result<Self> {
@@ -125,7 +126,7 @@ impl IndexSession {
     }
 
     pub(crate) fn open_observed(ctx: &Context, observer: Option<&dyn Observer>) -> Result<Self> {
-        Self::open_within(ctx, RefreshOptions::QUERY.wait, observer)
+        Self::open_within(ctx, lock::default_wait(), observer)
     }
 
     fn open_within(
@@ -173,6 +174,7 @@ impl IndexSession {
             descendants: RefCell::new(None),
             deferred_antigravity: None,
             lease,
+            wait: timeout,
         })
     }
 
@@ -409,8 +411,13 @@ impl IndexSession {
         let writer = if writer.dropped && !self.context.exclusions.is_empty() {
             drop(writer);
             self.connection = Connection::open_in_memory()?;
-            let wait = RefreshOptions::QUERY.wait;
-            scrub::again(&self.context, &self.lease, &self.staging, wait, observer)?;
+            scrub::again(
+                &self.context,
+                &self.lease,
+                &self.staging,
+                self.wait,
+                observer,
+            )?;
             None
         } else {
             Some(writer)

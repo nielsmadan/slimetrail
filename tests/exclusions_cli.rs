@@ -56,8 +56,9 @@ impl Fixture {
         self.write(".config/slimetrail/config.toml", text)
     }
 
-    fn run(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_slimetrail"))
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_slimetrail"));
+        command
             .env_clear()
             .env("HOME", self.temp.path())
             .env("XDG_DATA_HOME", self.at("data"))
@@ -66,9 +67,28 @@ impl Fixture {
             .current_dir(self.temp.path())
             .args(["--index-dir", self.at("index").to_str().unwrap()])
             .args(["--agent", "claude", "--scope", "all"])
-            .args(args)
-            .output()
-            .unwrap()
+            .args(args);
+        command
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.command(args).output().unwrap()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    fn json_with_env(&self, args: &[&str], env: &[(&str, &str)], code: i32) -> Value {
+        let mut command = self.command(&[args, &["--format", "json"]].concat());
+        for (key, value) in env {
+            command.env(key, value);
+        }
+        let output = command.output().unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(code),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
     }
 
     fn json(&self, args: &[&str], code: i32) -> Value {
@@ -269,20 +289,105 @@ fn forget_names_what_it_did_not_match_or_does_not_know() {
 }
 
 #[test]
+fn a_search_waits_for_another_process_to_release_the_index_before_scrubbing() {
+    let fixture = Fixture::new();
+    fixture.json(&["index"], 0);
+    let list = fixture.list("list.json", &["claude:held-0001"], &[]);
+    let reader = File::open(fixture.at("index/lifecycle.lock")).unwrap();
+    reader.lock_shared().unwrap();
+    let mut child = fixture
+        .command(&[
+            "search",
+            "words",
+            "--exclude-file",
+            &list,
+            "--format",
+            "json",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(child.try_wait().unwrap().is_none());
+    drop(reader);
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let found: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let ids: Vec<&str> = found["data"]["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|hit| hit["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, [SHOWN]);
+    assert_eq!(fixture.indexed(), [SHOWN]);
+    let leaked = fixture.json(&["search", "leakedword", "--exclude-file", &list], 0);
+    assert_eq!(leaked["data"]["results"], json!([]));
+
+    let exclusive = File::open(fixture.at("index/lifecycle.lock")).unwrap();
+    exclusive.lock().unwrap();
+    let mut waiting = fixture
+        .command(&[
+            "search",
+            "words",
+            "--exclude-file",
+            &list,
+            "--format",
+            "json",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(waiting.try_wait().unwrap().is_none());
+    drop(exclusive);
+    let output = waiting.wait_with_output().unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let found: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let ids: Vec<&str> = found["data"]["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|hit| hit["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, [SHOWN]);
+}
+
+#[cfg(feature = "test-hooks")]
+#[test]
 fn a_busy_index_stops_the_run_with_an_error() {
     let fixture = Fixture::new();
     fixture.json(&["index"], 0);
     let list = fixture.list("list.json", &["claude:held-0001"], &[]);
     let reader = File::open(fixture.at("index/lifecycle.lock")).unwrap();
     reader.lock_shared().unwrap();
+    let env = [("SLIMETRAIL_TEST_LOCK_WAIT_MS", "200")];
     std::thread::scope(|scope| {
-        for command in [&["search", "words"][..], &["tail", "claude:open-0002"]] {
+        for command in [&["search", "leakedword"][..], &["tail", "claude:open-0002"]] {
             let (fixture, list) = (&fixture, &list);
             scope.spawn(move || {
-                let failed = fixture.json(&[command, &["--exclude-file", list]].concat(), 2);
+                let started = Instant::now();
+                let failed =
+                    fixture.json_with_env(&[command, &["--exclude-file", list]].concat(), &env, 2);
+                assert!(started.elapsed() >= Duration::from_millis(150), "{command:?}");
                 assert_eq!(failed["data"], Value::Null, "{command:?}");
                 let message = failed["diagnostics"][0]["message"].as_str().unwrap();
-                assert!(message.contains("excluded sessions could not be removed"));
+                assert_eq!(
+                    message,
+                    "excluded sessions could not be removed from the index because another slimetrail process is using it"
+                );
             });
         }
     });

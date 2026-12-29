@@ -1099,7 +1099,7 @@ fn a_dropped_session_waits_for_other_processes_before_it_answers() {
     let gone = claude(&ctx, "earlier", MARKER);
     index_all(&ctx);
     let listing = holding_ids(&ctx, &[HIDDEN]);
-    let mut index = IndexSession::open(&listing).unwrap();
+    let mut index = IndexSession::open_with_timeout(&listing, Duration::from_millis(50)).unwrap();
     let reader = File::open(ctx.index_dir.join("lifecycle.lock")).unwrap();
     reader.lock_shared().unwrap();
     fs::remove_file(gone).unwrap();

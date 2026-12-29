@@ -3,8 +3,8 @@ use super::{
     lock, refresh, scrub,
 };
 use crate::{
-    Context, Diagnostic, Entry, Envelope, Error, RawSession, RefreshOptions, Result, SessionKey,
-    TailOptions, TailResult, exclude, sources::Source,
+    Context, Diagnostic, Entry, Envelope, Error, RawSession, Result, SessionKey, TailOptions,
+    TailResult, exclude, sources::Source,
 };
 use std::collections::VecDeque;
 
@@ -14,7 +14,7 @@ pub(crate) fn tail(
     options: &TailOptions,
 ) -> Result<Envelope<TailResult>> {
     let resolved = crate::roots::ResolvedStores::resolve(ctx)?;
-    scrub::ensure_existing(ctx, &resolved, RefreshOptions::QUERY.wait)?;
+    scrub::ensure_existing(ctx, &resolved, lock::default_wait())?;
     crate::exclude::check(&ctx.exclusions, key)?;
     let needs_db_staging = matches!(
         key.agent,

@@ -82,8 +82,8 @@ excluded sessions is reported as `RefreshEvent::Clearing`, which the CLI prints 
 (`RefreshMode::Full`, used by `slimetrail index`) do not pin a snapshot themselves; every query API
 pins one after its refresh, whichever mode it used, as do `IndexSession::visit_documents` and
 `visit_search_documents`. Apart from that wait timing out, an index-busy error can only come from
-the 5 s shared `lifecycle.lock` wait at open, which startup cleanup can cause by holding the lock
-exclusively.
+the 60 s shared `lifecycle.lock` wait at open, which startup cleanup or a concurrent scrub can
+cause by holding the lock exclusively.
 
 Each session stages its private snapshots in its own directory: it creates `staging/tmp-<random>/`
 (0700), creates and exclusively locks `owner.lock` (0600) inside it, then renames the directory to
