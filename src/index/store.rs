@@ -244,25 +244,252 @@ fn decode<T: serde::de::DeserializeOwned>(value: &str) -> Result<T> {
 pub(super) struct Cached {
     pub discovery: DiscoveryCache,
     pub diagnostics: BTreeMap<String, Vec<Diagnostic>>,
+    cross_policy: BTreeSet<String>,
+}
+
+impl Cached {
+    pub(super) fn allows_cross_policy(&self, source: &str, complete: bool) -> bool {
+        complete || !self.cross_policy.contains(source)
+    }
+
+    pub(super) fn reusable(&self, raw: &RawSession, complete: bool) -> bool {
+        self.allows_cross_policy(&raw.source, complete)
+            && super::refresh::reusable(raw, &self.discovery)
+    }
+
+    pub(super) fn resume_state(
+        &self,
+        raw: &RawSession,
+        recheck: &BTreeMap<String, CachedSource>,
+        complete: bool,
+    ) -> Option<crate::sources::AppendState> {
+        self.allows_cross_policy(&raw.source, complete)
+            .then(|| super::refresh::resume_state(raw, &self.discovery, recheck))
+            .flatten()
+    }
+}
+
+fn empty_policy() -> &'static str {
+    static EMPTY: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        super::policy_hash(&crate::Exclusions::default())
+            .expect("serializing empty exclusions cannot fail")
+    });
+    &EMPTY
+}
+
+fn policy_covers(current: &crate::Exclusions, previous: crate::Exclusions) -> bool {
+    current.covers(&previous) && current.clone().union(previous) == *current
+}
+
+pub(super) fn record_policy(connection: &Connection, exclusions: &crate::Exclusions) -> Result<()> {
+    if exclusions.is_empty() {
+        return Ok(());
+    }
+    let policy = super::policy_hash(exclusions)?;
+    connection.execute(
+        "INSERT OR IGNORE INTO policies(policy,exclusions) VALUES(?1,?2)",
+        params![policy, encode(exclusions)?],
+    )?;
+    Ok(())
+}
+
+pub(super) fn prune_policies(connection: &Connection) -> Result<()> {
+    connection.execute(
+        "DELETE FROM policies WHERE NOT EXISTS (SELECT 1 FROM sources WHERE sources.policy = policies.policy)",
+        [],
+    )?;
+    Ok(())
+}
+
+struct PolicyCoverage<'a> {
+    connection: &'a Connection,
+    current: &'a crate::Exclusions,
+    has_policies: Option<bool>,
+    memo: BTreeMap<String, bool>,
+}
+
+impl<'a> PolicyCoverage<'a> {
+    const fn new(connection: &'a Connection, current: &'a crate::Exclusions) -> Self {
+        Self {
+            connection,
+            current,
+            has_policies: None,
+            memo: BTreeMap::new(),
+        }
+    }
+
+    fn covers(&mut self, policy: &str) -> Result<bool> {
+        if let Some(&covered) = self.memo.get(policy) {
+            return Ok(covered);
+        }
+        let covered = if policy == empty_policy() {
+            true
+        } else {
+            let has_table = match self.has_policies {
+                Some(exists) => exists,
+                None => *self
+                    .has_policies
+                    .insert(schema::has_policies(self.connection)?),
+            };
+            if has_table {
+                let stored: Option<String> = self
+                    .connection
+                    .query_row(
+                        "SELECT exclusions FROM policies WHERE policy=?1",
+                        [policy],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                stored
+                    .as_deref()
+                    .and_then(|json| serde_json::from_str::<crate::Exclusions>(json).ok())
+                    .filter(|prev| super::policy_hash(prev).is_ok_and(|hash| hash == policy))
+                    .is_some_and(|prev| policy_covers(self.current, prev))
+            } else {
+                false
+            }
+        };
+        self.memo.insert(policy.to_owned(), covered);
+        Ok(covered)
+    }
+}
+
+fn hidden_antigravity_parent(parent_id: Option<&str>, matcher: Option<&MultiMatcher<'_>>) -> bool {
+    let (Some(parent_id), Some(matcher)) = (parent_id, matcher) else {
+        return false;
+    };
+    let parent = SessionKey {
+        agent: Agent::Antigravity,
+        id: parent_id.to_owned(),
+    };
+    !matcher.matching(&parent, &[]).is_empty()
+}
+
+fn decode_cached_source(
+    key: SessionKey,
+    dependencies: Vec<PathBuf>,
+    fingerprint: &str,
+    state: Option<&str>,
+) -> Result<CachedSource> {
+    Ok(CachedSource {
+        key,
+        dependencies,
+        fingerprint: decode(fingerprint)?,
+        state: state.and_then(decode_state),
+    })
+}
+
+fn cache_sql(has_exclusions: bool, agent: Agent) -> String {
+    let parent_expr = if has_exclusions && agent == Agent::Antigravity {
+        "json_extract(t.metadata,'$.parent.id')"
+    } else {
+        "NULL"
+    };
+    let policy_clause = if has_exclusions {
+        ""
+    } else {
+        " AND s.policy=?5"
+    };
+    format!(
+        "SELECT s.id,s.source,s.dependencies,s.fingerprint,s.state,s.diagnostics,s.status,s.policy,{parent_expr} \
+         FROM sources s JOIN sessions t ON t.namespace=s.namespace AND t.agent=s.agent AND t.id=s.id AND t.source=s.source \
+         WHERE s.namespace=?1 AND s.agent=?2 AND s.status IN (?3,?4) AND s.recheck=0{policy_clause}"
+    )
 }
 
 pub(super) fn cache(connection: &Connection, index: &IndexSession, agent: Agent) -> Result<Cached> {
-    let rows = cached(connection, index, agent, false)?;
-    let diagnostics = rows
-        .iter()
-        .filter(|(_, (_, diagnostics))| !diagnostics.is_empty())
-        .map(|(source, (_, diagnostics))| (source.clone(), diagnostics.clone()))
-        .collect();
-    Ok(Cached {
-        discovery: DiscoveryCache {
-            by_source: rows
-                .into_iter()
-                .map(|(source, (cached, _))| (source, cached))
-                .collect(),
-            verify: false,
-        },
-        diagnostics,
-    })
+    let namespace = index.namespace_for(agent);
+    let has_exclusions = !index.context.exclusions.is_empty();
+    let sql = cache_sql(has_exclusions, agent);
+    let matcher = has_exclusions.then(|| {
+        MultiMatcher::new(
+            &index.context.exclusions,
+            &index.matcher_roots,
+            &index.context.cwd,
+        )
+    });
+    let mut coverage = PolicyCoverage::new(connection, &index.context.exclusions);
+    let mut descendants = None;
+    let mut statement = connection.prepare(&sql)?;
+    let mut rows = if has_exclusions {
+        statement.query(params![
+            namespace,
+            agent.as_str(),
+            SourceStatus::Fresh.as_str(),
+            SourceStatus::Partial.as_str(),
+        ])?
+    } else {
+        statement.query(params![
+            namespace,
+            agent.as_str(),
+            SourceStatus::Fresh.as_str(),
+            SourceStatus::Partial.as_str(),
+            index.policy,
+        ])?
+    };
+    let mut cached = Cached::default();
+    while let Some(row) = rows.next()? {
+        let row_policy: String = row.get(7)?;
+        let same_policy = row_policy == index.policy;
+        let diagnostics_raw: String = row.get(5)?;
+        if !same_policy {
+            let status: String = row.get(6)?;
+            if status != SourceStatus::Fresh.as_str() || diagnostics_raw != "[]" {
+                continue;
+            }
+            if !coverage.covers(&row_policy)? {
+                continue;
+            }
+            let parent_id: Option<String> = row.get(8)?;
+            if agent == Agent::Antigravity
+                && hidden_antigravity_parent(parent_id.as_deref(), matcher.as_ref())
+            {
+                continue;
+            }
+        }
+        let id: String = row.get(0)?;
+        let source: String = row.get(1)?;
+        let dependencies: Vec<PathBuf> = decode(&row.get::<_, String>(2)?)?;
+        let key = SessionKey { agent, id };
+        if matcher
+            .as_ref()
+            .is_some_and(|m| !m.matching(&key, &dependencies).is_empty())
+        {
+            continue;
+        }
+        if index.checks_ancestry(agent) {
+            let loaded = match descendants.as_ref() {
+                Some(loaded) => loaded,
+                None => descendants.insert(scrub::Descendants::load(
+                    connection,
+                    Some(namespace),
+                    &index.context.exclusions,
+                )?),
+            };
+            if !loaded.matching(namespace, &key)?.is_empty() {
+                continue;
+            }
+        }
+        let diagnostics: Vec<Diagnostic> = if diagnostics_raw == "[]" {
+            Vec::new()
+        } else {
+            decode(&diagnostics_raw)?
+        };
+        let entry = decode_cached_source(
+            key,
+            dependencies,
+            &row.get::<_, String>(3)?,
+            row.get::<_, Option<String>>(4)?.as_deref(),
+        )?;
+        if !diagnostics.is_empty() {
+            cached.diagnostics.insert(source.clone(), diagnostics);
+        }
+        if !same_policy && agent == Agent::Antigravity {
+            cached.cross_policy.insert(source.clone());
+        }
+        cached.discovery.by_source.insert(source, entry);
+    }
+    Ok(cached)
 }
 
 pub(super) fn rechecked(
@@ -270,44 +497,27 @@ pub(super) fn rechecked(
     index: &IndexSession,
     agent: Agent,
 ) -> Result<BTreeMap<String, CachedSource>> {
-    Ok(cached(connection, index, agent, true)?
-        .into_iter()
-        .map(|(source, (cached, _))| (source, cached))
-        .collect())
-}
-
-fn cached(
-    connection: &Connection,
-    index: &IndexSession,
-    agent: Agent,
-    recheck: bool,
-) -> Result<BTreeMap<String, (CachedSource, Vec<Diagnostic>)>> {
-    let mut statement = connection.prepare("SELECT s.id,s.source,s.dependencies,s.fingerprint,s.state,s.diagnostics FROM sources s JOIN sessions t ON t.namespace=s.namespace AND t.agent=s.agent AND t.id=s.id AND t.source=s.source WHERE s.namespace=?1 AND s.agent=?2 AND s.status IN (?3,?4) AND s.recheck=?5 AND s.policy=?6")?;
+    let mut statement = connection.prepare("SELECT s.id,s.source,s.dependencies,s.fingerprint,s.state FROM sources s JOIN sessions t ON t.namespace=s.namespace AND t.agent=s.agent AND t.id=s.id AND t.source=s.source WHERE s.namespace=?1 AND s.agent=?2 AND s.status IN (?3,?4) AND s.recheck=1 AND s.policy=?5")?;
     let mut rows = statement.query(params![
         index.namespace_for(agent),
         agent.as_str(),
         SourceStatus::Fresh.as_str(),
         SourceStatus::Partial.as_str(),
-        recheck,
         index.policy
     ])?;
     let mut by_source = BTreeMap::new();
     while let Some(row) = rows.next()? {
         let source: String = row.get(1)?;
-        let cached = CachedSource {
-            key: SessionKey {
+        let cached = decode_cached_source(
+            SessionKey {
                 agent,
                 id: row.get(0)?,
             },
-            dependencies: decode(&row.get::<_, String>(2)?)?,
-            fingerprint: decode(&row.get::<_, String>(3)?)?,
-            state: row
-                .get::<_, Option<String>>(4)?
-                .as_deref()
-                .and_then(decode_state),
-        };
-        let diagnostics = decode(&row.get::<_, String>(5)?)?;
-        by_source.insert(source, (cached, diagnostics));
+            decode(&row.get::<_, String>(2)?)?,
+            &row.get::<_, String>(3)?,
+            row.get::<_, Option<String>>(4)?.as_deref(),
+        )?;
+        by_source.insert(source, cached);
     }
     Ok(by_source)
 }
@@ -417,13 +627,25 @@ pub(super) fn carry_forward(
 pub(super) fn keep_reused(
     connection: &Connection,
     namespace: &str,
+    policy: &str,
     agent: Agent,
     generation: i64,
     reused: &BTreeSet<String>,
 ) -> Result<()> {
+    if reused.is_empty() {
+        return Ok(());
+    }
     connection.execute(
-        "UPDATE sources SET generation=?1 WHERE namespace=?2 AND agent=?3 AND status IN (?5,?6) AND NOT recheck AND source IN (SELECT value FROM json_each(?4))",
-        params![generation, namespace, agent.as_str(), encode(reused)?, SourceStatus::Fresh.as_str(), SourceStatus::Partial.as_str()],
+        "UPDATE sources SET generation=?1,policy=?2 WHERE namespace=?3 AND agent=?4 AND NOT recheck AND (status=?6 OR (status=?7 AND policy=?2)) AND source IN (SELECT value FROM json_each(?5))",
+        params![
+            generation,
+            policy,
+            namespace,
+            agent.as_str(),
+            encode(reused)?,
+            SourceStatus::Fresh.as_str(),
+            SourceStatus::Partial.as_str()
+        ],
     )?;
     Ok(())
 }
@@ -949,7 +1171,7 @@ impl IndexSession {
             let mut rows = statement.query((self.namespace_for(agent), agent.as_str()))?;
             while let Some(row) = rows.next()? {
                 let session: Session = decode(&row.get::<_, String>(0)?)?;
-                if !self.withholds(&session.key, row, matcher.as_ref())? {
+                if !self.withholds(&session, row, matcher.as_ref())? {
                     emit(session)?;
                 }
             }
@@ -958,6 +1180,12 @@ impl IndexSession {
     }
 
     pub fn session(&self, key: &SessionKey) -> Result<Option<Session>> {
+        Ok(self
+            .session_with(key, self.matcher()?.as_ref())?
+            .map(|(session, _)| session))
+    }
+
+    pub(super) fn session_with_policy(&self, key: &SessionKey) -> Result<Option<(Session, bool)>> {
         self.session_with(key, self.matcher()?.as_ref())
     }
 
@@ -965,7 +1193,7 @@ impl IndexSession {
         &self,
         key: &SessionKey,
         matcher: Option<&MultiMatcher<'_>>,
-    ) -> Result<Option<Session>> {
+    ) -> Result<Option<(Session, bool)>> {
         self.ready(key.agent)?;
         let sql = format!(
             "SELECT x.metadata,s.dependencies,s.policy FROM sessions x {VISIBLE} AND x.agent=?2 AND x.id=?3"
@@ -979,10 +1207,12 @@ impl IndexSession {
         let Some(row) = rows.next()? else {
             return Ok(None);
         };
-        if self.withholds(key, row, matcher)? {
+        let session: Session = decode(&row.get::<_, String>(0)?)?;
+        if self.withholds(&session, row, matcher)? {
             return Ok(None);
         }
-        decode(&row.get::<_, String>(0)?).map(Some)
+        let same_policy = row.get::<_, String>(2)? == self.policy;
+        Ok(Some((session, same_policy)))
     }
 
     pub(crate) fn matcher(&self) -> Result<Option<MultiMatcher<'_>>> {
@@ -1014,18 +1244,24 @@ impl IndexSession {
     /// Covers rows another process added without this session's exclusions.
     fn withholds(
         &self,
-        key: &SessionKey,
+        session: &Session,
         row: &Row<'_>,
         matcher: Option<&MultiMatcher<'_>>,
     ) -> Result<bool> {
         let Some(matcher) = matcher else {
             return Ok(false);
         };
+        let key = &session.key;
         let dependencies: Vec<PathBuf> = decode(&row.get::<_, String>(1)?)?;
         let mut matching = matcher.matching(key, &dependencies);
         let ancestry = self.checks_ancestry(key.agent);
         if ancestry {
             matching = matching.union(self.matching_ancestor(key)?);
+        }
+        if key.agent == Agent::Antigravity
+            && let Some(parent) = session.parent.as_ref()
+        {
+            matching = matching.union(matcher.matching(parent, &[]));
         }
         let withheld = !matching.is_empty();
         self.matches.borrow_mut().add_entries(&matching);
@@ -1046,7 +1282,7 @@ impl IndexSession {
         }
         let session = match matcher {
             Some(matcher) => self.session_with(key, Some(matcher))?,
-            None => self.session(key)?,
+            None => self.session_with_policy(key)?,
         };
         Ok(session.is_none())
     }

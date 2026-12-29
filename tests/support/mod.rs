@@ -117,6 +117,77 @@ pub(crate) fn antigravity_legacy_at(root: &Path, store: &Connection, id: &str, t
     store.execute("INSERT INTO conversation_summaries(conversation_id,title,step_count,last_modified_time,workspace_uris) VALUES(?, 'Antigravity title', 1, '2026-08-10 10:00:00+00:00', '[\"file:///fixture/project\"]')",[id]).unwrap();
 }
 
+pub(crate) fn proto_varint(mut value: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    loop {
+        let low = u8::try_from(value & 127).unwrap();
+        value >>= 7;
+        if value == 0 {
+            out.push(low);
+            return out;
+        }
+        out.push(low | 128);
+    }
+}
+
+pub(crate) fn proto_number(field: u64, value: u64) -> Vec<u8> {
+    [proto_varint(field << 3), proto_varint(value)].concat()
+}
+
+pub(crate) fn proto_bytes(field: u64, value: impl AsRef<[u8]>) -> Vec<u8> {
+    let value = value.as_ref();
+    [
+        proto_varint(field << 3 | 2),
+        proto_varint(value.len() as u64),
+        value.to_vec(),
+    ]
+    .concat()
+}
+
+pub(crate) fn antigravity_native(
+    ctx: &Context,
+    summaries: &Connection,
+    id: &str,
+    text: &str,
+    summary_parent: Option<&str>,
+    trajectory_meta: Option<&[u8]>,
+) -> PathBuf {
+    summaries
+        .execute(
+            "INSERT INTO conversation_summaries(conversation_id,title,step_count,last_modified_time,workspace_uris,parent_conversation_id) VALUES(?, 'Native title', 1, '2026-08-10 10:00:00.123+00:00', '[\"file:///fixture/project\"]', ?)",
+            params![id, summary_parent],
+        )
+        .unwrap();
+    let conversations = ctx.roots.antigravity_data.join("conversations");
+    fs::create_dir_all(&conversations).unwrap();
+    let path = conversations.join(format!("{id}.db"));
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(include_str!("../fixtures/antigravity-steps-schema.sql"))
+        .unwrap();
+    let stamp = [proto_number(1, 1_786_356_000), proto_number(2, 0)].concat();
+    let metadata = proto_bytes(1, stamp);
+    let payload = [
+        proto_number(1, 14),
+        proto_number(4, 3),
+        proto_bytes(5, &metadata),
+        proto_bytes(19, proto_bytes(2, text)),
+    ]
+    .concat();
+    db.execute(
+        "INSERT INTO steps(idx,step_type,status,metadata,step_payload,step_format) VALUES(0,14,3,?,?,0)",
+        params![metadata, payload],
+    )
+    .unwrap();
+    if let Some(blob) = trajectory_meta {
+        db.execute(
+            "INSERT INTO trajectory_metadata_blob VALUES('main', ?)",
+            [blob],
+        )
+        .unwrap();
+    }
+    path
+}
+
 pub(crate) fn opencode_store(ctx: &Context) -> Connection {
     let path = &ctx.roots.opencode_db;
     fs::create_dir_all(path.parent().unwrap()).unwrap();

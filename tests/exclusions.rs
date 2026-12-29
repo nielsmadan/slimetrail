@@ -2624,3 +2624,750 @@ fn forget_check_reports_clear_after_unlisted_delete_skips_rewrite() {
     assert!(!checked.incomplete);
     assert_eq!(checked.data, Some(ForgetCheck::clear()));
 }
+
+#[test]
+fn adding_an_id_entry_reuses_unaffected_rows_and_scrubs_the_listed_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = support::context(dir.path());
+    claude(&ctx, SHOWN, "harmless claude");
+    claude(&ctx, HIDDEN, MARKER);
+    place(&ctx, Agent::Codex, "codex-open", "harmless codex");
+    place(&ctx, Agent::Pi, "pi-open", "harmless pi");
+    place(&ctx, Agent::Pi, "pi-held", MARKER);
+    place(&ctx, Agent::Opencode, "oc-open", "harmless opencode");
+    place(&ctx, Agent::Devin, "devin-open", "harmless devin");
+    place(&ctx, Agent::Antigravity, "agy-open", "harmless agy");
+
+    let initial = holding_ids(&ctx, &["earlier-0001"]);
+    let built = index_all(&initial);
+    assert!(!built.incomplete, "{:?}", built.diagnostics);
+    assert_eq!(built.data.unwrap().reparsed, 8);
+
+    let grown = holding_ids(&ctx, &["earlier-0001", HIDDEN]);
+    let forgotten = forget(&grown, &waiting(WAIT)).unwrap().data.unwrap();
+    assert_eq!(forgotten.removed, 1);
+    assert_eq!(
+        forget_check(&grown, WAIT).unwrap().data,
+        Some(ForgetCheck::clear())
+    );
+
+    let search_hit = hits(&grown, Agent::Claude, "harmless");
+    assert!(!search_hit.incomplete, "{:?}", search_hit.diagnostics);
+    assert_eq!(search_hit.data.unwrap(), [SHOWN]);
+    assert_eq!(
+        hits(&grown, Agent::Claude, "leakedword").data.unwrap(),
+        Vec::<String>::new()
+    );
+
+    let tight = RefreshOptions {
+        build: BuildPolicy::Limit {
+            max_ms: 0,
+            admission: Admission::PerAgent,
+        },
+        ..RefreshOptions::QUERY
+    };
+    let all_filter = Filter {
+        scope: Scope::All,
+        cwd: "/fixture/project".into(),
+        ..Filter::default()
+    };
+    let listed = sessions(&grown, &all_filter, &tight).unwrap();
+    assert!(!listed.incomplete, "{:?}", listed.diagnostics);
+    let ids: BTreeSet<_> = listed
+        .data
+        .unwrap()
+        .into_iter()
+        .map(|s| s.key.reference())
+        .collect();
+    assert_eq!(
+        ids,
+        BTreeSet::from([
+            format!("claude:{SHOWN}"),
+            "codex:codex-open".into(),
+            "pi:pi-open".into(),
+            "pi:pi-held".into(),
+            "opencode:oc-open".into(),
+            "devin:devin-open".into(),
+            "antigravity:agy-open".into(),
+        ])
+    );
+
+    let grown_again = ctx.clone().with_exclusions(list(
+        &[
+            "claude:earlier-0001".into(),
+            format!("claude:{HIDDEN}"),
+            "pi:pi-held".into(),
+        ],
+        &[],
+    ));
+    let refreshed = index_all(&grown_again);
+    assert!(!refreshed.incomplete, "{:?}", refreshed.diagnostics);
+    let stats = refreshed.data.unwrap();
+    assert_eq!((stats.reused, stats.reparsed, stats.removed), (6, 0, 0));
+    assert_eq!(holding(&ctx.index_dir, RARE), Vec::<PathBuf>::new());
+    assert_eq!(
+        forget_check(&grown_again, WAIT).unwrap().data,
+        Some(ForgetCheck::clear())
+    );
+}
+
+#[test]
+fn adding_a_path_entry_reuses_unaffected_rows_and_scrubs_the_listed_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = support::context(dir.path());
+    claude(&ctx, SHOWN, "harmless claude");
+    let hidden_path = claude(&ctx, HIDDEN, MARKER);
+    place(&ctx, Agent::Pi, "pi-open", "harmless pi");
+    place(&ctx, Agent::Codex, "codex-open", "harmless codex");
+
+    let initial = holding_ids(&ctx, &["earlier-0001"]);
+    assert_eq!(index_all(&initial).data.unwrap().reparsed, 4);
+    assert_eq!(holding(&ctx.index_dir, RARE).len(), 1);
+
+    let grown = ctx
+        .clone()
+        .with_exclusions(list(&["claude:earlier-0001".into()], &[&hidden_path]));
+    let refreshed = index_all(&grown);
+    assert!(!refreshed.incomplete, "{:?}", refreshed.diagnostics);
+    let stats = refreshed.data.unwrap();
+    assert_eq!((stats.reused, stats.reparsed, stats.removed), (3, 0, 0));
+    assert_eq!(session_ids(&grown, Agent::Claude).data.unwrap(), [SHOWN]);
+    assert_eq!(
+        hits(&grown, Agent::Claude, "leakedword").data.unwrap(),
+        Vec::<String>::new()
+    );
+    assert_eq!(holding(&ctx.index_dir, RARE), Vec::<PathBuf>::new());
+    assert_eq!(
+        forget_check(&grown, WAIT).unwrap().data,
+        Some(ForgetCheck::clear())
+    );
+}
+
+#[test]
+fn adding_a_codex_title_file_rereads_codex_without_excluded_titles_while_reusing_other_agents() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = support::context(dir.path());
+    claude(&ctx, SHOWN, "harmless claude");
+    place(&ctx, Agent::Codex, SHOWN, "harmless codex");
+    write(
+        &ctx.roots.codex_session_index,
+        &lines(&[json!({"id":SHOWN,"thread_name":MARKER,"updated_at":"2026-08-10T10:00:00Z"})]),
+    );
+
+    let initial = holding_ids(&ctx, &["earlier-0001"]);
+    assert_eq!(index_all(&initial).data.unwrap().reparsed, 2);
+    assert_eq!(holding(&ctx.index_dir, RARE).len(), 1);
+
+    let titles = ctx.roots.codex_session_index.clone();
+    let _locked = Locked::new(&titles);
+    let grown = ctx
+        .clone()
+        .with_exclusions(list(&["claude:earlier-0001".into()], &[&titles]));
+    let refreshed = index_all(&grown);
+    assert!(!refreshed.incomplete, "{:?}", refreshed.diagnostics);
+    let stats = refreshed.data.unwrap();
+    assert_eq!((stats.reused, stats.reparsed), (1, 1));
+
+    let codex_sessions = sessions(&grown, &everywhere(Agent::Codex), &RefreshOptions::QUERY)
+        .unwrap()
+        .data
+        .unwrap();
+    assert_eq!(codex_sessions.len(), 1);
+    assert_eq!(codex_sessions[0].title.as_deref(), Some("harmless codex"));
+    assert_eq!(holding(&ctx.index_dir, RARE), Vec::<PathBuf>::new());
+    assert_eq!(
+        forget_check(&grown, WAIT).unwrap().data,
+        Some(ForgetCheck::clear())
+    );
+}
+
+#[test]
+fn adding_an_exclusion_rereads_partial_sessions_while_reusing_fresh_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = support::context(dir.path());
+    claude(&ctx, SHOWN, "harmless fresh");
+    let partial_path = ctx
+        .roots
+        .claude_projects
+        .join("app-partial/partial-0001.jsonl");
+    let valid_line = json!({"type":"user","sessionId":"partial-0001","uuid":"u1","cwd":"/fixture/project","timestamp":"2026-08-10T10:00:00Z","message":{"role":"user","content":"partial text"}});
+    write(&partial_path, &format!("{valid_line}\nnot-json\n"));
+
+    let initial = holding_ids(&ctx, &["earlier-0001"]);
+    let built = index_all(&initial);
+    assert!(built.incomplete);
+    assert_eq!(built.data.unwrap().reparsed, 2);
+
+    let grown = holding_ids(&ctx, &["earlier-0001", HIDDEN]);
+    let refreshed = index_all(&grown);
+    assert!(refreshed.incomplete);
+    let stats = refreshed.data.unwrap();
+    assert_eq!((stats.reused, stats.reparsed), (1, 1));
+}
+
+#[test]
+fn sources_and_run_diagnostics_with_excluded_paths_are_scrubbed() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = support::context(dir.path());
+    claude(&ctx, SHOWN, "harmless fresh");
+    let summaries = support::antigravity_summary(&ctx);
+    support::antigravity_native(&ctx, &summaries, "agy-1", "antigravity body", None, None);
+    summaries
+        .execute(
+            "UPDATE conversation_summaries SET workspace_uris='[]' WHERE conversation_id='agy-1'",
+            [],
+        )
+        .unwrap();
+    drop(summaries);
+    let history = ctx.roots.antigravity_data.join("history.jsonl");
+    let target = dir.path().join("external-history.jsonl");
+    write(&target, "");
+    std::os::unix::fs::symlink(&target, &history).unwrap();
+
+    let first = index_all(&ctx);
+    assert!(first.incomplete);
+    assert_eq!(first.data.unwrap().reparsed, 2);
+
+    let listing = ctx.clone().with_exclusions(list(&[], &[&history]));
+    assert_eq!(
+        forget_check(&listing, WAIT).unwrap().data,
+        Some(ForgetCheck::holds(1))
+    );
+    let forgotten = forget(&listing, &waiting(WAIT)).unwrap().data.unwrap();
+    assert_eq!(forgotten.removed, 1);
+    assert_eq!(
+        forget_check(&listing, WAIT).unwrap().data,
+        Some(ForgetCheck::clear())
+    );
+    let after = index_all(&listing);
+    assert!(!after.incomplete, "{:?}", after.diagnostics);
+    let stats = after.data.unwrap();
+    assert_eq!((stats.reused, stats.reparsed), (1, 1));
+
+    let real_dir = dir.path().join("real-db");
+    let alias_dir = dir.path().join("alias-db");
+    fs::create_dir_all(&real_dir).unwrap();
+    let real_db = real_dir.join("opencode.db");
+    write(&real_db, "");
+    std::os::unix::fs::symlink(&real_dir, &alias_dir).unwrap();
+    let aliased_source = format!(
+        "{}#session=oc-diag-1",
+        alias_dir.join("opencode.db").display()
+    );
+    let db = Connection::open(ctx.index_dir.join(DATABASE)).unwrap();
+    let diag_json = serde_json::to_string(&vec![slimetrail::Diagnostic {
+        agent: Some(Agent::Opencode),
+        source: Some(aliased_source),
+        code: "source_unavailable".into(),
+        message: "database could not be read".into(),
+    }])
+    .unwrap();
+    db.execute(
+        "UPDATE sources SET diagnostics=?1 WHERE id=?2",
+        params![diag_json, SHOWN],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE refresh_runs SET diagnostics=?1 WHERE agent='claude'",
+        [&diag_json],
+    )
+    .unwrap();
+    drop(db);
+
+    let exclude_real = ctx.with_exclusions(list(&[], &[&real_db]));
+    assert_eq!(
+        forget_check(&exclude_real, WAIT).unwrap().data,
+        Some(ForgetCheck::holds(1))
+    );
+    let purged = forget(&exclude_real, &waiting(WAIT)).unwrap().data.unwrap();
+    assert_eq!(purged.removed, 1);
+    assert_eq!(
+        forget_check(&exclude_real, WAIT).unwrap().data,
+        Some(ForgetCheck::clear())
+    );
+    let remaining: String = Connection::open(exclude_real.index_dir.join(DATABASE))
+        .unwrap()
+        .query_row(
+            "SELECT diagnostics FROM refresh_runs WHERE agent='claude'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(remaining, "[]");
+}
+
+#[test]
+fn antigravity_native_root_is_dropped_and_scrubbed_while_unrelated_is_reused() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = support::context(dir.path());
+    let summaries = support::antigravity_summary(&ctx);
+    support::antigravity_native(&ctx, &summaries, "visible", "harmless visible", None, None);
+    let root_blob = support::proto_bytes(5, "top");
+    support::antigravity_native(
+        &ctx,
+        &summaries,
+        "root-child",
+        MARKER,
+        None,
+        Some(&root_blob),
+    );
+    drop(summaries);
+    assert_eq!(index_all(&ctx).data.unwrap().reparsed, 2);
+    assert_eq!(holding(&ctx.index_dir, RARE).len(), 1);
+
+    let listing = holding_agent_ids(&ctx, Agent::Antigravity, &["top"]);
+    let refreshed = index_all(&listing);
+    assert!(!refreshed.incomplete, "{:?}", refreshed.diagnostics);
+    let stats = refreshed.data.unwrap();
+    assert_eq!((stats.reused, stats.reparsed, stats.removed), (1, 0, 1));
+    assert_eq!(
+        session_ids(&listing, Agent::Antigravity).data.unwrap(),
+        ["visible"]
+    );
+    assert_eq!(holding(&ctx.index_dir, RARE), Vec::<PathBuf>::new());
+    assert_eq!(
+        forget_check(&listing, WAIT).unwrap().data,
+        Some(ForgetCheck::clear())
+    );
+}
+
+#[test]
+fn antigravity_native_parent_hidden_by_path_is_scrubbed_and_reread_while_visible_parent_is_reused()
+{
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = support::context(dir.path());
+    let summaries = support::antigravity_summary(&ctx);
+    support::antigravity_native(&ctx, &summaries, "visible", "harmless visible", None, None);
+    let visible_parent_blob = support::proto_bytes(6, "visible");
+    support::antigravity_native(
+        &ctx,
+        &summaries,
+        "visible-child",
+        "visible child body",
+        None,
+        Some(&visible_parent_blob),
+    );
+    let parent_db = support::antigravity_native(&ctx, &summaries, "parent-1", MARKER, None, None);
+    let parent_blob = support::proto_bytes(6, "parent-1");
+    support::antigravity_native(
+        &ctx,
+        &summaries,
+        "child-1",
+        "child body",
+        None,
+        Some(&parent_blob),
+    );
+    drop(summaries);
+    assert_eq!(index_all(&ctx).data.unwrap().reparsed, 4);
+    assert_eq!(holding(&ctx.index_dir, RARE).len(), 1);
+
+    let listing = ctx.with_exclusions(list(&[], &[&parent_db]));
+    assert_eq!(
+        forget_check(&listing, WAIT).unwrap().data,
+        Some(ForgetCheck::holds(2))
+    );
+    let forgotten = forget(&listing, &waiting(WAIT)).unwrap().data.unwrap();
+    assert_eq!(forgotten.removed, 2);
+    assert_eq!(
+        forget_check(&listing, WAIT).unwrap().data,
+        Some(ForgetCheck::clear())
+    );
+    assert_eq!(holding(&listing.index_dir, RARE), Vec::<PathBuf>::new());
+    let db_bytes = fs::read(listing.index_dir.join(DATABASE)).unwrap();
+    assert!(
+        !db_bytes
+            .windows(b"parent-1".len())
+            .any(|w| w == b"parent-1")
+    );
+
+    let refreshed = index_all(&listing);
+    assert!(!refreshed.incomplete, "{:?}", refreshed.diagnostics);
+    let stats = refreshed.data.unwrap();
+    assert_eq!((stats.reused, stats.reparsed), (2, 1));
+    let listed = sessions(
+        &listing,
+        &everywhere(Agent::Antigravity),
+        &RefreshOptions::QUERY,
+    )
+    .unwrap()
+    .data
+    .unwrap();
+    let after_child = listed.iter().find(|s| s.key.id == "child-1").unwrap();
+    assert_eq!(after_child.parent, None);
+    let after_visible_child = listed.iter().find(|s| s.key.id == "visible-child").unwrap();
+    assert_eq!(
+        after_visible_child.parent,
+        Some(key(Agent::Antigravity, "visible"))
+    );
+    assert_eq!(
+        listed
+            .iter()
+            .map(|s| s.key.id.as_str())
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from(["child-1", "visible", "visible-child"])
+    );
+}
+
+#[test]
+fn antigravity_lineage_error_refuses_cross_policy_reuse_across_exact_live_and_refresh() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = support::context(dir.path());
+    let summaries = support::antigravity_summary(&ctx);
+    support::antigravity_native(&ctx, &summaries, "visible", "harmless visible", None, None);
+    support::antigravity_native(&ctx, &summaries, "broken-child", MARKER, Some("mid"), None);
+    drop(summaries);
+    assert_eq!(index_all(&ctx).data.unwrap().reparsed, 2);
+
+    let mid_db = ctx.roots.antigravity_data.join("conversations/mid.db");
+    write(&mid_db, "not a sqlite database");
+    let listing = holding_agent_ids(&ctx, Agent::Antigravity, &["top"]);
+
+    let mut emitted = Vec::new();
+    let read_before_refresh = entries(
+        &listing,
+        &key(Agent::Antigravity, "broken-child"),
+        &RefreshOptions::QUERY,
+        &mut |entry| {
+            emitted.push(entry.text);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(read_before_refresh.incomplete);
+    assert_eq!(emitted, Vec::<String>::new());
+
+    let searched_before_refresh = hits(&listing, Agent::Antigravity, "leakedword");
+    assert!(searched_before_refresh.incomplete);
+    assert_eq!(searched_before_refresh.data.unwrap(), Vec::<String>::new());
+
+    let refreshed = index_all(&listing);
+    assert!(refreshed.incomplete);
+    assert_eq!(refreshed.data.unwrap().reused, 0);
+}
+
+#[test]
+fn cross_policy_live_search_exact_entries_and_append_resume_reuse_unaffected_rows() {
+    struct RefreshSpy(std::sync::Mutex<BTreeSet<Agent>>);
+    impl Observer for RefreshSpy {
+        fn observe(&self, _event: RefreshEvent) {}
+        fn search_needs_refresh(&self, _ctx: &Context, agents: &BTreeSet<Agent>) {
+            self.0.lock().unwrap().extend(agents.iter().copied());
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = support::context(dir.path());
+    let shown_path = claude(&ctx, SHOWN, "harmless initial");
+    claude(&ctx, HIDDEN, MARKER);
+
+    let initial = holding_ids(&ctx, &["earlier-0001"]);
+    assert_eq!(index_all(&initial).data.unwrap().reparsed, 2);
+
+    let grown = holding_ids(&ctx, &["earlier-0001", HIDDEN]);
+    assert_eq!(
+        forget(&grown, &waiting(WAIT))
+            .unwrap()
+            .data
+            .unwrap()
+            .removed,
+        1
+    );
+
+    let spy = RefreshSpy(std::sync::Mutex::new(BTreeSet::new()));
+    let query_with_spy = RefreshOptions {
+        observer: Some(&spy),
+        ..RefreshOptions::QUERY
+    };
+    let live = search(
+        &grown,
+        &support::search_options("harmless", everywhere(Agent::Claude)),
+        &query_with_spy,
+    )
+    .unwrap();
+    assert!(!live.incomplete, "{:?}", live.diagnostics);
+    assert_eq!(
+        live.data
+            .unwrap()
+            .results
+            .into_iter()
+            .map(|h| h.session.key.id)
+            .collect::<Vec<_>>(),
+        [SHOWN]
+    );
+    assert!(spy.0.lock().unwrap().is_empty());
+
+    let mut read_before_append = Vec::new();
+    let exact_before = entries(
+        &grown,
+        &key(Agent::Claude, SHOWN),
+        &RefreshOptions::QUERY,
+        &mut |entry| {
+            read_before_append.push(entry.text);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(!exact_before.incomplete, "{:?}", exact_before.diagnostics);
+    assert_eq!(read_before_append, ["harmless initial"]);
+
+    let appended_line = json!({
+        "type": "user",
+        "sessionId": SHOWN,
+        "uuid": "u2",
+        "cwd": "/fixture/project",
+        "timestamp": "2026-08-10T10:05:00Z",
+        "message": {"role": "user", "content": "appended crosspolicy phrase"}
+    });
+    let existing = fs::read_to_string(&shown_path).unwrap();
+    fs::write(&shown_path, format!("{existing}{appended_line}\n")).unwrap();
+
+    let mut read_after_append = Vec::new();
+    let exact_after = entries(
+        &grown,
+        &key(Agent::Claude, SHOWN),
+        &RefreshOptions::QUERY,
+        &mut |entry| {
+            read_after_append.push(entry.text);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(!exact_after.incomplete, "{:?}", exact_after.diagnostics);
+    assert_eq!(
+        read_after_append,
+        ["harmless initial", "appended crosspolicy phrase"]
+    );
+
+    let live_after_append = hits(&grown, Agent::Claude, "crosspolicy");
+    assert!(
+        !live_after_append.incomplete,
+        "{:?}",
+        live_after_append.diagnostics
+    );
+    assert_eq!(live_after_append.data.unwrap(), [SHOWN]);
+
+    let refreshed = index_all(&grown);
+    assert!(!refreshed.incomplete, "{:?}", refreshed.diagnostics);
+    assert_eq!(refreshed.data.unwrap().reparsed, 1);
+    assert_eq!(
+        hits(&grown, Agent::Claude, "crosspolicy").data.unwrap(),
+        [SHOWN]
+    );
+}
+
+#[test]
+fn removing_an_exclusion_or_retargeting_a_symlink_forces_a_reread() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = support::context(dir.path());
+    claude(&ctx, SHOWN, "harmless");
+
+    let two = holding_ids(&ctx, &["held-1", "held-2"]);
+    assert_eq!(index_all(&two).data.unwrap().reparsed, 1);
+
+    let one = holding_ids(&ctx, &["held-1"]);
+    let removed = index_all(&one).data.unwrap();
+    assert_eq!((removed.reused, removed.reparsed), (0, 1));
+
+    let folder_a = dir.path().join("folder-a");
+    let folder_b = dir.path().join("folder-b");
+    fs::create_dir_all(&folder_a).unwrap();
+    fs::create_dir_all(&folder_b).unwrap();
+    let alias = dir.path().join("alias");
+    std::os::unix::fs::symlink(&folder_a, &alias).unwrap();
+
+    let via_alias = ctx.clone().with_exclusions(list(&[], &[&alias]));
+    assert_eq!(index_all(&via_alias).data.unwrap().reparsed, 1);
+
+    let intact_alias_plus_id = ctx
+        .clone()
+        .with_exclusions(list(&["claude:extra-held".into()], &[&alias]));
+    let kept = index_all(&intact_alias_plus_id).data.unwrap();
+    assert_eq!((kept.reused, kept.reparsed), (1, 0));
+
+    fs::remove_file(&alias).unwrap();
+    std::os::unix::fs::symlink(&folder_b, &alias).unwrap();
+    let direct_target = ctx.with_exclusions(list(&["claude:extra-held".into()], &[&folder_a]));
+    let retargeted = index_all(&direct_target).data.unwrap();
+    assert_eq!((retargeted.reused, retargeted.reparsed), (0, 1));
+}
+
+#[test]
+fn policy_pruning_keeps_in_use_preimages_across_agents_namespaces_and_forget() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = support::context(dir.path());
+    claude(&ctx, SHOWN, "harmless claude");
+    place(&ctx, Agent::Pi, "pi-open", "harmless pi");
+    let mut other = support::context(&dir.path().join("other-home"));
+    other.index_dir.clone_from(&ctx.index_dir);
+    claude(&other, "other-shown", "other harmless");
+
+    let list_one = holding_ids(&ctx, &["held-1"]);
+    let other_one = other
+        .clone()
+        .with_exclusions(list(&["claude:held-1".into()], &[]));
+    assert_eq!(index_all(&list_one).data.unwrap().reparsed, 2);
+    assert_eq!(index_all(&other_one).data.unwrap().reparsed, 1);
+
+    let db_path = ctx.index_dir.join(DATABASE);
+    let policy_count = || -> i64 {
+        Connection::open(&db_path)
+            .unwrap()
+            .query_row("SELECT count(*) FROM policies", [], |r| r.get(0))
+            .unwrap()
+    };
+
+    let list_two = holding_ids(&ctx, &["held-1", "held-2"]);
+    let other_two = other
+        .clone()
+        .with_exclusions(list(&["claude:held-1".into(), "claude:held-2".into()], &[]));
+
+    let claude_only = refresh(
+        &list_two,
+        &BTreeSet::from([Agent::Claude]),
+        &RefreshOptions::FULL,
+    )
+    .unwrap()
+    .data
+    .unwrap();
+    assert_eq!((claude_only.reused, claude_only.reparsed), (1, 0));
+    assert_eq!(policy_count(), 2);
+
+    let pi_only = refresh(
+        &list_two,
+        &BTreeSet::from([Agent::Pi]),
+        &RefreshOptions::FULL,
+    )
+    .unwrap()
+    .data
+    .unwrap();
+    assert_eq!((pi_only.reused, pi_only.reparsed), (1, 0));
+    assert_eq!(policy_count(), 2);
+
+    let other_refreshed = refresh(
+        &other_two,
+        &BTreeSet::from([Agent::Claude]),
+        &RefreshOptions::FULL,
+    )
+    .unwrap()
+    .data
+    .unwrap();
+    assert_eq!((other_refreshed.reused, other_refreshed.reparsed), (1, 0));
+    assert_eq!(policy_count(), 1);
+
+    let list_three = holding_ids(&ctx, &["held-1", "held-2", "held-3"]);
+    assert_eq!(
+        refresh(
+            &list_three,
+            &BTreeSet::from([Agent::Claude]),
+            &RefreshOptions::FULL,
+        )
+        .unwrap()
+        .data
+        .unwrap()
+        .reused,
+        1
+    );
+    assert_eq!(policy_count(), 2);
+
+    let forget_remaining = ctx.with_exclusions(list(
+        &[
+            "claude:held-1".into(),
+            "claude:held-2".into(),
+            "claude:held-3".into(),
+            "pi:pi-open".into(),
+            "claude:other-shown".into(),
+        ],
+        &[],
+    ));
+    let forgotten = forget(&forget_remaining, &waiting(WAIT))
+        .unwrap()
+        .data
+        .unwrap();
+    assert_eq!(forgotten.removed, 2);
+    assert_eq!(policy_count(), 1);
+}
+
+#[test]
+fn mixed_version_060_indexes_and_tampered_policies_stay_safe() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = support::context(dir.path());
+    claude(&ctx, SHOWN, "harmless claude");
+
+    let list_one = holding_ids(&ctx, &["held-1"]);
+    assert_eq!(index_all(&list_one).data.unwrap().reparsed, 1);
+
+    let db_path = ctx.index_dir.join(DATABASE);
+    Connection::open(&db_path)
+        .unwrap()
+        .execute("DROP TABLE policies", [])
+        .unwrap();
+
+    let ro_hits = hits(&list_one, Agent::Claude, "harmless");
+    assert!(!ro_hits.incomplete, "{:?}", ro_hits.diagnostics);
+    assert_eq!(ro_hits.data.unwrap(), [SHOWN]);
+
+    let old_hash = "1".repeat(64);
+    Connection::open(&db_path)
+        .unwrap()
+        .execute(
+            "UPDATE sources SET policy=?1 WHERE id=?2",
+            params![old_hash, SHOWN],
+        )
+        .unwrap();
+    let ro_cross = hits(&list_one, Agent::Claude, "harmless");
+    assert!(!ro_cross.incomplete, "{:?}", ro_cross.diagnostics);
+    assert_eq!(ro_cross.data.unwrap(), [SHOWN]);
+    assert_eq!(index_all(&list_one).data.unwrap().reparsed, 1);
+    Connection::open(&db_path)
+        .unwrap()
+        .execute("DROP TABLE policies", [])
+        .unwrap();
+
+    let list_two = holding_ids(&ctx, &["held-1", "held-2"]);
+    let upgraded = refresh(
+        &list_two,
+        &BTreeSet::from([Agent::Claude]),
+        &RefreshOptions::FULL,
+    )
+    .unwrap()
+    .data
+    .unwrap();
+    assert_eq!((upgraded.reused, upgraded.reparsed), (1, 0));
+
+    let fake_060_policy = "0".repeat(64);
+    Connection::open(&db_path)
+        .unwrap()
+        .execute(
+            "UPDATE sources SET policy=?1 WHERE id=?2",
+            params![fake_060_policy, SHOWN],
+        )
+        .unwrap();
+    let list_three = holding_ids(&ctx, &["held-1", "held-2", "held-3"]);
+    let after_060_write = refresh(
+        &list_three,
+        &BTreeSet::from([Agent::Claude]),
+        &RefreshOptions::FULL,
+    )
+    .unwrap()
+    .data
+    .unwrap();
+    assert_eq!((after_060_write.reused, after_060_write.reparsed), (0, 1));
+
+    Connection::open(&db_path)
+        .unwrap()
+        .execute(
+            "UPDATE policies SET exclusions=?1",
+            [serde_json::to_string(&Exclusions::default()).unwrap()],
+        )
+        .unwrap();
+    let list_four = holding_ids(&ctx, &["held-1", "held-2", "held-3", "held-4"]);
+    let tampered = refresh(
+        &list_four,
+        &BTreeSet::from([Agent::Claude]),
+        &RefreshOptions::FULL,
+    )
+    .unwrap()
+    .data
+    .unwrap();
+    assert_eq!((tampered.reused, tampered.reparsed), (0, 1));
+}

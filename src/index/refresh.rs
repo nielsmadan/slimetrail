@@ -216,7 +216,9 @@ fn ingest_once(
         });
     };
     if let Some(parent) = &parsed.parsed.session.parent {
-        writer.cleared.admit_parent(parent)?;
+        writer
+            .cleared
+            .admit_parent(&index.context, &index.matcher_roots, matcher, parent)?;
     }
     let outcome = record(
         &transaction,
@@ -468,13 +470,19 @@ fn steps(
     mode: RefreshMode,
 ) -> Vec<Step> {
     let sizes = estimate::Sizes::new(&discovery.sessions);
+    let mut seen = BTreeSet::new();
+    let complete = inventory_complete(source.agent(), discovery)
+        && discovery
+            .sessions
+            .iter()
+            .all(|raw| raw.key.agent == source.agent() && seen.insert(&raw.key.id));
     let mut lengths = BTreeMap::new();
     let mut size = |path: &Path| file_size(&mut lengths, path);
     discovery
         .sessions
         .iter()
         .map(|raw| {
-            if reusable(raw, &cached.discovery) {
+            if cached.reusable(raw, complete) {
                 Step::Reuse(
                     cached
                         .diagnostics
@@ -483,7 +491,7 @@ fn steps(
                         .unwrap_or_default(),
                 )
             } else {
-                let resume = resume_state(raw, &cached.discovery, recheck).map(|state| {
+                let resume = cached.resume_state(raw, recheck, complete).map(|state| {
                     Box::new(Resume {
                         state,
                         check: prefix_check(mode),
@@ -650,6 +658,9 @@ pub(super) fn write(
         ),
     );
     let mut stats = IndexStats::default();
+    if !planned.is_empty() {
+        store::record_policy(&writer.connection, &index.context.exclusions)?;
+    }
     for planned in planned {
         let agent = planned.source.agent();
         index.mark_refreshing(agent);
@@ -665,6 +676,7 @@ pub(super) fn write(
         diagnostics.extend(found);
         index.mark_refreshed(agent);
     }
+    store::prune_policies(&writer.connection)?;
     store::reclaim(&writer.connection)?;
     tracker.finish();
     stats.elapsed_ms = started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
@@ -732,12 +744,16 @@ pub(super) fn extend_diagnostics(
     }
 }
 
+fn inventory_complete(agent: Agent, discovery: &Discovery) -> bool {
+    discovery.complete_agents.contains(&agent) && discovery.diagnostics.is_empty()
+}
+
 pub(super) fn note_inventory(
     agent: Agent,
     discovery: &mut Discovery,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> bool {
-    let complete = discovery.complete_agents.contains(&agent) && discovery.diagnostics.is_empty();
+    let complete = inventory_complete(agent, discovery);
     if !complete && discovery.diagnostics.is_empty() {
         discovery.diagnostics.push(diagnostic(
             agent,
@@ -1050,7 +1066,14 @@ fn publish_agent(
     let namespace = index.namespace_for(agent);
     let coverage = writer.coverage;
     let transaction = writer.connection.transaction()?;
-    store::keep_reused(&transaction, namespace, agent, generation, &run.reused)?;
+    store::keep_reused(
+        &transaction,
+        namespace,
+        &index.policy,
+        agent,
+        generation,
+        &run.reused,
+    )?;
     let removed = if run.enumeration_complete {
         if writer.cleared.tracks_drops(&index.context) {
             let dropped = store::unlisted(&transaction, namespace, agent, generation)?;

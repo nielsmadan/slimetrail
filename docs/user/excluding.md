@@ -53,8 +53,10 @@ exclude_file = "/home/me/held.json"
 When both are set, both lists apply. Prefer the config key for a list you always want to use.
 The list applies to every folder configured under [`[stores]`](index.md#additional-session-folders)
 as well as the stores resolved from `HOME` and the environment.
-A run without the list can index the listed sessions again. Changing the effective list makes
-Slimetrail reread visible sessions indexed under a different list from the start.
+A run without the list can index the listed sessions again. Adding entries to the effective list
+keeps unaffected fresh sessions reusable so subsequent commands do not reread the whole store;
+removing entries, retargeting a listed symlink, or hitting a partial session or affected shared
+metadata forces a fresh read.
 
 `search`, `sessions`, `timeline` and `index` report omitted sessions or files with an informational
 [`sessions_excluded`](json.md#informational-diagnostics) note. A ref named in the list gives
@@ -104,8 +106,9 @@ slimetrail forget --exclude-file held.json
 `forget` deletes the listed sessions from the index for every agent and every set of store roots,
 without opening a transcript or an agent's database. It takes its sessions from the list alone.
 It rejects `--session` and ignores `--agent`, `--scope` and the other filters. For Antigravity,
-it follows the parent refs stored in each index namespace. A parent ref can match through a child
-even if the parent itself was never indexed.
+it follows the parent refs stored in each index namespace, including path-excluded parents whose ID
+appears in a child's stored metadata. A parent ref can match through a child even if the parent
+itself was never indexed.
 
 ```json
 {"version":1,"incomplete":false,"diagnostics":[],"data":{"removed":2,"indexes_removed":0,"unmatched":["claude:0b1c"],"unrecognized_files":[]}}
@@ -208,4 +211,6 @@ for all three statuses and `2` for invalid arguments (such as a missing or malfo
   you move files into a quarantine folder.
 - A result that is incomplete because another process is refreshing the index may lack the
   `sessions_excluded` note. The sessions are left out all the same.
+- The index stores serialized prior exclusion lists in an internal `policies` table only while
+  indexed rows still reference them; entries are pruned once those rows are refreshed or forgotten.
 - slimetrail 0.4.0 and older ignore the list.
