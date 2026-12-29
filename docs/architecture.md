@@ -194,11 +194,12 @@ is pruned via `NOT EXISTS` once no `sources` row across any namespace references
 row's `sources.policy` differs from the active digest, `store::cache` admits it for reuse or append
 resume only when the row is `fresh` with empty `diagnostics`, its stored policy hash matches the
 verified preimage, the active list strictly covers the prior list including symlink aliases
-(`Exclusions::covers` and `union == current`), no key/dependency/descendant or stored Antigravity
+(`Exclusions::covers`, and the union hashing like the active list), no key/dependency/descendant or stored Antigravity
 parent matches the active list, and—for Antigravity—live discovery is complete with no diagnostics
 or duplicate identities. On refresh, `store::keep_reused` advances both `generation` and
 `sources.policy` for reused rows. Removals, symlink retargeting, partial rows, unknown policy
-hashes, and hash mismatches force a fresh read. The matcher also checks admitted sources and stored
+hashes, and hash mismatches force a fresh read. The policy hash covers the listed IDs, paths and
+aliases and leaves out the file identities Slugline records for listed paths. The matcher also checks admitted sources and stored
 keys, dependencies, and Antigravity parents before reads, including rows added by a concurrent
 process. For Antigravity session refs, scrub and indexed reads follow the stored `Session.parent`
 links within each namespace. Each ancestor is checked against Slugline's list. A link to an

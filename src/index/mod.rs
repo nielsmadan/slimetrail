@@ -41,8 +41,20 @@ const STAGING: &str = "staging";
 
 fn policy_hash(exclusions: &crate::Exclusions) -> Result<String> {
     use sha2::Digest;
+    // Slugline also stores the inodes of listed files, which change without the list changing.
+    #[derive(serde::Deserialize, serde::Serialize)]
+    #[serde(deny_unknown_fields)]
+    struct Listed {
+        sessions: Vec<serde_json::Value>,
+        paths: Vec<serde_json::Value>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        aliases: Vec<serde_json::Value>,
+        #[serde(default, rename = "identities", skip_serializing)]
+        _identities: serde::de::IgnoredAny,
+    }
+    let listed: Listed = serde_json::from_slice(&serde_json::to_vec(exclusions)?)?;
     Ok(crate::hex::hex(sha2::Sha256::digest(serde_json::to_vec(
-        exclusions,
+        &listed,
     )?)))
 }
 

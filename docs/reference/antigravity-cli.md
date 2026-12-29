@@ -45,6 +45,8 @@ separate line between retained prefix and suffix text.
 - An interrupted tool can have native status `CANCELED` even when its earlier export still says
   `RUNNING`. Native statuses observed were 2 (`RUNNING`), 3 (`DONE`), 6 (`CANCELED`) and 7
   (`ERROR`).
+- While a session is being written, a `RUNNING` step with no content yet and native rows beyond the
+  summary's `step_count` leave the result complete. Fewer rows than `step_count` do not.
 
 **Metadata.** `conversation_summaries` supplies `conversation_id`, `title`, `preview`, `step_count`,
 `workspace_uris`, `parent_conversation_id` and `last_modified_time`. For a missing parent link,

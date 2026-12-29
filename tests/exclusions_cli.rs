@@ -272,7 +272,7 @@ fn forget_names_what_it_did_not_match_or_does_not_know() {
     let fixture = Fixture::new();
     fixture.json(&["index"], 0);
     let backup = fixture.write("index/index-v8.sqlite3.bak", "copy");
-    let sessions = ["claude:held-0001", "claude:HELD-0001", "pi:open-0002"];
+    let sessions = ["claude:held-0001", "claude:held-9999", "pi:open-0002"];
     let list = fixture.list("list.json", &sessions, &["/nowhere/one.jsonl"]);
     let forgotten = fixture.json(&["forget", "--exclude-file", &list], 0);
     let backup = fs::canonicalize(backup).unwrap();
@@ -281,7 +281,7 @@ fn forget_names_what_it_did_not_match_or_does_not_know() {
         json!({
             "removed": 2,
             "indexes_removed": 0,
-            "unmatched": ["claude:HELD-0001", "/nowhere/one.jsonl"],
+            "unmatched": ["claude:held-9999", "/nowhere/one.jsonl"],
             "unrecognized_files": [backup],
         })
     );
@@ -422,7 +422,7 @@ const NOTHING: &str = "List entries that matched nothing in the stores this run 
 #[test]
 fn every_command_that_enumerates_names_the_entries_that_matched_nothing() {
     let fixture = Fixture::new();
-    let sessions = ["claude:held-0001", "claude:OPEN-0002", "codex:open-0003"];
+    let sessions = ["claude:held-0001", "claude:open-9999", "codex:open-0003"];
     let inside = fixture.at(".claude/projects/*/open-0002.jsonl");
     let inside = inside.to_str().unwrap();
     let unseen = fixture.at(".codex/sessions/gone.jsonl");
@@ -445,7 +445,7 @@ fn every_command_that_enumerates_names_the_entries_that_matched_nothing() {
     ] {
         let found = fixture.json(&[command, &["--exclude-file", &list]].concat(), 0);
         let expected = format!(
-            "Sessions or files on the exclusion list were left out. {NOTHING}{named}. List entries that matched nothing in those stores outside the folders left out: claude:OPEN-0002"
+            "Sessions or files on the exclusion list were left out. {NOTHING}{named}. List entries that matched nothing in those stores outside the folders left out: claude:open-9999"
         );
         assert_eq!(note(&found), expected, "{command:?}");
         fixture.wait_for_worker();
@@ -456,7 +456,7 @@ fn every_command_that_enumerates_names_the_entries_that_matched_nothing() {
         message.starts_with(&format!("{NOTHING}{named}. ")),
         "{message}"
     );
-    assert!(message.ends_with(": claude:OPEN-0002"), "{message}");
+    assert!(message.ends_with(": claude:open-9999"), "{message}");
 }
 
 #[test]
@@ -672,4 +672,27 @@ fn forget_check_cli_reports_counts_only_and_never_writes_to_index_dir() {
     for forbidden in ["index-v9", root, HIDDEN] {
         assert!(!rendered.contains(forbidden), "{forbidden} in {rendered}");
     }
+}
+
+#[test]
+fn a_listed_id_matches_in_either_case() {
+    let fixture = Fixture::new();
+    fixture.json(&["index"], 0);
+    let list = fixture.list("list.json", &["claude:HELD-0001"], &[]);
+    let forgotten = fixture.json(&["forget", "--exclude-file", &list], 0);
+    assert_eq!(forgotten["data"]["removed"], 1);
+    assert_eq!(forgotten["data"]["unmatched"], json!([]));
+    assert_eq!(fixture.indexed(), [SHOWN]);
+}
+
+#[test]
+fn deleting_a_listed_file_keeps_other_sessions_reusable() {
+    let fixture = Fixture::new();
+    let held = fixture.at(&format!(".claude/projects/app-{HIDDEN}/{HIDDEN}.jsonl"));
+    let list = fixture.list("list.json", &[], &[held.to_str().unwrap()]);
+    fixture.json(&["index", "--exclude-file", &list], 0);
+    fs::remove_file(&held).unwrap();
+    let again = fixture.json(&["index", "--exclude-file", &list], 0);
+    assert_eq!(again["data"]["reparsed"], 0);
+    assert_eq!(again["data"]["reused"], 1);
 }
