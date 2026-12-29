@@ -61,10 +61,14 @@ CREATE VIRTUAL TABLE search_fts USING fts5(folded,content='',contentless_delete=
 CREATE TABLE throughput(agent TEXT NOT NULL, coverage TEXT NOT NULL, bytes INTEGER NOT NULL, micros INTEGER NOT NULL, PRIMARY KEY(agent,coverage));
 ";
 
+const POLICIES: &str =
+    "CREATE TABLE IF NOT EXISTS policies(policy TEXT PRIMARY KEY, exclusions TEXT NOT NULL);";
+
 pub(super) const DOCUMENTS_DELETE: &str = "CREATE TRIGGER documents_delete AFTER DELETE ON search_documents BEGIN DELETE FROM search_fts WHERE rowid=old.document_id; END;";
 
 fn create(connection: &Connection) -> Result<()> {
     connection.execute_batch(SCHEMA)?;
+    ensure_policies(connection)?;
     connection.execute_batch(DOCUMENTS_DELETE)?;
     connection.pragma_update(None, "application_id", LAYOUT)?;
     connection.pragma_update(None, "user_version", VERSION)?;
@@ -150,7 +154,10 @@ pub(super) fn open(
         connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     match version(&transaction)? {
         0 => create(&transaction)?,
-        VERSION => check_layout(&transaction)?,
+        VERSION => {
+            check_layout(&transaction)?;
+            ensure_policies(&transaction)?;
+        }
         _ => {
             return Err(version_mismatch());
         }
@@ -198,6 +205,19 @@ pub(super) fn refresh_seq(connection: &Connection) -> Result<i64> {
         })
         .optional()?
         .unwrap_or(0))
+}
+
+pub(super) fn ensure_policies(connection: &Connection) -> Result<()> {
+    connection.execute_batch(POLICIES)?;
+    Ok(())
+}
+
+pub(super) fn has_policies(connection: &Connection) -> Result<bool> {
+    Ok(connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='policies')",
+        [],
+        |r| r.get(0),
+    )?)
 }
 
 pub(super) fn coverage(connection: &Connection) -> Result<Option<(Coverage, Option<Coverage>)>> {

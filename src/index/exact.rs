@@ -47,6 +47,7 @@ pub(super) struct ExactSource {
     pub(super) diagnostics: Vec<Diagnostic>,
     pub(super) excluded: bool,
     pub(super) enumeration_failed: bool,
+    complete: bool,
 }
 
 impl IndexSession {
@@ -64,15 +65,30 @@ impl IndexSession {
             key.agent,
             Some(&self.staging.path),
         )?;
+        self.exact_entries_with(reader.as_ref(), key, bounds, emit)
+    }
+
+    fn exact_entries_with(
+        &mut self,
+        reader: &dyn Source,
+        key: &SessionKey,
+        bounds: Option<&RangeInclusive<u64>>,
+        emit: &mut dyn FnMut(Entry) -> Result<()>,
+    ) -> Result<Envelope<Session>> {
         let cached = store::cache(&self.connection, self, key.agent)?;
         let previous = &cached.discovery;
         self.mark_stale(key.agent);
-        let mut found = self.discover(reader.as_ref(), key, Some(previous), self.session(key)?);
+        let (indexed_session, same_policy) = match self.session_with_policy(key)? {
+            Some((session, same)) => (Some(session), same),
+            None => (None, false),
+        };
+        let mut found = self.discover(reader, key, Some(previous), indexed_session);
+        let initial_complete = found.complete;
         let mut retries_used = 0;
         while found.enumeration_failed && retries_used < RETRY_DELAYS.len() {
             thread::sleep(RETRY_DELAYS[retries_used]);
             retries_used += 1;
-            let retry = self.discover_target(reader.as_ref(), key, found.indexed.clone());
+            let retry = self.discover_target(reader, key, found.indexed.clone());
             if !retry.enumeration_failed {
                 found = retry;
                 break;
@@ -82,12 +98,19 @@ impl IndexSession {
             raw,
             indexed,
             mut diagnostics,
+            complete,
             ..
         } = found;
+        let allow_cross_policy = initial_complete && complete && retries_used == 0;
         if let Some(session) = indexed.as_ref()
-            && raw
-                .as_ref()
-                .is_none_or(|raw| refresh::reusable(raw, previous))
+            && match raw.as_ref() {
+                Some(raw) => cached.reusable(raw, allow_cross_policy),
+                None => {
+                    same_policy
+                        || (cached.discovery.by_source.contains_key(&session.source)
+                            && cached.allows_cross_policy(&session.source, allow_cross_policy))
+                }
+            }
         {
             refresh::extend_diagnostics(
                 &mut diagnostics,
@@ -106,15 +129,17 @@ impl IndexSession {
         };
         let resume = if indexed.is_some() {
             let rechecked = store::rechecked(&self.connection, self, key.agent)?;
-            refresh::resume_state(&raw, previous, &rechecked).map(|state| Resume {
-                state,
-                check: PrefixCheck::Whole,
-            })
+            cached
+                .resume_state(&raw, &rechecked, allow_cross_policy)
+                .map(|state| Resume {
+                    state,
+                    check: PrefixCheck::Whole,
+                })
         } else {
             None
         };
         self.visit_live_exact(
-            reader.as_ref(),
+            reader,
             LiveRead {
                 raw,
                 diagnostics,
@@ -316,12 +341,13 @@ pub(super) fn select(
             )],
             excluded: false,
             enumeration_failed: true,
+            complete: false,
         };
     };
     let excluded = discovery.matches.left_out;
     let mut discovery = discovery.discovery;
     let mut diagnostics = Vec::new();
-    let complete = refresh::note_inventory(key.agent, &mut discovery, &mut diagnostics);
+    let mut complete = refresh::note_inventory(key.agent, &mut discovery, &mut diagnostics);
     let indexed = indexed.filter(|session| {
         discovery
             .sessions
@@ -331,14 +357,15 @@ pub(super) fn select(
     });
     let mut matches = discovery.sessions.into_iter().filter(|raw| raw.key == *key);
     let raw = matches.next();
-    diagnostics.extend(matches.map(|duplicate| {
-        refresh::diagnostic(
+    for duplicate in matches {
+        complete = false;
+        diagnostics.push(refresh::diagnostic(
             key.agent,
             Some(duplicate.source),
             "duplicate_identity",
             "Source inventory contains an invalid or duplicate identity",
-        )
-    }));
+        ));
+    }
     let indexed =
         indexed.filter(|session| raw.as_ref().is_none_or(|raw| raw.source == session.source));
     let enumeration_failed = raw.is_none() && !excluded && !complete;
@@ -348,6 +375,7 @@ pub(super) fn select(
         diagnostics,
         excluded,
         enumeration_failed,
+        complete,
     }
 }
 
@@ -648,5 +676,137 @@ pub(super) mod tests {
         );
         assert!(selected.enumeration_failed);
         assert!(selected.raw.is_none());
+    }
+
+    #[test]
+    fn targeted_retry_does_not_reuse_cross_policy_antigravity_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx_with_id, summaries) = antigravity_store(dir.path());
+        let plain = ctx_with_id.with_exclusions(crate::Exclusions::default());
+        let key = SessionKey {
+            agent: Agent::Antigravity,
+            id: "child".into(),
+        };
+        let mut initial = IndexSession::open(&plain).unwrap();
+        assert!(
+            !initial
+                .refresh(
+                    &BTreeSet::from([Agent::Antigravity]),
+                    &crate::RefreshOptions::FULL,
+                )
+                .unwrap()
+                .incomplete
+        );
+        drop(initial);
+
+        Connection::open(plain.index_dir.join(super::super::DATABASE))
+            .unwrap()
+            .execute(
+                "UPDATE entries SET text='stale cached text' WHERE id='child'",
+                [],
+            )
+            .unwrap();
+
+        let other_path = dir.path().join("other-excluded");
+        let path_list =
+            plain.with_exclusions(crate::Exclusions::new(BTreeSet::new(), [other_path]).unwrap());
+
+        let mut retry_session = IndexSession::open(&path_list).unwrap();
+        retry_session.pin().unwrap();
+        let retry_hook = AntigravityRetryHook {
+            reader: source_for(&path_list.discovery(), Agent::Antigravity).unwrap(),
+            summaries: summaries.clone(),
+            enum_faults_left: Mutex::new(1),
+            faults_left: Mutex::new(0),
+            link_parent: None,
+            targets: Mutex::new(Vec::new()),
+        };
+        let mut retried_emitted = Vec::new();
+        let retried = retry_session
+            .exact_entries_with(&retry_hook, &key, None, &mut |entry| {
+                retried_emitted.push(entry.text);
+                Ok(())
+            })
+            .unwrap();
+        assert!(!retried.incomplete, "{:?}", retried.diagnostics);
+        assert_eq!(retried_emitted, ["native prompt"]);
+        assert_eq!(
+            *retry_hook.targets.lock().unwrap(),
+            vec![None, Some(key.clone())]
+        );
+        drop(retry_session);
+
+        let mut clean_session = IndexSession::open(&path_list).unwrap();
+        clean_session.pin().unwrap();
+        let clean_hook = AntigravityRetryHook {
+            reader: source_for(&path_list.discovery(), Agent::Antigravity).unwrap(),
+            summaries,
+            enum_faults_left: Mutex::new(0),
+            faults_left: Mutex::new(0),
+            link_parent: None,
+            targets: Mutex::new(Vec::new()),
+        };
+        let mut clean_emitted = Vec::new();
+        let clean = clean_session
+            .exact_entries_with(&clean_hook, &key, None, &mut |entry| {
+                clean_emitted.push(entry.text);
+                Ok(())
+            })
+            .unwrap();
+        assert!(!clean.incomplete, "{:?}", clean.diagnostics);
+        assert_eq!(clean_emitted, ["stale cached text"]);
+        assert_eq!(*clean_hook.targets.lock().unwrap(), vec![None]);
+    }
+
+    #[test]
+    fn exhausted_enumeration_retries_do_not_reuse_disqualified_cross_policy_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx_with_id, summaries) = antigravity_store(dir.path());
+        let plain = ctx_with_id.with_exclusions(crate::Exclusions::default());
+        let key = SessionKey {
+            agent: Agent::Antigravity,
+            id: "child".into(),
+        };
+        let mut initial = IndexSession::open(&plain).unwrap();
+        assert!(
+            !initial
+                .refresh(
+                    &BTreeSet::from([Agent::Antigravity]),
+                    &crate::RefreshOptions::FULL,
+                )
+                .unwrap()
+                .incomplete
+        );
+        drop(initial);
+
+        Connection::open(plain.index_dir.join(super::super::DATABASE))
+            .unwrap()
+            .execute("UPDATE sources SET status='partial' WHERE id='child'", [])
+            .unwrap();
+
+        let other_path = dir.path().join("other-excluded");
+        let path_list =
+            plain.with_exclusions(crate::Exclusions::new(BTreeSet::new(), [other_path]).unwrap());
+
+        let mut session = IndexSession::open(&path_list).unwrap();
+        session.pin().unwrap();
+        let hook = AntigravityRetryHook {
+            reader: source_for(&path_list.discovery(), Agent::Antigravity).unwrap(),
+            summaries,
+            enum_faults_left: Mutex::new(RETRY_DELAYS.len() + 1),
+            faults_left: Mutex::new(0),
+            link_parent: None,
+            targets: Mutex::new(Vec::new()),
+        };
+        let mut emitted = Vec::new();
+        let exhausted = session
+            .exact_entries_with(&hook, &key, None, &mut |entry| {
+                emitted.push(entry.text);
+                Ok(())
+            })
+            .unwrap();
+        assert!(exhausted.incomplete);
+        assert!(exhausted.data.is_none());
+        assert_eq!(emitted, Vec::<String>::new());
     }
 }

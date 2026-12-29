@@ -197,7 +197,7 @@ impl<T: Default> Inventory<T> {
         let mut discovery = discovery.discovery;
         let mut complete = refresh::note_inventory(agent, &mut discovery, &mut self.diagnostics);
         let mut seen = BTreeSet::new();
-        let mut replaced_sources = BTreeSet::new();
+        let mut valid = Vec::with_capacity(discovery.sessions.len());
         for raw in discovery.sessions {
             if raw.key.agent != agent || !seen.insert(raw.key.clone()) {
                 complete = false;
@@ -209,11 +209,15 @@ impl<T: Default> Inventory<T> {
                 ));
                 continue;
             }
+            valid.push(raw);
+        }
+        let mut replaced_sources = BTreeSet::new();
+        for raw in valid {
             let indexed = self
                 .sessions
                 .get(&raw.key)
                 .is_some_and(|s| s.source == raw.source);
-            if indexed && refresh::reusable(&raw, previous) {
+            if indexed && cached.reusable(&raw, complete) {
                 refresh::extend_diagnostics(
                     &mut self.diagnostics,
                     cached
@@ -233,10 +237,12 @@ impl<T: Default> Inventory<T> {
             }
             self.sessions.remove(&raw.key);
             let resume = if indexed {
-                refresh::resume_state(&raw, previous, &recheck).map(|state| Resume {
-                    state,
-                    check: PrefixCheck::Ends,
-                })
+                cached
+                    .resume_state(&raw, &recheck, complete)
+                    .map(|state| Resume {
+                        state,
+                        check: PrefixCheck::Ends,
+                    })
             } else {
                 None
             };

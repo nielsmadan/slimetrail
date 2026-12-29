@@ -188,11 +188,21 @@ examined and which list entries matched. The API adds the informational `session
 after computing completeness.
 
 Each `sources.policy` value is the SHA-256 digest of the serialized effective list, including
-path aliases. A change to the list invalidates reuse and resume for sources indexed under another
-policy. The matcher also checks admitted sources and stored keys and dependencies before reads,
-including rows added by a concurrent process. For Antigravity session refs, scrub and indexed
-reads follow the stored `Session.parent` links within each namespace. Each ancestor is checked
-against Slugline's list. A link to an unindexed parent still counts.
+path aliases. The `policies(policy, exclusions)` table stores the serialized `Exclusions` preimage
+for each referenced non-empty policy (empty exclusions are recognized by digest without a row) and
+is pruned via `NOT EXISTS` once no `sources` row across any namespace references a policy. When a
+row's `sources.policy` differs from the active digest, `store::cache` admits it for reuse or append
+resume only when the row is `fresh` with empty `diagnostics`, its stored policy hash matches the
+verified preimage, the active list strictly covers the prior list including symlink aliases
+(`Exclusions::covers` and `union == current`), no key/dependency/descendant or stored Antigravity
+parent matches the active list, and—for Antigravity—live discovery is complete with no diagnostics
+or duplicate identities. On refresh, `store::keep_reused` advances both `generation` and
+`sources.policy` for reused rows. Removals, symlink retargeting, partial rows, unknown policy
+hashes, and hash mismatches force a fresh read. The matcher also checks admitted sources and stored
+keys, dependencies, and Antigravity parents before reads, including rows added by a concurrent
+process. For Antigravity session refs, scrub and indexed reads follow the stored `Session.parent`
+links within each namespace. Each ancestor is checked against Slugline's list. A link to an
+unindexed parent still counts.
 
 `src/index/scrub.rs` clears the index before `IndexSession::open` takes its shared lock. `tail`
 checks an existing index. `slimetrail forget` forces a scrub for a nonempty list. Under an exclusive
@@ -296,8 +306,15 @@ so deleted transcript text does not linger in the database file's free pages. De
 linger in the FTS5 segments until SQLite merges them.
 
 Version 10 rebuilds the cache from native stores for Slugline's entry origins, automation flags,
-titles and parent links. It adds `entries.origin` and `sources.policy` since v8. The JSON protocol uses version 1. Schema,
-reader and search normalization changes can require a new index version.
+titles and parent links. It adds `entries.origin`, `sources.policy`, and the additive `policies`
+table since v8. `policies` is created lazily with `CREATE TABLE IF NOT EXISTS` in `schema::open`
+and `scrub::purge` (seeded from `exclusions.json` when upgrading an existing v10 index) and checked
+via `sqlite_schema` on read-only opens, avoiding a `VERSION` or `LAYOUT` bump while remaining safe
+with earlier v10 binaries: older binaries ignore `policies` and match `sources.policy` strictly,
+while newer binaries verify every `policies` preimage against its SHA-256 hash and fall back to a
+fresh read whenever a policy is absent or unrecognized. The JSON protocol uses version 1. Schema,
+reader and search normalization changes that alter existing stored data require a new index
+version.
 
 Within a version, `PRAGMA application_id` marks the table layout. An index with the current version
 and an older layout is deleted at open and rebuilt once the process acquires the exclusive lifecycle

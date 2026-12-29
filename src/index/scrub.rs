@@ -1,7 +1,7 @@
 use super::{STAGING, lock, postings, schema, search_refresh, store};
 use crate::{
-    Agent, Context, Error, Exclusions, ForgetCheck, ForgetCheckReason, ForgetOptions, ForgetStats,
-    Observer, RefreshEvent, Result, Roots, SessionKey,
+    Agent, Context, Diagnostic, Error, Exclusions, ForgetCheck, ForgetCheckReason, ForgetOptions,
+    ForgetStats, Observer, RefreshEvent, Result, Roots, SessionKey,
     exclude::{Matches, MultiMatcher},
     roots::{AgentRoots, ResolvedStores},
 };
@@ -251,10 +251,15 @@ impl Cleared {
         self.keep(&self.known.without(&matching))
     }
 
-    pub(super) fn admit_parent(&mut self, parent: &SessionKey) -> Result<()> {
-        if parent.agent == Agent::Antigravity && self.known.lists(parent) {
-            let matching = Exclusions::new([parent.clone()].into(), [])?;
-            self.keep(&self.known.without(&matching))?;
+    pub(super) fn admit_parent(
+        &mut self,
+        ctx: &Context,
+        matcher_roots: &[Roots],
+        matcher: &mut Option<MultiMatcher<'_>>,
+        parent: &SessionKey,
+    ) -> Result<()> {
+        if parent.agent == Agent::Antigravity {
+            self.admit(ctx, matcher_roots, matcher, parent, &[])?;
         }
         Ok(())
     }
@@ -463,14 +468,15 @@ fn scrub(
             observer.observe(RefreshEvent::Clearing);
         }
         unrecord(directory)?;
-        purge(
+        purge(Purge {
             connection,
-            &ctx.exclusions,
-            &guards,
-            &found.rows,
+            exclusions: &ctx.exclusions,
+            known: &known,
+            guards: &guards,
+            found: &found.rows,
             directory,
-            &staging,
-        )?;
+            staging: &staging,
+        })?;
     }
     sync(directory)?;
     record(directory, &known.union(ctx.exclusions.clone()), seq)?;
@@ -649,6 +655,15 @@ fn guard<'a, 'b>(
         .ok_or_else(|| Error::InvalidArgument("index namespace metadata is inconsistent".into()))
 }
 
+fn diagnostic_path_matches(source: &str, guard: &MultiMatcher<'_>) -> Exclusions {
+    let matching = guard.matching_path(Path::new(source));
+    if let Some((path, _)) = source.split_once("#session=") {
+        matching.union(guard.matching_path(Path::new(path)))
+    } else {
+        matching
+    }
+}
+
 fn listed(
     connection: &Connection,
     exclusions: &Exclusions,
@@ -660,9 +675,15 @@ fn listed(
         Descendants::default()
     };
     let mut statement = connection.prepare(
-        "SELECT namespace,agent,source,id,dependencies FROM sources
+        "SELECT s.namespace,s.agent,s.source,s.id,s.dependencies,s.diagnostics,
+                CASE WHEN s.agent='antigravity' THEN json_extract(t.metadata,'$.parent.id') END
+         FROM sources s
+         LEFT JOIN sessions t
+           ON t.namespace=s.namespace AND t.agent=s.agent AND t.id=s.id AND t.source=s.source
          UNION ALL
-         SELECT t.namespace,t.agent,t.source,t.id,'[]' FROM sessions t
+         SELECT t.namespace,t.agent,t.source,t.id,'[]','[]',
+                CASE WHEN t.agent='antigravity' THEN json_extract(t.metadata,'$.parent.id') END
+         FROM sessions t
          WHERE NOT EXISTS (
              SELECT 1 FROM sources s
              WHERE s.namespace=t.namespace AND s.agent=t.agent AND s.source=t.source AND s.id=t.id
@@ -678,9 +699,27 @@ fn listed(
         };
         let dependencies: Vec<PathBuf> = serde_json::from_str(&row.get::<_, String>(4)?)?;
         let guard = guard(guards, &namespace)?;
-        let matching = guard
+        let mut matching = guard
             .matching(&key, &dependencies)
             .union(descendants.matching(&namespace, &key)?);
+        if key.agent == Agent::Antigravity
+            && let Some(parent_id) = row.get::<_, Option<String>>(6)?
+        {
+            let parent = SessionKey {
+                agent: Agent::Antigravity,
+                id: parent_id,
+            };
+            matching = matching.union(guard.matching(&parent, &[]));
+        }
+        let diagnostics_raw: String = row.get(5)?;
+        if diagnostics_raw != "[]" {
+            let diagnostics: Vec<Diagnostic> = serde_json::from_str(&diagnostics_raw)?;
+            for diagnostic in diagnostics {
+                if let Some(source) = diagnostic.source.as_deref() {
+                    matching = matching.union(diagnostic_path_matches(source, guard));
+                }
+            }
+        }
         if !matching.is_empty() {
             found.matching = found.matching.union(matching);
             found.rows.insert(Row {
@@ -693,32 +732,42 @@ fn listed(
     Ok(found)
 }
 
-fn purge(
-    mut connection: Connection,
-    exclusions: &Exclusions,
-    guards: &BTreeMap<String, MultiMatcher<'_>>,
-    found: &BTreeSet<Row>,
-    directory: &Path,
-    staging: &Path,
-) -> Result<()> {
-    let transaction = connection.transaction()?;
-    for row in found {
+struct Purge<'a> {
+    connection: Connection,
+    exclusions: &'a Exclusions,
+    known: &'a Exclusions,
+    guards: &'a BTreeMap<String, MultiMatcher<'a>>,
+    found: &'a BTreeSet<Row>,
+    directory: &'a Path,
+    staging: &'a Path,
+}
+
+fn purge(mut request: Purge<'_>) -> Result<()> {
+    let transaction = request.connection.transaction()?;
+    schema::ensure_policies(&transaction)?;
+    store::record_policy(&transaction, request.known)?;
+    for row in request.found {
         store::delete_source(&transaction, &row.namespace, row.key.agent, &row.source)?;
     }
 
-    let removed_sources: BTreeSet<&str> = found.iter().map(|row| row.source.as_str()).collect();
+    let removed_sources: BTreeSet<&str> = request
+        .found
+        .iter()
+        .map(|row| row.source.as_str())
+        .collect();
     store::retain_diagnostics(&transaction, |namespace, diagnostic| {
-        let guard = guard(guards, namespace)?;
-        Ok(!exclusions.mentioned_in(&diagnostic.message)
+        let guard = guard(request.guards, namespace)?;
+        Ok(!request.exclusions.mentioned_in(&diagnostic.message)
             && !diagnostic.source.as_ref().is_some_and(|source| {
-                exclusions.mentioned_in(source)
-                    || !guard.matching_path(Path::new(source)).is_empty()
+                request.exclusions.mentioned_in(source)
+                    || !diagnostic_path_matches(source, guard).is_empty()
                     || removed_sources.contains(source.as_str())
             }))
     })?;
+    store::prune_policies(&transaction)?;
     transaction.commit()?;
-    postings::merge(&connection)?;
-    schema::replace_with_copy(connection, directory, staging)
+    postings::merge(&request.connection)?;
+    schema::replace_with_copy(request.connection, request.directory, request.staging)
 }
 
 pub(crate) fn check(ctx: &Context, wait: Duration) -> Result<ForgetCheck> {

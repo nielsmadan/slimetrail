@@ -39,6 +39,13 @@ use std::{
 
 const STAGING: &str = "staging";
 
+fn policy_hash(exclusions: &crate::Exclusions) -> Result<String> {
+    use sha2::Digest;
+    Ok(crate::hex::hex(sha2::Sha256::digest(serde_json::to_vec(
+        exclusions,
+    )?)))
+}
+
 struct Writer {
     connection: Connection,
     coverage: Coverage,
@@ -134,10 +141,9 @@ impl IndexSession {
         timeout: Duration,
         observer: Option<&dyn Observer>,
     ) -> Result<Self> {
-        use sha2::Digest;
         let resolved = crate::roots::ResolvedStores::resolve(ctx)?;
         let namespaces = lock::namespaces(ctx, &resolved)?;
-        let policy = crate::hex::hex(sha2::Sha256::digest(serde_json::to_vec(&ctx.exclusions)?));
+        let policy = policy_hash(&ctx.exclusions)?;
         let directory = lock::validate(ctx, &resolved)?;
         schema::preflight(&directory)?;
         let staging = directory.join(STAGING);

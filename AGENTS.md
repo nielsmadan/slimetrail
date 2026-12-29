@@ -48,9 +48,11 @@ Preserve these invariants:
 - Pass the same roots and exclusions to each reader and its `Source::inventory` call. Use
   `Inventory.matches` for omission reporting and Slugline's `ExclusionMatcher` for index checks
   ([ADR 0008](docs/decisions/0008-scrub-excluded-sessions-by-rewriting-the-index.md)).
-- Keep reuse and append checkpoints scoped to the effective exclusion list. Recheck stored keys
-  and dependencies before serving indexed data. Follow stored Antigravity parent links within
-  each namespace when checking or clearing indexed sessions.
+- Keep reuse and append checkpoints scoped to the effective exclusion list, allowing cross-policy
+  reuse only for unaffected fresh rows whose verified prior list is strictly covered by the active
+  list. Recheck stored keys, dependencies and Antigravity parents before serving indexed data.
+  Follow stored Antigravity parent links within each namespace when checking or clearing indexed
+  sessions.
 - Keep the index private (0700 directory, 0600 files) and disposable. Bump the index version
   when a reader, schema or folded-text change affects stored data.
 - The library emits `RefreshEvent`s. The CLI reports progress on stderr and results on stdout.
