@@ -215,6 +215,11 @@ impl IndexSession {
         self.excluded.set(self.excluded.get() || excluded);
     }
 
+    fn note_target_discovery(&self, inventory: &Inventory) {
+        self.note_excluded(inventory.matches.left_out);
+        self.matches.borrow_mut().add(&inventory.matches);
+    }
+
     fn note_discovery(&self, agent: Agent, inventory: &Inventory) {
         self.note_excluded(inventory.matches.left_out);
         let mut matches = self.matches.borrow_mut();

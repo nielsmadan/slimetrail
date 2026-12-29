@@ -76,17 +76,23 @@ pub(super) struct Verified {
     state: Option<SourceState>,
 }
 
-pub(super) fn parse_verified(
+pub(super) enum ParseCheck {
+    Verified(Box<Verified>),
+    Inconsistent,
+    Excluded,
+}
+
+pub(super) fn parse_checked(
     reader: &dyn Source,
     raw: &RawSession,
     resume: Option<&Resume>,
     persist: bool,
     visit: &mut dyn FnMut(crate::Entry) -> Result<()>,
-) -> Result<Option<Verified>> {
+) -> Result<ParseCheck> {
     let path = reader.transcript(raw);
     let before = path.and_then(stat);
     if path.is_some() && before.is_none() {
-        return Ok(None);
+        return Ok(ParseCheck::Inconsistent);
     }
     let options = resume.map(|r| r.state.options()).unwrap_or_default();
     let mut observer = resume.map_or_else(AppendObserver::default, |r| {
@@ -116,7 +122,8 @@ pub(super) fn parse_verified(
     let mut parsed = match result {
         Ok(parsed) => parsed,
         Err(error @ slugline::Error::Callback(_)) => return Err(error.into()),
-        Err(_) => return Ok(None),
+        Err(slugline::Error::Excluded(_)) => return Ok(ParseCheck::Excluded),
+        Err(_) => return Ok(ParseCheck::Inconsistent),
     };
     if invalid
         || parsed.session.key != raw.key
@@ -125,7 +132,7 @@ pub(super) fn parse_verified(
             .zip(before)
             .is_some_and(|(path, before)| !stable(&before, stat(path).as_ref()))
     {
-        return Ok(None);
+        return Ok(ParseCheck::Inconsistent);
     }
     if !parsed.complete && parsed.diagnostics.is_empty() {
         parsed.diagnostics.push(diagnostic(
@@ -148,7 +155,20 @@ pub(super) fn parse_verified(
     } else {
         None
     };
-    Ok(Some(Verified { parsed, state }))
+    Ok(ParseCheck::Verified(Box::new(Verified { parsed, state })))
+}
+
+pub(super) fn parse_verified(
+    reader: &dyn Source,
+    raw: &RawSession,
+    resume: Option<&Resume>,
+    persist: bool,
+    visit: &mut dyn FnMut(crate::Entry) -> Result<()>,
+) -> Result<Option<Verified>> {
+    match parse_checked(reader, raw, resume, persist, visit)? {
+        ParseCheck::Verified(verified) => Ok(Some(*verified)),
+        ParseCheck::Inconsistent | ParseCheck::Excluded => Ok(None),
+    }
 }
 
 fn ingest_once(

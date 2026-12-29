@@ -1,12 +1,12 @@
 use super::{
-    exact::{found, missing, select},
+    exact::{RETRY_DELAYS, found, missing, select},
     lock, refresh, scrub,
 };
 use crate::{
     Context, Diagnostic, Entry, Envelope, Error, RawSession, Result, SessionKey, TailOptions,
     TailResult, exclude, sources::Source,
 };
-use std::collections::VecDeque;
+use std::{collections::VecDeque, thread};
 
 pub(crate) fn tail(
     ctx: &Context,
@@ -62,37 +62,60 @@ fn read(
     key: &SessionKey,
     options: &TailOptions,
 ) -> Result<Envelope<TailResult>> {
-    let first = select(
-        super::inventory(reader, ctx, matcher_roots, None, Some(key)),
-        key,
-        None,
-    );
-    let Some(raw) = first.raw else {
-        return none(first.diagnostics, first.excluded);
+    let lookup = || {
+        select(
+            super::inventory(reader, ctx, matcher_roots, None, Some(key)),
+            key,
+            None,
+        )
     };
-    if let Some(read) = last_entries(reader, &raw, options) {
-        return Ok(finish(read, first.diagnostics));
+    let mut attempt = lookup();
+    let mut excluded = attempt.excluded;
+    let mut retries_used = 0;
+    while attempt.enumeration_failed && retries_used < RETRY_DELAYS.len() {
+        thread::sleep(RETRY_DELAYS[retries_used]);
+        retries_used += 1;
+        attempt = lookup();
+        excluded |= attempt.excluded;
     }
-    let retry = select(
-        super::inventory(reader, ctx, matcher_roots, None, Some(key)),
-        key,
-        None,
-    );
-    let mut diagnostics = retry.diagnostics;
-    let source = match retry.raw {
-        Some(raw) => match last_entries(reader, &raw, options) {
-            Some(read) => return Ok(finish(read, diagnostics)),
-            None => raw.source,
-        },
-        None => raw.source,
+    let Some(raw) = attempt.raw else {
+        return none(attempt.diagnostics, excluded);
     };
+    match last_entries(reader, &raw, options) {
+        TailOutcome::Entries(read) => return Ok(finish(*read, attempt.diagnostics)),
+        TailOutcome::Excluded => return none(Vec::new(), true),
+        TailOutcome::Inconsistent => {}
+    }
+    let mut source = raw.source;
+    let mut diagnostics = attempt.diagnostics;
+    for &delay in &RETRY_DELAYS[retries_used..] {
+        thread::sleep(delay);
+        let retry = lookup();
+        excluded |= retry.excluded;
+        diagnostics = retry.diagnostics;
+        if retry.enumeration_failed {
+            continue;
+        }
+        let Some(fresh) = retry.raw else {
+            if retry.excluded {
+                return none(diagnostics, true);
+            }
+            break;
+        };
+        source.clone_from(&fresh.source);
+        match last_entries(reader, &fresh, options) {
+            TailOutcome::Entries(read) => return Ok(finish(*read, diagnostics)),
+            TailOutcome::Excluded => return none(Vec::new(), true),
+            TailOutcome::Inconsistent => {}
+        }
+    }
     diagnostics.push(refresh::diagnostic(
         key.agent,
         Some(source),
         "source_unavailable",
         "Source could not be parsed consistently",
     ));
-    none(diagnostics, first.excluded || retry.excluded)
+    none(diagnostics, excluded)
 }
 
 fn none(diagnostics: Vec<Diagnostic>, excluded: bool) -> Result<Envelope<TailResult>> {
@@ -107,31 +130,36 @@ struct LastEntries {
     diagnostics: Vec<Diagnostic>,
 }
 
+enum TailOutcome {
+    Entries(Box<LastEntries>),
+    Inconsistent,
+    Excluded,
+}
+
 fn finish(read: LastEntries, mut diagnostics: Vec<Diagnostic>) -> Envelope<TailResult> {
     refresh::extend_diagnostics(&mut diagnostics, read.diagnostics);
     found(read.result, diagnostics)
 }
 
-fn last_entries(
-    reader: &dyn Source,
-    raw: &RawSession,
-    options: &TailOptions,
-) -> Option<LastEntries> {
+fn last_entries(reader: &dyn Source, raw: &RawSession, options: &TailOptions) -> TailOutcome {
     let mut kept = VecDeque::new();
-    let refresh::Verified { parsed, .. } =
-        refresh::parse_verified(reader, raw, None, false, &mut |entry| {
-            keep(&mut kept, entry, options);
-            Ok(())
-        })
-        .ok()
-        .flatten()?;
-    Some(LastEntries {
-        result: TailResult {
-            session: parsed.session,
-            entries: kept.into(),
-        },
-        diagnostics: parsed.diagnostics,
-    })
+    match refresh::parse_checked(reader, raw, None, false, &mut |entry| {
+        keep(&mut kept, entry, options);
+        Ok(())
+    }) {
+        Ok(refresh::ParseCheck::Verified(verified)) => {
+            let refresh::Verified { parsed, .. } = *verified;
+            TailOutcome::Entries(Box::new(LastEntries {
+                result: TailResult {
+                    session: parsed.session,
+                    entries: kept.into(),
+                },
+                diagnostics: parsed.diagnostics,
+            }))
+        }
+        Ok(refresh::ParseCheck::Excluded) => TailOutcome::Excluded,
+        Ok(refresh::ParseCheck::Inconsistent) | Err(_) => TailOutcome::Inconsistent,
+    }
 }
 
 fn keep(kept: &mut VecDeque<Entry>, entry: Entry, options: &TailOptions) {
@@ -306,9 +334,10 @@ mod tests {
     fn a_transcript_that_keeps_being_replaced_is_unavailable() {
         let dir = tempfile::tempdir().unwrap();
         let (ctx, key) = fixture(dir.path());
-        let reader = faulty(&ctx, Fault::Replace, 2);
+        let reader = faulty(&ctx, Fault::Replace, RETRY_DELAYS.len() + 1);
         let result = read_default(&reader, &ctx, &key, &options(2)).unwrap();
         assert!(result.incomplete);
+        assert_eq!(result.data, None);
         assert_eq!(result.diagnostics[0].code, "source_unavailable");
     }
 
@@ -324,10 +353,69 @@ mod tests {
     }
 
     #[test]
-    fn two_inconsistent_parses_make_the_source_unavailable() {
+    fn repeated_inconsistent_parses_recover_within_the_retry_budget() {
         let dir = tempfile::tempdir().unwrap();
         let (ctx, key) = fixture(dir.path());
-        let reader = faulty(&ctx, Fault::WrongKey, 2);
+        let reader = faulty(&ctx, Fault::WrongKey, RETRY_DELAYS.len());
+        let result = read_default(&reader, &ctx, &key, &options(10)).unwrap();
+        assert!(!result.incomplete);
+        assert_eq!(
+            texts(result.data.as_ref().unwrap()),
+            ["first", "Bash\n{}", "second", "third"]
+        );
+    }
+
+    #[test]
+    fn transient_enumeration_failures_recover_within_shared_retry_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, summaries) = super::super::exact::tests::antigravity_store(dir.path());
+        let key = SessionKey {
+            agent: Agent::Antigravity,
+            id: "child".into(),
+        };
+        let reader = super::super::exact::tests::AntigravityRetryHook {
+            reader: source_for(&ctx.discovery(), Agent::Antigravity).unwrap(),
+            summaries,
+            enum_faults_left: Mutex::new(2),
+            faults_left: Mutex::new(1),
+            link_parent: None,
+            targets: Mutex::new(Vec::new()),
+        };
+        let result = read_default(&reader, &ctx, &key, &options(5)).unwrap();
+        assert!(!result.incomplete, "{:?}", result.diagnostics);
+        assert_eq!(texts(result.data.as_ref().unwrap()), ["native prompt"]);
+        assert_eq!(reader.targets.lock().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn a_retry_that_discovers_a_listed_antigravity_ancestor_refuses() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, summaries) = super::super::exact::tests::antigravity_store(dir.path());
+        let key = SessionKey {
+            agent: Agent::Antigravity,
+            id: "child".into(),
+        };
+        let reader = super::super::exact::tests::AntigravityRetryHook {
+            reader: source_for(&ctx.discovery(), Agent::Antigravity).unwrap(),
+            summaries,
+            enum_faults_left: Mutex::new(0),
+            faults_left: Mutex::new(1),
+            link_parent: Some("top"),
+            targets: Mutex::new(Vec::new()),
+        };
+        let error = read_default(&reader, &ctx, &key, &options(5)).unwrap_err();
+        assert!(
+            matches!(error, Error::InvalidArgument(ref msg) if msg.contains("exclusion list")),
+            "{error}"
+        );
+        assert_eq!(reader.targets.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn exhausted_inconsistent_parses_make_the_source_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, key) = fixture(dir.path());
+        let reader = faulty(&ctx, Fault::WrongKey, RETRY_DELAYS.len() + 1);
         let result = read_default(&reader, &ctx, &key, &options(2)).unwrap();
         assert!(result.incomplete);
         assert_eq!(result.data, None);
@@ -348,8 +436,10 @@ mod tests {
     fn entries_out_of_sequence_are_rejected() {
         let dir = tempfile::tempdir().unwrap();
         let (ctx, key) = fixture(dir.path());
-        let reader = faulty(&ctx, Fault::Gap, 2);
+        let reader = faulty(&ctx, Fault::Gap, RETRY_DELAYS.len() + 1);
         let result = read_default(&reader, &ctx, &key, &options(2)).unwrap();
+        assert!(result.incomplete);
+        assert_eq!(result.data, None);
         assert_eq!(result.diagnostics[0].code, "source_unavailable");
     }
 
