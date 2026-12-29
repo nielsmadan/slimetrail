@@ -331,3 +331,76 @@ fn killed_transaction_recovers_and_requires_refresh_before_queries() {
     assert_eq!(entries, ["committed content"]);
     index.verify_integrity().unwrap();
 }
+
+#[test]
+fn search_waits_for_another_process_holding_the_index_then_scrubs_and_answers() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    session(&ctx, "one");
+    session(&ctx, "hidden");
+    refresh(
+        &ctx,
+        &BTreeSet::from([Agent::Claude]),
+        &RefreshOptions::QUERY,
+    )
+    .unwrap();
+    let exclusions = Exclusions::new(
+        BTreeSet::from([SessionKey {
+            agent: Agent::Claude,
+            id: "hidden".into(),
+        }]),
+        [],
+    )
+    .unwrap();
+    let listing = ctx.clone().with_exclusions(exclusions);
+    let mut child = worker(&ctx, "lock");
+    ready(&mut child);
+    std::thread::scope(|scope| {
+        let waiting =
+            scope.spawn(|| api::search(&listing, &options(), &RefreshOptions::QUERY).unwrap());
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!waiting.is_finished());
+        release(&mut child);
+        assert!(child.0.wait().unwrap().success());
+        let result = waiting.join().unwrap();
+        assert!(!result.incomplete, "{:?}", result.diagnostics);
+        assert_eq!(hits(&result), ["one"]);
+    });
+}
+
+#[test]
+fn open_fails_with_exclusions_busy_when_another_process_keeps_the_index_past_the_bound() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    session(&ctx, "one");
+    session(&ctx, "hidden");
+    refresh(
+        &ctx,
+        &BTreeSet::from([Agent::Claude]),
+        &RefreshOptions::QUERY,
+    )
+    .unwrap();
+    let exclusions = Exclusions::new(
+        BTreeSet::from([SessionKey {
+            agent: Agent::Claude,
+            id: "hidden".into(),
+        }]),
+        [],
+    )
+    .unwrap();
+    let listing = ctx.clone().with_exclusions(exclusions);
+    let mut child = worker(&ctx, "lock");
+    ready(&mut child);
+    let started = std::time::Instant::now();
+    let error = IndexSession::open_with_timeout(&listing, Duration::from_millis(200))
+        .err()
+        .unwrap();
+    assert!(started.elapsed() >= Duration::from_millis(150));
+    assert!(matches!(error, Error::ExclusionsBusy), "{error}");
+    assert_eq!(
+        error.to_string(),
+        "excluded sessions could not be removed from the index because another slimetrail process is using it"
+    );
+    release(&mut child);
+    assert!(child.0.wait().unwrap().success());
+}

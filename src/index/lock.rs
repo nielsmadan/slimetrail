@@ -240,6 +240,20 @@ pub(super) fn exclusive(path: &Path, timeout: Duration) -> Result<Option<File>> 
 }
 
 pub(super) const LIFECYCLE: &str = "lifecycle.lock";
+pub(crate) const WAIT: Duration = Duration::from_secs(60);
+
+#[cfg(feature = "test-hooks")]
+pub(crate) fn default_wait() -> Duration {
+    std::env::var("SLIMETRAIL_TEST_LOCK_WAIT_MS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .map_or(WAIT, Duration::from_millis)
+}
+
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) const fn default_wait() -> Duration {
+    WAIT
+}
 
 pub(super) fn alone(directory: &Path, timeout: Duration) -> Result<Option<File>> {
     exclusive(&directory.join(LIFECYCLE), timeout)
@@ -271,6 +285,7 @@ impl Lease {
         work: impl FnOnce() -> Result<T>,
     ) -> Result<Option<T>> {
         let path = directory.join(LIFECYCLE);
+        let started = Instant::now();
         self.file.unlock().map_err(|e| io(&path, e))?;
         let done = if poll(&self.file, &path, &Mode::Exclusive, timeout)? {
             let done = work();
@@ -279,7 +294,12 @@ impl Lease {
         } else {
             None
         };
-        if !poll(&self.file, &path, &Mode::Shared, timeout)? {
+        let restore = if done.is_some() {
+            timeout
+        } else {
+            timeout.saturating_sub(started.elapsed())
+        };
+        if !poll(&self.file, &path, &Mode::Shared, restore)? {
             return Err(Error::IndexBusy);
         }
         Ok(done)

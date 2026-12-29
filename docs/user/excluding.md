@@ -130,7 +130,7 @@ old one, slimetrail checks that it holds no text without a session, and fails wi
 An empty list changes nothing.
 
 Every other command does the same before it answers, if the index has not been cleared of the listed
-sessions yet. It waits up to 5 s for other processes, then fails with exit 2. `tail` does so only
+sessions yet. It waits up to 60 s for other processes, then fails with exit 2. `tail` does so only
 when an index exists.
 
 **The exception is a file that moved to a listed path after it was indexed, when its session ID
