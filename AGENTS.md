@@ -4,7 +4,7 @@ This file is the canonical coding-agent guidance for Slimetrail.
 
 ## Project
 
-Slimetrail uses [Slugline](https://github.com/nielsmadan/slugline) 0.6.0 from crates.io to read local sessions from
+Slimetrail uses [Slugline](https://github.com/nielsmadan/slugline) 0.7.0 from crates.io to read local sessions from
 Antigravity CLI, Claude Code, Codex, Cursor, Devin, Droid, OpenCode and Pi. Slimetrail builds a
 private incremental SQLite index and provides search, reads, session lists and timelines. The
 [CLI JSON v1 protocol](docs/user/json.md) and exit codes are the external contract. The Rust API

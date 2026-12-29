@@ -278,7 +278,14 @@ fn empty_policy() -> &'static str {
 }
 
 fn policy_covers(current: &crate::Exclusions, previous: crate::Exclusions) -> bool {
-    current.covers(&previous) && current.clone().union(previous) == *current
+    current.covers(&previous)
+        && matches!(
+            (
+                super::policy_hash(&current.clone().union(previous)),
+                super::policy_hash(current),
+            ),
+            (Ok(both), Ok(alone)) if both == alone
+        )
 }
 
 pub(super) fn record_policy(connection: &Connection, exclusions: &crate::Exclusions) -> Result<()> {

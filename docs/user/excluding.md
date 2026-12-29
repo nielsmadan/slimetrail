@@ -29,7 +29,7 @@ absolute paths of files or folders. A trailing slash makes no difference, and a 
 exist is allowed.
 
 **List both the ID and the path of a session.** With its path alone, archived copies, its subagents'
-files, old Claude `agent-*.jsonl` files and a second hard link can still show. With its ID alone, a
+files and old Claude `agent-*.jsonl` files can still show. With its ID alone, a
 renamed transcript can require a header read every time it changes. List the path to keep it closed.
 
 A missing list, invalid JSON, an unknown key, version or agent, an invalid ID or a relative path
@@ -63,7 +63,7 @@ metadata forces a fresh read.
 exit 2 for `read`, `entries` and `tail`. A path can also hide the session during discovery.
 
 **Check unmatched entries.** The note names list items that matched nothing in the stores
-examined. Check the ID's case, the exact path and whether the session still exists. `read` and
+examined. Check the ID, the exact path and whether the session still exists. `read` and
 `entries` also report unmatched entries. `tail` looks up one session.
 
 - With `--agent claude`, the report covers Claude refs and paths in the stores it checked.
@@ -74,14 +74,15 @@ examined. Check the ID's case, the exact path and whether the session still exis
 
 ## What a list matches
 
-- **Session refs.** The ID matches literally and case-sensitively anywhere in a file or folder
+- **Session refs.** The ID matches literally, ignoring ASCII case, anywhere in a file or folder
   name below any store directory or archive. This includes archived copies and Claude subagent
   folders. The agent prefix scopes exact session and database matches. Listing an Antigravity
   parent covers its descendants. Listing a Devin parent covers its children. Listing one Devin
   child leaves the main chain and visible siblings available.
 - **Paths.** A path covers itself and its descendants. A listed symlink covers its own path and
-  the target it had when the list was loaded. Either Codex rollout path covers both `.jsonl`
-  and `.jsonl.zst`.
+  the target it had when the list was loaded. A listed path that cannot be checked, for example
+  because a parent directory denies permission, makes the command fail. Either Codex rollout path
+  covers both `.jsonl` and `.jsonl.zst`.
 - **Companions.** Listing a Droid `settings.json`, a Cursor chat folder or an Antigravity
   conversation file can hide the session even if that file is absent. A database's `-wal`,
   `-shm` and `-journal` paths also cover the database.
@@ -94,7 +95,8 @@ the shared archive to identify its format. A listed companion can hide another a
 transcript. Listing a live Antigravity folder alone leaves archive copies outside it visible.
 To cover a copy, list its ref, its path or a matching companion.
 
-List separate forks, subagents, hard links and moved files whose names lack the listed ID.
+List separate forks, subagents and moved files whose names lack the listed ID. A hard link to a
+listed file is covered while the listed path exists.
 Codex threads started from a session can contain copies of its text and need their own refs.
 
 ## Remove text that is already indexed
