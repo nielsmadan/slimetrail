@@ -165,8 +165,11 @@ readers use the consistency checks on their snapshots. Antigravity also checks i
 before and after parsing.
 
 On a rejected resume, inconsistent parse or source change, Slimetrail discards provisional
-output, rediscovers without a cache lookup and retries from the start once. Refresh tries the
-same path first and then the same key. If several resumes fail, refresh and live search can share
+output and rediscovers without a cache lookup. Refresh and live search retry from the start once;
+refresh tries the same path first and then the same key. Exact reads (`read` and `entries`) retry
+transient enumeration failures and parse inconsistencies out of a shared budget of up to six
+targeted key lookups with short backoff so a running session can settle without rescanning the
+whole store. If several resumes fail, refresh and live search can share
 a complete retry inventory for files with no separate title mark. Each later retry checks the key,
 source, dependencies, fingerprint and reader's drift test before using that inventory. Sessions
 with title marks get fresh discovery. A changed identity or source drift, such as a
@@ -224,8 +227,8 @@ and Pi check headers of files whose names contain the ID and fall back to the re
 when none match. Cursor uses the exact file stem. Completeness covers that lookup and parse.
 
 The reader parses from the start to preserve entry indexes. Slimetrail keeps the last N entries
-of the selected kinds in memory. An inconsistent parse triggers one retry. A second failure
-returns `source_unavailable` without data.
+of the selected kinds in memory. Transient enumeration or parse inconsistencies retry up to six
+times with short backoff. Exhausting those retries returns `source_unavailable` without data.
 
 Antigravity, Cursor, Devin and OpenCode use a private `proc-*` directory under
 `Context::scratch_dir`. The CLI sets it to `slimetrail-tail-<euid>` under `TMPDIR`. Each call can
