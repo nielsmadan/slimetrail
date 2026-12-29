@@ -20,7 +20,9 @@ pub use slugline::sources;
 #[cfg(test)]
 mod testing;
 mod timeline;
-pub use api::{entries, forget, read, refresh, search, search_each, sessions, tail, timeline};
+pub use api::{
+    entries, forget, forget_check, read, refresh, search, search_each, sessions, tail, timeline,
+};
 pub(crate) use index::{CachedSource, DiscoveryCache, SourceState};
 #[cfg(test)]
 use sources::PrivateSnapshot;

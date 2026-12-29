@@ -538,3 +538,138 @@ fn a_config_file_that_was_named_must_exist() {
     fs::remove_file(&config).unwrap();
     assert_eq!(run(None, &["sessions"]).status.code(), Some(0));
 }
+
+fn snapshot_tree(root: &Path) -> std::collections::BTreeMap<PathBuf, (u32, Option<Vec<u8>>)> {
+    use std::os::unix::fs::PermissionsExt;
+    fn walk(
+        base: &Path,
+        dir: &Path,
+        out: &mut std::collections::BTreeMap<PathBuf, (u32, Option<Vec<u8>>)>,
+    ) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path).unwrap();
+            let rel = path.strip_prefix(base).unwrap().to_path_buf();
+            let mode = meta.permissions().mode() & 0o777;
+            if meta.is_dir() {
+                out.insert(rel, (mode, None));
+                walk(base, &path, out);
+            } else {
+                out.insert(rel, (mode, Some(fs::read(&path).unwrap())));
+            }
+        }
+    }
+    let mut out = std::collections::BTreeMap::new();
+    if root.exists() {
+        walk(root, root, &mut out);
+    }
+    out
+}
+
+#[test]
+fn forget_check_cli_reports_counts_only_and_never_writes_to_index_dir() {
+    let fixture = Fixture::new();
+    let list = fixture.list("list.json", &["claude:held-0001"], &[]);
+    let root = fixture.temp.path().to_str().unwrap();
+
+    let refused = fixture.json(&["forget", "--check"], 2);
+    assert!(
+        refused["diagnostics"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("--exclude-file")
+    );
+    let refused = fixture.json(
+        &[
+            "forget",
+            "--check",
+            "--exclude-file",
+            &list,
+            "--session",
+            "claude:x",
+        ],
+        2,
+    );
+    assert!(
+        refused["diagnostics"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("--session")
+    );
+
+    let clear = fixture.json(&["forget", "--check", "--exclude-file", &list], 0);
+    assert_eq!(clear["incomplete"], false);
+    assert_eq!(clear["diagnostics"], json!([]));
+    assert_eq!(clear["data"], json!({"status": "clear", "sessions": 0}));
+    assert!(!fixture.at("index").exists());
+
+    fixture.json(&["index"], 0);
+    let before = snapshot_tree(&fixture.at("index"));
+    let output = fixture.run(&[
+        "forget",
+        "--check",
+        "--exclude-file",
+        &list,
+        "--format",
+        "json",
+    ]);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(
+        output.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let holds: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(holds["incomplete"], false);
+    assert_eq!(holds["diagnostics"], json!([]));
+    assert_eq!(holds["data"], json!({"status": "holds", "sessions": 1}));
+    let rendered = String::from_utf8(output.stdout).unwrap();
+    for forbidden in [HIDDEN, SHOWN, "leakedword", "index-v", root] {
+        assert!(!rendered.contains(forbidden), "{forbidden} in {rendered}");
+    }
+    assert_eq!(snapshot_tree(&fixture.at("index")), before);
+
+    let absent = fixture.list("absent.json", &["claude:missing-9999"], &[]);
+    let not_cleared = fixture.json(&["forget", "--check", "--exclude-file", &absent], 0);
+    assert_eq!(not_cleared["incomplete"], false);
+    assert_eq!(not_cleared["diagnostics"], json!([]));
+    assert_eq!(
+        not_cleared["data"],
+        json!({"status": "not_checked", "sessions": null, "reason": "not_cleared"})
+    );
+
+    fixture.json(&["forget", "--exclude-file", &list], 0);
+    let cleared = fixture.json(&["forget", "--check", "--exclude-file", &list], 0);
+    assert_eq!(cleared["incomplete"], false);
+    assert_eq!(cleared["diagnostics"], json!([]));
+    assert_eq!(cleared["data"], json!({"status": "clear", "sessions": 0}));
+
+    let old = fixture.write("index/index-v9.sqlite3", "old");
+    fs::set_permissions(&old, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    let output = fixture.run(&[
+        "forget",
+        "--check",
+        "--exclude-file",
+        &list,
+        "--format",
+        "json",
+    ]);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(
+        output.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let other: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(other["incomplete"], false);
+    assert_eq!(other["diagnostics"], json!([]));
+    assert_eq!(
+        other["data"],
+        json!({"status": "not_checked", "sessions": null, "reason": "other_index_versions"})
+    );
+    let rendered = String::from_utf8(output.stdout).unwrap();
+    for forbidden in ["index-v9", root, HIDDEN] {
+        assert!(!rendered.contains(forbidden), "{forbidden} in {rendered}");
+    }
+}

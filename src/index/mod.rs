@@ -18,7 +18,7 @@ mod tail;
 pub(crate) use exact::not_found;
 pub(crate) use live::Live;
 pub use schema::{DATABASE, VERSION};
-pub(crate) use scrub::forget;
+pub(crate) use scrub::{check as forget_check, forget};
 pub use store::Document;
 pub(crate) use store::{CandidateTerms, Prefilter};
 pub(crate) use tail::tail;

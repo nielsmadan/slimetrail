@@ -149,6 +149,32 @@ session or dropped any session. A removed session may have come from a file that
 
 After adding to the list, run `forget` first so that the next search does not wait for it.
 
+### Check whether the index holds listed sessions
+
+```sh
+slimetrail forget --check --exclude-file held.json --format json
+```
+
+`forget --check` inspects the index without writing anything, scrubbing, or opening a transcript or
+agent database. Like `forget`, it requires an exclusion list and rejects `--session`. It reports
+counts only, with no session IDs or paths:
+
+```json
+{"version":1,"incomplete":false,"diagnostics":[],"data":{"status":"clear","sessions":0}}
+{"version":1,"incomplete":false,"diagnostics":[],"data":{"status":"holds","sessions":2}}
+{"version":1,"incomplete":false,"diagnostics":[],"data":{"status":"not_checked","sessions":null,"reason":"other_index_versions"}}
+```
+
+| Field | Meaning |
+|---|---|
+| `status` | `"clear"`, `"holds"`, or `"not_checked"`. |
+| `sessions` | `0` when `"clear"`, the count of matching indexed sessions (`>= 1`) when `"holds"`, and `null` when `"not_checked"` (distinct from `0`). |
+| `reason` | Present only when `status` is `"not_checked"`: `"not_cleared"` (no matching rows, but `exclusions.json` does not record that the current list was cleared, so deleted text may remain in search postings or free pages), `"other_index_versions"` (index files from another slimetrail version or layout are present), `"index_busy"` (another process holds the index lock past the 5 s wait, an uncheckpointed WAL or journal exists, leftover sidecars exist without the database file, or staged snapshots are present), or `"index_unavailable"` (the index directory or files cannot be accessed, verified, or locked). |
+
+`forget --check` waits up to 5 s for another slimetrail process holding the index lock before
+reporting `"index_busy"`. It never reports `"clear"` when it cannot verify the index. It exits `0`
+for all three statuses and `2` for invalid arguments (such as a missing or malformed exclusion list).
+
 ## Limits
 
 - An unlisted shared database can be copied in full to a private directory. Queries filter
