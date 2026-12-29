@@ -7,6 +7,21 @@ land in a minor release and are called out explicitly.
 Don't edit this file by hand or add an `Unreleased` section; `curtains` refuses to release while
 one is present.
 
+## 0.7.0 - 2026-12-29
+
+### Features
+
+- Add read-only forget --check for exclusion status (#26)
+
+### Fixes
+
+- Treat missing default agent stores as empty (#24)
+- Wait up to a minute for a busy index before failing (#25)
+- Deleting a session that is not excluded no longer rewrites the whole index (#27)
+- Retry transient source failures on live session reads (#28)
+- Adding to the exclusion list no longer makes every session be read again (#29)
+- Read Antigravity sessions while they are written and ignore case in excluded IDs (#30)
+
 ## 0.6.0 - 2026-12-28
 
 ### Features
