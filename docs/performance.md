@@ -96,11 +96,21 @@ measurements](tests/search-performance/runs/2026-11-24-per-agent-real.md)
 
 [Clearing listed sessions](user/excluding.md#remove-text-that-is-already-indexed) merges the index's
 postings, copies the whole file and reads every posting in the copy: every time for `forget`, and
-for other commands after entries are added or when a dropped session could match the list (any path
-entry, a surviving file on disk, a database-backed agent with a listed ID, or a matching ID or
-subagent path). Deleting an unlisted file-backed session under an ID-only list skips the rewrite.
-The time depends on the size of the index, not on the number of sessions listed: about 8 s for a
-synthetic 470 MB index on an Apple silicon desktop. Other processes cannot use the index meanwhile.
+for other commands after entries are added or when a dropped session could match a listed ID (a
+surviving file on disk, a database-backed agent with a listed ID, or a matching ID or subagent
+path), or once after an index was last written by an older release. When a list holds path entries
+and an unrelated file-backed session is dropped, slimetrail cleans the index in place without
+copying the database or scanning `fts5vocab`, by merging the FTS5 segments under
+`PRAGMA secure_delete=ON`, running `incremental_vacuum`, checking settled segments and
+`search_fts_docsize`, and truncating the WAL. That avoids the `fts5vocab` scan and the full-file
+copy, though the FTS5 segment merge still grows with the size of the FTS5 index and still uses
+transient free space (up to roughly 2–3 × the FTS5 index size for the new merged segment and WAL
+frames before truncation). On a synthetic 550 MiB index, a post-drop refresh dropped from
+~11.4–12.9 s to ~2.4–4.0 s, while first-build time rose from ~14.1 s to ~16.6 s from zeroing freed
+pages during automerge; global `PRAGMA secure_delete=ON` also adds zeroing I/O when deleting or
+reparsing large sessions or rebuilding search coverage. Deleting an unlisted file-backed session
+under an ID-only list skips both merging and rewriting. Other processes cannot use the index while a
+full rewrite or in-place merge runs.
 
 ## Build estimates
 

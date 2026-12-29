@@ -77,6 +77,21 @@ pub(super) fn merge(connection: &Connection) -> Result<()> {
     Err(Error::ExclusionsRemain)
 }
 
+pub(super) fn check_docsize(connection: &Connection) -> Result<()> {
+    if !segments(connection)?.settled() {
+        return Err(Error::ExclusionsRemain);
+    }
+    let orphaned: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM search_fts_docsize WHERE id NOT IN (SELECT document_id FROM search_documents))",
+        [],
+        |row| row.get(0),
+    )?;
+    if orphaned {
+        return Err(Error::ExclusionsRemain);
+    }
+    Ok(())
+}
+
 pub(super) fn check(connection: &Connection) -> Result<()> {
     connection.execute_batch(
         "CREATE VIRTUAL TABLE temp.postings USING fts5vocab(main,search_fts,instance)",
@@ -148,11 +163,33 @@ mod tests {
             )
             .unwrap();
         assert!(matches!(check(&connection), Err(Error::ExclusionsRemain)));
+        assert!(matches!(
+            check_docsize(&connection),
+            Err(Error::ExclusionsRemain)
+        ));
         merge(&connection).unwrap();
         check(&connection).unwrap();
+        check_docsize(&connection).unwrap();
+        connection
+            .execute("INSERT INTO search_fts(rowid,folded) VALUES(3,'ab')", [])
+            .unwrap();
+        merge(&connection).unwrap();
+        assert!(matches!(
+            check_docsize(&connection),
+            Err(Error::ExclusionsRemain)
+        ));
+        connection
+            .execute("DELETE FROM search_fts WHERE rowid=3", [])
+            .unwrap();
+        merge(&connection).unwrap();
+        check_docsize(&connection).unwrap();
         connection
             .execute("DELETE FROM search_documents", [])
             .unwrap();
         assert!(matches!(check(&connection), Err(Error::ExclusionsRemain)));
+        assert!(matches!(
+            check_docsize(&connection),
+            Err(Error::ExclusionsRemain)
+        ));
     }
 }

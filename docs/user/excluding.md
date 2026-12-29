@@ -147,15 +147,17 @@ of the store cannot be read, or when `sessions` or `timeline`
 [skip that agent](index.md#refreshes-before-answering). To remove it at once, list the ID too and
 run `slimetrail forget`.
 
-Allow about as much free space as the index uses. `forget` rewrites the index every time. Other
-commands do so once after entries are added to the list, and then only check the index. They
-rewrite it again when a dropped or replaced session could belong to the list: whenever the list
-has any path entry (a removed session may have moved to a listed path), when a dropped file still
-exists on disk (such as a changed internal session ID, symlink, companion or unseen Codex twin),
-when a database-backed or ancestry-tracked agent (Antigravity, Devin, OpenCode) drops a session
-while one of its IDs is listed, when a dropped row matches a listed ID or subagent folder, or when
-a run without the list has indexed a listed session. Deleting an unlisted file-backed session when
-the list contains only session IDs updates the index in place without rewriting the file.
+Allow about as much free space as the index uses for a full rewrite. `forget` rewrites the index
+every time. Other commands do so once after entries are added to the list, and then only check the
+index. When a refresh drops an unrelated file-backed session while the list has path entries,
+slimetrail clears its text in place (merging full-text segments, vacuuming free pages, and
+truncating the WAL) without copying the database file; an index last written by an older release
+performs one full rewrite first. A full rewrite still runs when a dropped file still exists on disk
+(such as a changed internal session ID, symlink, companion or unseen Codex twin), when a
+database-backed or ancestry-tracked agent (Antigravity, Devin, OpenCode) drops a session while one
+of its IDs is listed, when a dropped row matches a listed ID or subagent folder, or when a run
+without the list has indexed a listed session. Deleting an unlisted file-backed session when the
+list contains only session IDs updates the index in place without merging or rewriting.
 
 After adding to the list, run `forget` first so that the next search does not wait for it.
 

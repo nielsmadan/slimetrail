@@ -225,7 +225,13 @@ entries for database-backed or ancestry-tracked agents (Antigravity, Devin, Open
 unknown agent), and any session ref matching a dropped row's key or dependencies. Dropping a
 vanished file-backed session whose ID and dependencies do not match an ID-only list leaves the
 record intact and skips the rewrite. Whenever the record no longer covers the active list,
-`IndexSession::publish` releases its shared lock, scrubs and reacquires the lock. Refreshes with
+`IndexSession::publish` releases its shared lock, scrubs and reacquires the lock. When a drop
+invalidated only path entries on an index whose every write since creation or the last full rewrite
+used `secure_delete=ON` (tracked by `secure_writes`), `scrub::again` cleans the index in place
+without `VACUUM INTO`: it merges FTS5 segments, drains `incremental_vacuum` to `freelist_count=0`,
+verifies settled segments and `search_fts_docsize` ownership, checkpoints and truncates the WAL
+requiring `busy=0`, and fsyncs the database. List changes, `forget`, older-build writes, and
+ambiguous drops still run the full `VACUUM INTO` rewrite and `fts5vocab` check. Refreshes with
 exclusions publish sequence 0. A query with a list runs its own refresh. See
 [ADR 0008](decisions/0008-scrub-excluded-sessions-by-rewriting-the-index.md).
 
@@ -300,20 +306,26 @@ Slugline receives cache metadata through `DiscoveryLookup`. Slimetrail alone ope
 The current file is `index-v10.sqlite3`, created with `auto_vacuum=INCREMENTAL` before any table and
 kept in WAL mode, so the `-wal` and `-shm` sidecars sit beside it. Every connection uses
 `synchronous=NORMAL` (corruption-safe in WAL, and the index is disposable), `foreign_keys=ON`,
-`secure_delete=FAST`, a 64 MiB `journal_size_limit` and a 30 s busy timeout. `secure_delete=FAST`
-zeroes deleted content on the b-tree pages it occupied when that costs no extra I/O, and every
+`secure_delete=ON`, a 64 MiB `journal_size_limit` and a 30 s busy timeout. `secure_delete=ON`
+zeroes deleted content on both b-tree pages and freed overflow/freelist pages, and every
 refresh that writes ends with `PRAGMA incremental_vacuum`, which removes free pages from the file,
-so deleted transcript text does not linger in the database file's free pages. Deleted postings do
-linger in the FTS5 segments until SQLite merges them.
+so deleted transcript text does not linger in the database file's free pages or reused overflow
+page tails. Deleted postings do linger in the FTS5 segments until SQLite merges them.
 
 Version 10 rebuilds the cache from native stores for Slugline's entry origins, automation flags,
 titles and parent links. It adds `entries.origin`, `sources.policy`, and the additive `policies`
-table since v8. `policies` is created lazily with `CREATE TABLE IF NOT EXISTS` in `schema::open`
-and `scrub::purge` (seeded from `exclusions.json` when upgrading an existing v10 index) and checked
-via `sqlite_schema` on read-only opens, avoiding a `VERSION` or `LAYOUT` bump while remaining safe
-with earlier v10 binaries: older binaries ignore `policies` and match `sources.policy` strictly,
-while newer binaries verify every `policies` preimage against its SHA-256 hash and fall back to a
-fresh read whenever a policy is absent or unrecognized. The JSON protocol uses version 1. Schema,
+and `secure_writes` tables since v8. `policies` is created lazily with `CREATE TABLE IF NOT EXISTS`
+in `schema::open` and `scrub::purge` (seeded from `exclusions.json` when upgrading an existing v10
+index) and checked via `sqlite_schema` on read-only opens, avoiding a `VERSION` or `LAYOUT` bump
+while remaining safe with earlier v10 binaries: older binaries ignore `policies` and match
+`sources.policy` strictly, while newer binaries verify every `policies` preimage against its
+SHA-256 hash and fall back to a fresh read whenever a policy is absent or unrecognized. Likewise,
+`secure_writes` records the `refresh_seq` of the last write performed under `secure_delete=ON`
+without breaking older v10 binaries (with a `secure_writes_rebuild` trigger clearing it on any
+`settings.coverage_pending` update, covering older-binary coverage rebuilds that exit before
+`refresh_seq` advances); if an older binary writes to the index, `settings.refresh_seq` moves ahead
+of `secure_writes` (or `secure_writes` is cleared), causing the next drop under a path-entry list to
+perform one full rewrite before resuming in-place cleanup. The JSON protocol uses version 1. Schema,
 reader and search normalization changes that alter existing stored data require a new index
 version.
 

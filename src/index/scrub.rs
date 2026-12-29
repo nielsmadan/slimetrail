@@ -155,24 +155,17 @@ fn retain_after_drop(
     matcher_roots: &[Roots],
     cached_matcher: Option<&MultiMatcher<'_>>,
     dropped: &[store::DroppedRow],
-    seen: &BTreeSet<String>,
+    db_agents: &BTreeSet<Agent>,
+    any_source_exists: bool,
 ) -> Result<Exclusions> {
     if dropped.is_empty() || exclusions.is_empty() {
         return Ok(exclusions.clone());
     }
-    let db_agents: BTreeSet<Agent> = dropped
-        .iter()
-        .map(|row| row.key.agent)
-        .filter(|&agent| has_db_backed_identity(agent))
-        .collect();
-    let mut remaining = strip_for_drop(exclusions, &db_agents)?;
+    let mut remaining = strip_for_drop(exclusions, db_agents)?;
     if remaining.is_empty() {
         return Ok(remaining);
     }
-    if dropped
-        .iter()
-        .any(|row| source_still_exists(row, cwd, seen))
-    {
+    if any_source_exists {
         return Ok(Exclusions::default());
     }
     let match_rows = |guard: &MultiMatcher<'_>| {
@@ -192,11 +185,33 @@ fn retain_after_drop(
     Ok(remaining)
 }
 
+fn can_clean_in_place(
+    exclusions: &Exclusions,
+    cwd: &Path,
+    matcher_roots: &[Roots],
+    dropped: &[store::DroppedRow],
+    any_source_exists: bool,
+    remaining: &Exclusions,
+) -> Result<bool> {
+    if any_source_exists {
+        return Ok(false);
+    }
+    let non_paths = strip_for_drop(exclusions, &BTreeSet::new())?;
+    if !remaining.covers(&non_paths) {
+        return Ok(false);
+    }
+    let guard = MultiMatcher::new(exclusions, matcher_roots, cwd);
+    Ok(dropped
+        .iter()
+        .all(|row| guard.matching(&row.key, &row.dependencies).is_empty()))
+}
+
 /// Keeps the record true while a writer adds sessions.
 pub(super) struct Cleared {
     directory: PathBuf,
     known: Exclusions,
     seq: i64,
+    in_place_ok: bool,
 }
 
 impl Cleared {
@@ -207,11 +222,21 @@ impl Cleared {
         if known.is_empty() {
             unrecord(&directory)?;
         }
+        let in_place_ok = !ctx.exclusions.is_empty() && known.covers(&ctx.exclusions);
         Ok(Self {
             directory,
             known,
             seq,
+            in_place_ok,
         })
+    }
+
+    pub(super) const fn in_place_seq(&self) -> Option<i64> {
+        if self.in_place_ok {
+            Some(self.seq)
+        } else {
+            None
+        }
     }
 
     pub(super) fn advance(&mut self, seq: i64) -> Result<()> {
@@ -248,7 +273,11 @@ impl Cleared {
             return Ok(());
         }
         *matcher = None;
-        self.keep(&self.known.without(&matching))
+        let updated = self.known.without(&matching);
+        if self.in_place_ok && !updated.covers(&ctx.exclusions) {
+            self.in_place_ok = false;
+        }
+        self.keep(&updated)
     }
 
     pub(super) fn admit_parent(
@@ -276,10 +305,25 @@ impl Cleared {
         if dropped.is_empty() {
             return Ok(false);
         }
+        let any_source_exists = dropped
+            .iter()
+            .any(|row| source_still_exists(row, &ctx.cwd, seen));
+        let db_agents: BTreeSet<Agent> = dropped
+            .iter()
+            .map(|row| row.key.agent)
+            .filter(|&agent| has_db_backed_identity(agent))
+            .collect();
         if !self.known.is_empty() {
             let cached = matcher.as_deref().and_then(Option::as_ref);
-            let remaining =
-                retain_after_drop(&self.known, &ctx.cwd, matcher_roots, cached, dropped, seen)?;
+            let remaining = retain_after_drop(
+                &self.known,
+                &ctx.cwd,
+                matcher_roots,
+                cached,
+                dropped,
+                &db_agents,
+                any_source_exists,
+            )?;
             if remaining != self.known {
                 if let Some(matcher) = matcher {
                     *matcher = None;
@@ -287,7 +331,18 @@ impl Cleared {
                 self.keep(&remaining)?;
             }
         }
-        Ok(!ctx.exclusions.is_empty() && !self.known.covers(&ctx.exclusions))
+        let needs_scrub = !ctx.exclusions.is_empty() && !self.known.covers(&ctx.exclusions);
+        if needs_scrub && self.in_place_ok {
+            self.in_place_ok = can_clean_in_place(
+                &ctx.exclusions,
+                &ctx.cwd,
+                matcher_roots,
+                dropped,
+                any_source_exists,
+                &self.known,
+            )?;
+        }
+        Ok(needs_scrub)
     }
 
     fn keep(&mut self, exclusions: &Exclusions) -> Result<()> {
@@ -326,7 +381,7 @@ pub(super) fn ensure(
         }
         let left = timeout.saturating_sub(started.elapsed());
         if let Some(_alone) = lock::alone(directory, left.min(RETRY))? {
-            let (_, matching) = scrub(ctx, directory, None, &Rewrite::IfNeeded, observer)?;
+            let (_, matching) = scrub(ctx, directory, None, Rewrite::FullIfNeeded, observer)?;
             cleared.add_entries(&matching);
             return Ok(cleared);
         }
@@ -343,12 +398,14 @@ pub(super) fn again(
     staging: &lock::Staging,
     timeout: Duration,
     observer: Option<&dyn Observer>,
+    in_place_seq: Option<i64>,
 ) -> Result<()> {
     let directory = &ctx.index_dir;
+    let mode = in_place_seq.map_or(Rewrite::FullIfNeeded, Rewrite::InPlaceIfPossible);
     lease
         .alone(directory, timeout, || {
             let own = Some(staging.path.as_path());
-            scrub(ctx, directory, own, &Rewrite::IfNeeded, observer)
+            scrub(ctx, directory, own, mode, observer)
         })?
         .map(|_| ())
         .ok_or(Error::ExclusionsBusy)
@@ -387,7 +444,7 @@ pub(crate) fn forget(
     }
     let directory = lock::validate(ctx, &resolved)?;
     let _alone = lock::alone(&directory, *wait)?.ok_or(Error::ExclusionsBusy)?;
-    scrub(ctx, &directory, None, &Rewrite::Always, *observer).map(|(stats, _)| stats)
+    scrub(ctx, &directory, None, Rewrite::Always, *observer).map(|(stats, _)| stats)
 }
 
 fn sweep_scratch(ctx: &Context, resolved: &ResolvedStores) -> Result<()> {
@@ -427,10 +484,11 @@ fn clean(exclusions: &Exclusions, directory: &Path) -> Result<bool> {
     Ok(listed(&connection, exclusions, &guards)?.rows.is_empty())
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Rewrite {
     Always,
-    IfNeeded,
+    FullIfNeeded,
+    InPlaceIfPossible(i64),
 }
 
 /// The caller must be the only process using the index.
@@ -438,7 +496,7 @@ fn scrub(
     ctx: &Context,
     directory: &Path,
     own_staging: Option<&Path>,
-    rewrite: &Rewrite,
+    rewrite: Rewrite,
     observer: Option<&dyn Observer>,
 ) -> Result<(ForgetStats, Exclusions)> {
     schema::preflight(directory)?;
@@ -463,20 +521,28 @@ fn scrub(
     let known = recorded(directory, seq)?;
     let guards = guards(&connection, &ctx.exclusions)?;
     let found = listed(&connection, &ctx.exclusions, &guards)?;
-    if *rewrite == Rewrite::Always || !found.rows.is_empty() || !known.covers(&ctx.exclusions) {
+    if rewrite == Rewrite::Always || !found.rows.is_empty() || !known.covers(&ctx.exclusions) {
         if let Some(observer) = observer {
             observer.observe(RefreshEvent::Clearing);
         }
         unrecord(directory)?;
-        purge(Purge {
-            connection,
-            exclusions: &ctx.exclusions,
-            known: &known,
-            guards: &guards,
-            found: &found.rows,
-            directory,
-            staging: &staging,
-        })?;
+        let can_clean = matches!(rewrite, Rewrite::InPlaceIfPossible(expected) if expected == seq)
+            && found.rows.is_empty()
+            && schema::is_secure_written(&connection)?
+            && !has_excluded_diagnostics(&connection, &ctx.exclusions, &guards)?;
+        if can_clean {
+            clean_in_place(connection, directory)?;
+        } else {
+            purge(Purge {
+                connection,
+                exclusions: &ctx.exclusions,
+                known: &known,
+                guards: &guards,
+                found: &found.rows,
+                directory,
+                staging: &staging,
+            })?;
+        }
     }
     sync(directory)?;
     record(directory, &known.union(ctx.exclusions.clone()), seq)?;
@@ -742,6 +808,36 @@ struct Purge<'a> {
     staging: &'a Path,
 }
 
+fn diagnostic_matches_exclusion(
+    diagnostic: &Diagnostic,
+    exclusions: &Exclusions,
+    guard: &MultiMatcher<'_>,
+) -> bool {
+    exclusions.mentioned_in(&diagnostic.message)
+        || diagnostic.source.as_ref().is_some_and(|source| {
+            exclusions.mentioned_in(source) || !diagnostic_path_matches(source, guard).is_empty()
+        })
+}
+
+fn has_excluded_diagnostics(
+    connection: &Connection,
+    exclusions: &Exclusions,
+    guards: &BTreeMap<String, MultiMatcher<'_>>,
+) -> Result<bool> {
+    store::has_diagnostic(connection, |namespace, diagnostic| {
+        let guard = guard(guards, namespace)?;
+        Ok(diagnostic_matches_exclusion(diagnostic, exclusions, guard))
+    })
+}
+
+fn clean_in_place(connection: Connection, directory: &Path) -> Result<()> {
+    connection.execute_batch("PRAGMA wal_autocheckpoint=0;")?;
+    postings::merge(&connection)?;
+    store::reclaim(&connection)?;
+    postings::check_docsize(&connection)?;
+    schema::finalize_in_place(connection, directory)
+}
+
 fn purge(mut request: Purge<'_>) -> Result<()> {
     let transaction = request.connection.transaction()?;
     schema::ensure_policies(&transaction)?;
@@ -757,12 +853,13 @@ fn purge(mut request: Purge<'_>) -> Result<()> {
         .collect();
     store::retain_diagnostics(&transaction, |namespace, diagnostic| {
         let guard = guard(request.guards, namespace)?;
-        Ok(!request.exclusions.mentioned_in(&diagnostic.message)
-            && !diagnostic.source.as_ref().is_some_and(|source| {
-                request.exclusions.mentioned_in(source)
-                    || !diagnostic_path_matches(source, guard).is_empty()
-                    || removed_sources.contains(source.as_str())
-            }))
+        Ok(
+            !diagnostic_matches_exclusion(diagnostic, request.exclusions, guard)
+                && !diagnostic
+                    .source
+                    .as_deref()
+                    .is_some_and(|source| removed_sources.contains(source)),
+        )
     })?;
     store::prune_policies(&transaction)?;
     transaction.commit()?;

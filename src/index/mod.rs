@@ -427,11 +427,8 @@ impl IndexSession {
         pin: bool,
         observer: Option<&dyn Observer>,
     ) -> Result<()> {
-        let _ = writer.connection.busy_timeout(Duration::ZERO);
-        let _ = writer
-            .connection
-            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
         let writer = if writer.dropped && !self.context.exclusions.is_empty() {
+            let in_place = writer.cleared.in_place_seq();
             drop(writer);
             self.connection = Connection::open_in_memory()?;
             scrub::again(
@@ -440,9 +437,14 @@ impl IndexSession {
                 &self.staging,
                 self.wait,
                 observer,
+                in_place,
             )?;
             None
         } else {
+            let _ = writer.connection.busy_timeout(Duration::ZERO);
+            let _ = writer
+                .connection
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
             Some(writer)
         };
         self.reopen()?;
