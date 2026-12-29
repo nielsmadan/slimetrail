@@ -1654,3 +1654,334 @@ fn rows_another_process_adds_are_withheld_while_it_holds_the_index() {
         .unwrap();
     assert_eq!(texts, Vec::<String>::new());
 }
+
+fn snapshot_tree(root: &Path) -> std::collections::BTreeMap<PathBuf, (u32, Option<Vec<u8>>)> {
+    fn walk(
+        base: &Path,
+        dir: &Path,
+        out: &mut std::collections::BTreeMap<PathBuf, (u32, Option<Vec<u8>>)>,
+    ) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path).unwrap();
+            let rel = path.strip_prefix(base).unwrap().to_path_buf();
+            let mode = meta.permissions().mode() & 0o777;
+            if meta.is_dir() {
+                out.insert(rel, (mode, None));
+                walk(base, &path, out);
+            } else {
+                out.insert(rel, (mode, Some(fs::read(&path).unwrap())));
+            }
+        }
+    }
+    let mut out = std::collections::BTreeMap::new();
+    if root.exists() {
+        walk(root, root, &mut out);
+    }
+    out
+}
+
+#[test]
+fn forget_check_reports_clear_when_index_is_missing_or_empty_or_list_is_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = support::context(dir.path());
+    let listing = holding_ids(&ctx, &[HIDDEN]);
+
+    let missing = forget_check(&listing, WAIT).unwrap();
+    assert!(!missing.incomplete);
+    assert_eq!(missing.data, Some(ForgetCheck::clear()));
+    assert!(!ctx.index_dir.exists());
+
+    fs::create_dir(&ctx.index_dir).unwrap();
+    fs::set_permissions(&ctx.index_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let before = snapshot_tree(&ctx.index_dir);
+    let empty_dir = forget_check(&listing, WAIT).unwrap();
+    assert_eq!(empty_dir.data, Some(ForgetCheck::clear()));
+    assert_eq!(snapshot_tree(&ctx.index_dir), before);
+
+    claude(&ctx, HIDDEN, MARKER);
+    index_all(&ctx);
+    let before = snapshot_tree(&ctx.index_dir);
+    let empty_list = forget_check(&holding_ids(&ctx, &[]), WAIT).unwrap();
+    assert_eq!(empty_list.data, Some(ForgetCheck::clear()));
+    assert_eq!(snapshot_tree(&ctx.index_dir), before);
+}
+
+#[test]
+fn forget_check_reports_holds_n_and_clear_without_modifying_index_dir_or_reading_stores() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = support::context(dir.path());
+    let mut other = support::context(&dir.path().join("other-home"));
+    other.index_dir.clone_from(&ctx.index_dir);
+
+    for target in [&ctx, &other] {
+        claude(target, SHOWN, "harmless");
+        claude(target, HIDDEN, MARKER);
+        place(target, Agent::Opencode, HIDDEN, MARKER);
+        index_all(target);
+    }
+
+    let _unreadable_claude = Locked::new(&ctx.roots.claude_projects);
+    let _unreadable_opencode = Locked::new(&ctx.roots.opencode_db);
+    let excluding = ctx.clone().with_exclusions(list(
+        &[format!("claude:{HIDDEN}"), format!("opencode:{HIDDEN}")],
+        &[],
+    ));
+
+    let before = snapshot_tree(&ctx.index_dir);
+    let holds = forget_check(&excluding, WAIT).unwrap();
+    assert!(!holds.incomplete);
+    assert_eq!(holds.data, Some(ForgetCheck::holds(2)));
+    assert_eq!(snapshot_tree(&ctx.index_dir), before);
+
+    forget(&excluding, &waiting(WAIT)).unwrap();
+    let after_forget = snapshot_tree(&ctx.index_dir);
+    let cleared = forget_check(&excluding, WAIT).unwrap();
+    assert!(!cleared.incomplete);
+    assert_eq!(cleared.data, Some(ForgetCheck::clear()));
+    assert_eq!(snapshot_tree(&ctx.index_dir), after_forget);
+}
+
+#[test]
+fn forget_check_requires_exclusions_record_before_reporting_clear() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = support::context(dir.path());
+    claude(&ctx, SHOWN, "harmless");
+    index_all(&ctx);
+
+    let listing = holding_ids(&ctx, &[HIDDEN]);
+    let before = snapshot_tree(&ctx.index_dir);
+    let unscrubbed = forget_check(&listing, WAIT).unwrap();
+    assert_eq!(
+        unscrubbed.data,
+        Some(ForgetCheck::not_checked(ForgetCheckReason::NotCleared))
+    );
+    assert_eq!(snapshot_tree(&ctx.index_dir), before);
+
+    forget(&listing, &waiting(WAIT)).unwrap();
+    assert_eq!(
+        forget_check(&listing, WAIT).unwrap().data,
+        Some(ForgetCheck::clear())
+    );
+
+    let expanded = holding_ids(&ctx, &[HIDDEN, "extra-9999"]);
+    assert_eq!(
+        forget_check(&expanded, WAIT).unwrap().data,
+        Some(ForgetCheck::not_checked(ForgetCheckReason::NotCleared))
+    );
+
+    let record_path = ctx.index_dir.join("exclusions.json");
+    let mut record: Value = serde_json::from_slice(&fs::read(&record_path).unwrap()).unwrap();
+    record["refresh_seq"] = json!(999_999);
+    fs::write(&record_path, serde_json::to_vec(&record).unwrap()).unwrap();
+    fs::set_permissions(&record_path, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(
+        forget_check(&listing, WAIT).unwrap().data,
+        Some(ForgetCheck::not_checked(ForgetCheckReason::NotCleared))
+    );
+
+    fs::write(&record_path, b"not json").unwrap();
+    fs::set_permissions(&record_path, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(
+        forget_check(&listing, WAIT).unwrap().data,
+        Some(ForgetCheck::not_checked(ForgetCheckReason::NotCleared))
+    );
+}
+
+#[test]
+fn forget_check_reports_other_index_versions_and_outdated_layouts() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = support::context(dir.path());
+    claude(&ctx, SHOWN, "harmless");
+    index_all(&ctx);
+    let listing = holding_ids(&ctx, &[HIDDEN]);
+    forget(&listing, &waiting(WAIT)).unwrap();
+
+    let legacy = ctx.index_dir.join("index-v9.sqlite3");
+    write(&legacy, "old");
+    fs::set_permissions(&legacy, fs::Permissions::from_mode(0o600)).unwrap();
+    let before = snapshot_tree(&ctx.index_dir);
+    assert_eq!(
+        forget_check(&listing, WAIT).unwrap().data,
+        Some(ForgetCheck::not_checked(
+            ForgetCheckReason::OtherIndexVersions
+        ))
+    );
+    assert_eq!(snapshot_tree(&ctx.index_dir), before);
+    fs::remove_file(&legacy).unwrap();
+
+    let db = ctx.index_dir.join(DATABASE);
+    let conn = Connection::open(&db).unwrap();
+    conn.pragma_update(None, "application_id", 1).unwrap();
+    conn.close().unwrap();
+    assert_eq!(
+        forget_check(&listing, WAIT).unwrap().data,
+        Some(ForgetCheck::not_checked(
+            ForgetCheckReason::OtherIndexVersions
+        ))
+    );
+
+    let conn = Connection::open(&db).unwrap();
+    conn.pragma_update(None, "application_id", 2).unwrap();
+    conn.pragma_update(None, "user_version", 99).unwrap();
+    conn.close().unwrap();
+    assert_eq!(
+        forget_check(&listing, WAIT).unwrap().data,
+        Some(ForgetCheck::not_checked(
+            ForgetCheckReason::OtherIndexVersions
+        ))
+    );
+}
+
+#[test]
+fn forget_check_reports_index_busy_for_exclusive_locks_wal_journal_and_staging() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = support::context(dir.path());
+    claude(&ctx, SHOWN, "harmless");
+    index_all(&ctx);
+    let listing = holding_ids(&ctx, &[HIDDEN]);
+    forget(&listing, &waiting(WAIT)).unwrap();
+
+    let lifecycle = File::open(ctx.index_dir.join("lifecycle.lock")).unwrap();
+    lifecycle.lock_shared().unwrap();
+    assert_eq!(
+        forget_check(&listing, Duration::ZERO).unwrap().data,
+        Some(ForgetCheck::clear())
+    );
+    lifecycle.unlock().unwrap();
+
+    lifecycle.lock().unwrap();
+    assert_eq!(
+        forget_check(&listing, Duration::ZERO).unwrap().data,
+        Some(ForgetCheck::not_checked(ForgetCheckReason::IndexBusy))
+    );
+    lifecycle.unlock().unwrap();
+
+    let writer = File::open(ctx.index_dir.join("writer.lock")).unwrap();
+    writer.lock().unwrap();
+    assert_eq!(
+        forget_check(&listing, Duration::ZERO).unwrap().data,
+        Some(ForgetCheck::not_checked(ForgetCheckReason::IndexBusy))
+    );
+    writer.unlock().unwrap();
+
+    let staged = ctx.index_dir.join("staging/proc-1-stale");
+    fs::create_dir_all(&staged).unwrap();
+    fs::set_permissions(&staged, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(
+        forget_check(&listing, Duration::ZERO).unwrap().data,
+        Some(ForgetCheck::not_checked(ForgetCheckReason::IndexBusy))
+    );
+    fs::remove_dir_all(&staged).unwrap();
+
+    let journal = ctx.index_dir.join(format!("{DATABASE}-journal"));
+    write(&journal, "pending");
+    fs::set_permissions(&journal, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(
+        forget_check(&listing, Duration::ZERO).unwrap().data,
+        Some(ForgetCheck::not_checked(ForgetCheckReason::IndexBusy))
+    );
+    fs::remove_file(&journal).unwrap();
+
+    let db = ctx.index_dir.join(DATABASE);
+    leave_in_wal(&db);
+    let before = snapshot_tree(&ctx.index_dir);
+    assert_eq!(
+        forget_check(&listing, Duration::ZERO).unwrap().data,
+        Some(ForgetCheck::not_checked(ForgetCheckReason::IndexBusy))
+    );
+    assert_eq!(snapshot_tree(&ctx.index_dir), before);
+
+    fs::remove_file(&db).unwrap();
+    assert_eq!(
+        forget_check(&listing, Duration::ZERO).unwrap().data,
+        Some(ForgetCheck::not_checked(ForgetCheckReason::IndexBusy))
+    );
+}
+
+#[test]
+fn forget_check_reports_index_unavailable_and_rejects_unsafe_index_dir_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = support::context(dir.path());
+    claude(&ctx, SHOWN, "harmless");
+    index_all(&ctx);
+    let listing = holding_ids(&ctx, &[HIDDEN]);
+    forget(&listing, &waiting(WAIT)).unwrap();
+
+    let symlink_index = dir.path().join("index-link");
+    std::os::unix::fs::symlink(&ctx.index_dir, &symlink_index).unwrap();
+    let mut bad = listing.clone();
+    bad.index_dir = symlink_index;
+    assert!(matches!(
+        forget_check(&bad, Duration::ZERO),
+        Err(Error::InvalidArgument(_))
+    ));
+
+    let mut overlapping = listing.clone();
+    overlapping.index_dir = ctx.roots.claude_projects.join("nested-index");
+    assert!(matches!(
+        forget_check(&overlapping, Duration::ZERO),
+        Err(Error::InvalidArgument(_))
+    ));
+
+    {
+        let _locked = Locked::new(&ctx.index_dir);
+        assert_eq!(
+            forget_check(&listing, Duration::ZERO).unwrap().data,
+            Some(ForgetCheck::not_checked(
+                ForgetCheckReason::IndexUnavailable
+            ))
+        );
+    }
+
+    fs::set_permissions(&ctx.index_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(
+        forget_check(&listing, Duration::ZERO).unwrap().data,
+        Some(ForgetCheck::not_checked(
+            ForgetCheckReason::IndexUnavailable
+        ))
+    );
+    fs::set_permissions(&ctx.index_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+    {
+        let _locked = Locked::new(&ctx.index_dir.join("exclusions.json"));
+        assert_eq!(
+            forget_check(&listing, Duration::ZERO).unwrap().data,
+            Some(ForgetCheck::not_checked(
+                ForgetCheckReason::IndexUnavailable
+            ))
+        );
+    }
+
+    let writer_lock = ctx.index_dir.join("writer.lock");
+    let writer_lock_bytes = fs::read(&writer_lock).unwrap();
+    fs::remove_file(&writer_lock).unwrap();
+    assert_eq!(
+        forget_check(&listing, Duration::ZERO).unwrap().data,
+        Some(ForgetCheck::not_checked(
+            ForgetCheckReason::IndexUnavailable
+        ))
+    );
+    fs::write(&writer_lock, writer_lock_bytes).unwrap();
+    fs::set_permissions(&writer_lock, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let db = ctx.index_dir.join(DATABASE);
+    fs::write(&db, b"not a sqlite database").unwrap();
+    fs::set_permissions(&db, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(
+        forget_check(&listing, Duration::ZERO).unwrap().data,
+        Some(ForgetCheck::not_checked(
+            ForgetCheckReason::IndexUnavailable
+        ))
+    );
+
+    fs::write(&db, b"").unwrap();
+    fs::set_permissions(&db, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(
+        forget_check(&listing, Duration::ZERO).unwrap().data,
+        Some(ForgetCheck::not_checked(
+            ForgetCheckReason::IndexUnavailable
+        ))
+    );
+}

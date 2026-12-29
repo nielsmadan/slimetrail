@@ -273,6 +273,57 @@ pub struct ForgetStats {
     /// Files in the index directory that slimetrail does not know, which it leaves alone.
     pub unrecognized_files: Vec<String>,
 }
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ForgetCheckStatus {
+    Clear,
+    Holds,
+    NotChecked,
+}
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ForgetCheckReason {
+    NotCleared,
+    OtherIndexVersions,
+    IndexBusy,
+    IndexUnavailable,
+}
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForgetCheck {
+    pub status: ForgetCheckStatus,
+    pub sessions: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<ForgetCheckReason>,
+}
+impl ForgetCheck {
+    #[must_use]
+    pub const fn clear() -> Self {
+        Self {
+            status: ForgetCheckStatus::Clear,
+            sessions: Some(0),
+            reason: None,
+        }
+    }
+    #[must_use]
+    pub const fn holds(sessions: u64) -> Self {
+        if sessions == 0 {
+            return Self::clear();
+        }
+        Self {
+            status: ForgetCheckStatus::Holds,
+            sessions: Some(sessions),
+            reason: None,
+        }
+    }
+    #[must_use]
+    pub const fn not_checked(reason: ForgetCheckReason) -> Self {
+        Self {
+            status: ForgetCheckStatus::NotChecked,
+            sessions: None,
+            reason: Some(reason),
+        }
+    }
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Projection {
     pub index_bytes: u64,

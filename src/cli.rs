@@ -16,7 +16,7 @@ use slimetrail::{
         EntryDto, ReadDataDto, SearchDataDto, SearchHitDtoWithSnippets, SessionDto,
         SessionsDataDto, TimelineDataDto,
     },
-    entries, forget, read, refresh, resolve_roots, search, sessions, tail, timeline,
+    entries, forget, forget_check, read, refresh, resolve_roots, search, sessions, tail, timeline,
 };
 use std::{
     borrow::Cow,
@@ -37,6 +37,7 @@ mod search_worker;
 const INTERACTIVE_BUILD_MS: u64 = 120_000;
 const BATCH_BUILD_MS: u64 = 20_000;
 const FORGET_WAIT: Duration = Duration::from_secs(60);
+const FORGET_CHECK_WAIT: Duration = Duration::from_secs(5);
 const PATTERN_FILE_BYTES: usize = 16 * (1 << 20);
 const PATTERN_LINE_BYTES: usize = 64 * (1 << 10);
 
@@ -392,7 +393,13 @@ enum Command {
         coverage: Option<Coverage>,
     },
     #[command(about = "Delete the sessions on the exclusion list from the search index")]
-    Forget,
+    Forget {
+        #[arg(
+            long,
+            help = "Check whether the index still holds listed sessions without writing or scrubbing"
+        )]
+        check: bool,
+    },
     #[command(about = "List session metadata")]
     Sessions,
     #[command(about = "Stream entries from a session")]
@@ -536,7 +543,7 @@ fn execute(
     let is_json = cli.common.format == "json";
     let indexing = matches!(cli.command, Command::Index { .. });
     let interactive = !indexing && !is_json && !env.contains_key("CI") && terminal.tty;
-    if matches!(cli.command, Command::Forget) {
+    if matches!(cli.command, Command::Forget { .. }) {
         if exclusions.is_none() {
             return Err(Error::InvalidArgument(
                 "forget needs an exclusion list from --exclude-file or exclude_file in the config file"
@@ -674,12 +681,16 @@ fn execute(
         }
         Command::RefreshSearchIndex { .. } => unreachable!(),
         Command::Index { .. } => emit(out, &refresh(&ctx, &filter.agents, &refreshing)?, is_json),
-        Command::Forget => {
-            let options = ForgetOptions {
-                wait: FORGET_WAIT,
-                observer: Some(&stderr),
-            };
-            emit(out, &forget(&ctx, &options)?, is_json)
+        Command::Forget { check } => {
+            if *check {
+                emit(out, &forget_check(&ctx, FORGET_CHECK_WAIT)?, is_json)
+            } else {
+                let options = ForgetOptions {
+                    wait: FORGET_WAIT,
+                    observer: Some(&stderr),
+                };
+                emit(out, &forget(&ctx, &options)?, is_json)
+            }
         }
         Command::Sessions => {
             let result = gated(&ctx, refreshing, &mut gate, |ctx, refreshing| {

@@ -1,8 +1,8 @@
 use crate::{
-    Agent, Archived, Context, Diagnostic, Entry, Envelope, Error, Filter, ForgetOptions,
-    ForgetStats, IndexStats, ReadOptions, ReadPage, RefreshOptions, Result, Scope, SearchHit,
-    SearchHitWithSnippets, SearchOptions, SearchResult, SearchResultWithSnippets, Session,
-    SessionKey, TailOptions, TailResult, TimelineOptions, TimelineResult,
+    Agent, Archived, Context, Diagnostic, Entry, Envelope, Error, Filter, ForgetCheck,
+    ForgetOptions, ForgetStats, IndexStats, ReadOptions, ReadPage, RefreshOptions, Result, Scope,
+    SearchHit, SearchHitWithSnippets, SearchOptions, SearchResult, SearchResultWithSnippets,
+    Session, SessionKey, TailOptions, TailResult, TimelineOptions, TimelineResult,
     index::{
         COVERAGE_REBUILD_PENDING, IndexSession, REFRESH_IN_PROGRESS, Refreshed,
         estimate::INDEX_REQUIRED,
@@ -12,6 +12,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ops::{ControlFlow, RangeInclusive},
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 #[doc(hidden)]
@@ -33,6 +34,15 @@ pub fn forget(ctx: &Context, options: &ForgetOptions<'_>) -> Result<Envelope<For
         incomplete: false,
         diagnostics: Vec::new(),
         data: Some(crate::index::forget(ctx, options)?),
+    })
+}
+
+pub fn forget_check(ctx: &Context, wait: Duration) -> Result<Envelope<ForgetCheck>> {
+    Ok(Envelope {
+        version: 1,
+        incomplete: false,
+        diagnostics: Vec::new(),
+        data: Some(crate::index::forget_check(ctx, wait)?),
     })
 }
 

@@ -143,7 +143,7 @@ pub(super) fn validate(ctx: &Context, resolved: &crate::roots::ResolvedStores) -
     validate_destination(ctx, resolved, &ctx.index_dir, "index")
 }
 
-pub(super) fn validate_destination(
+pub(super) fn validate_path(
     ctx: &Context,
     resolved: &crate::roots::ResolvedStores,
     destination: &Path,
@@ -183,6 +183,16 @@ pub(super) fn validate_destination(
             }
         }
     }
+    Ok(index)
+}
+
+pub(super) fn validate_destination(
+    ctx: &Context,
+    resolved: &crate::roots::ResolvedStores,
+    destination: &Path,
+    label: &str,
+) -> Result<PathBuf> {
+    let index = validate_path(ctx, resolved, destination, label)?;
     directory(&index)?;
     Ok(index)
 }
@@ -237,6 +247,28 @@ fn poll(file: &File, path: &Path, mode: &Mode, timeout: Duration) -> Result<bool
 pub(super) fn exclusive(path: &Path, timeout: Duration) -> Result<Option<File>> {
     let file = lock_file(path)?;
     Ok(poll(&file, path, &Mode::Exclusive, timeout)?.then_some(file))
+}
+
+pub(super) enum ExistingLock {
+    Missing,
+    Acquired(File),
+    Busy,
+}
+
+pub(super) fn try_shared_existing(path: &Path, timeout: Duration) -> Result<ExistingLock> {
+    if !check_file(path)? {
+        return Ok(ExistingLock::Missing);
+    }
+    let file = match OpenOptions::new().read(true).open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ExistingLock::Missing),
+        Err(e) => return Err(io(path, e)),
+    };
+    if poll(&file, path, &Mode::Shared, timeout)? {
+        Ok(ExistingLock::Acquired(file))
+    } else {
+        Ok(ExistingLock::Busy)
+    }
 }
 
 pub(super) const LIFECYCLE: &str = "lifecycle.lock";

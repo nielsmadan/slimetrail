@@ -1,7 +1,7 @@
 use super::{STAGING, lock, postings, schema, search_refresh, store};
 use crate::{
-    Agent, Context, Error, Exclusions, ForgetOptions, ForgetStats, Observer, RefreshEvent, Result,
-    Roots, SessionKey,
+    Agent, Context, Error, Exclusions, ForgetCheck, ForgetCheckReason, ForgetOptions, ForgetStats,
+    Observer, RefreshEvent, Result, Roots, SessionKey,
     exclude::{Matches, MultiMatcher},
     roots::{AgentRoots, ResolvedStores},
 };
@@ -11,6 +11,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::{ErrorKind, Write},
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -580,4 +581,148 @@ fn purge(
     transaction.commit()?;
     postings::merge(&connection)?;
     schema::replace_with_copy(connection, directory, staging)
+}
+
+pub(crate) fn check(ctx: &Context, wait: Duration) -> Result<ForgetCheck> {
+    if ctx.exclusions.is_empty() {
+        return Ok(ForgetCheck::clear());
+    }
+    let resolved = ResolvedStores::resolve(ctx)?;
+    let directory = match lock::validate_path(ctx, &resolved, &ctx.index_dir, "index") {
+        Ok(directory) => directory,
+        Err(Error::Io { .. }) => {
+            return Ok(ForgetCheck::not_checked(
+                ForgetCheckReason::IndexUnavailable,
+            ));
+        }
+        Err(error) => return Err(error),
+    };
+    let meta = match fs::symlink_metadata(&directory) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(ForgetCheck::clear()),
+        Err(_) => {
+            return Ok(ForgetCheck::not_checked(
+                ForgetCheckReason::IndexUnavailable,
+            ));
+        }
+    };
+    if !meta.is_dir() || meta.permissions().mode() & 0o777 != 0o700 {
+        return Ok(ForgetCheck::not_checked(
+            ForgetCheckReason::IndexUnavailable,
+        ));
+    }
+    Ok(check_directory(&directory, &ctx.exclusions, wait))
+}
+
+fn check_directory(directory: &Path, exclusions: &Exclusions, wait: Duration) -> ForgetCheck {
+    let started = Instant::now();
+    let lifecycle_path = directory.join(lock::LIFECYCLE);
+    let writer_path = directory.join(lock::WRITER);
+    let lifecycle = match lock::try_shared_existing(&lifecycle_path, wait) {
+        Ok(lock::ExistingLock::Missing) => None,
+        Ok(lock::ExistingLock::Acquired(file)) => Some(file),
+        Ok(lock::ExistingLock::Busy) => {
+            return ForgetCheck::not_checked(ForgetCheckReason::IndexBusy);
+        }
+        Err(_) => return ForgetCheck::not_checked(ForgetCheckReason::IndexUnavailable),
+    };
+    let left = wait.saturating_sub(started.elapsed());
+    let writer = match lock::try_shared_existing(&writer_path, left) {
+        Ok(lock::ExistingLock::Missing) => None,
+        Ok(lock::ExistingLock::Acquired(file)) => Some(file),
+        Ok(lock::ExistingLock::Busy) => {
+            return ForgetCheck::not_checked(ForgetCheckReason::IndexBusy);
+        }
+        Err(_) => return ForgetCheck::not_checked(ForgetCheckReason::IndexUnavailable),
+    };
+
+    if let Some(reason) = staging_state(&directory.join(STAGING)) {
+        return ForgetCheck::not_checked(reason);
+    }
+    if schema::preflight(directory).is_err() {
+        return ForgetCheck::not_checked(ForgetCheckReason::IndexUnavailable);
+    }
+    match schema::others(directory) {
+        Ok(others) if !others.is_empty() => {
+            return ForgetCheck::not_checked(ForgetCheckReason::OtherIndexVersions);
+        }
+        Ok(_) => {}
+        Err(_) => return ForgetCheck::not_checked(ForgetCheckReason::IndexUnavailable),
+    }
+    match schema::has_active_sidecars(directory) {
+        Ok(true) => return ForgetCheck::not_checked(ForgetCheckReason::IndexBusy),
+        Ok(false) => {}
+        Err(_) => return ForgetCheck::not_checked(ForgetCheckReason::IndexUnavailable),
+    }
+    if lifecycle.is_none() || writer.is_none() {
+        return match schema::leftover(directory) {
+            Ok(false) => ForgetCheck::clear(),
+            Ok(true) => {
+                let started_concurrently = exists(&lifecycle_path).unwrap_or(false)
+                    && exists(&writer_path).unwrap_or(false);
+                ForgetCheck::not_checked(if started_concurrently {
+                    ForgetCheckReason::IndexBusy
+                } else {
+                    ForgetCheckReason::IndexUnavailable
+                })
+            }
+            Err(_) => ForgetCheck::not_checked(ForgetCheckReason::IndexUnavailable),
+        };
+    }
+    let connection = match schema::open_immutable(directory) {
+        Ok(schema::ImmutableOpen::Missing) => {
+            return match schema::leftover(directory) {
+                Ok(false) => ForgetCheck::clear(),
+                Ok(true) => ForgetCheck::not_checked(ForgetCheckReason::IndexBusy),
+                Err(_) => ForgetCheck::not_checked(ForgetCheckReason::IndexUnavailable),
+            };
+        }
+        Ok(schema::ImmutableOpen::Uninitialized) | Err(_) => {
+            return ForgetCheck::not_checked(ForgetCheckReason::IndexUnavailable);
+        }
+        Ok(schema::ImmutableOpen::OtherVersion) => {
+            return ForgetCheck::not_checked(ForgetCheckReason::OtherIndexVersions);
+        }
+        Ok(schema::ImmutableOpen::Open(connection)) => connection,
+    };
+    let Ok(guards) = guards(&connection, exclusions) else {
+        return ForgetCheck::not_checked(ForgetCheckReason::IndexUnavailable);
+    };
+    let Ok(found) = listed(&connection, exclusions, &guards) else {
+        return ForgetCheck::not_checked(ForgetCheckReason::IndexUnavailable);
+    };
+    let sessions: BTreeSet<_> = found.rows.into_iter().map(|row| row.key).collect();
+    if !sessions.is_empty() {
+        return ForgetCheck::holds(sessions.len() as u64);
+    }
+    let Ok(seq) = schema::refresh_seq(&connection) else {
+        return ForgetCheck::not_checked(ForgetCheckReason::IndexUnavailable);
+    };
+    let Ok(known) = recorded(directory, seq) else {
+        return ForgetCheck::not_checked(ForgetCheckReason::IndexUnavailable);
+    };
+    if known.covers(exclusions) {
+        ForgetCheck::clear()
+    } else {
+        ForgetCheck::not_checked(ForgetCheckReason::NotCleared)
+    }
+}
+
+fn staging_state(staging: &Path) -> Option<ForgetCheckReason> {
+    match fs::symlink_metadata(staging) {
+        Err(e) if e.kind() == ErrorKind::NotFound => None,
+        Err(_) => Some(ForgetCheckReason::IndexUnavailable),
+        Ok(meta) if !meta.is_dir() || meta.permissions().mode() & 0o777 != 0o700 => {
+            Some(ForgetCheckReason::IndexUnavailable)
+        }
+        Ok(_) => fs::read_dir(staging).map_or(
+            Some(ForgetCheckReason::IndexUnavailable),
+            |mut entries| {
+                entries.next().map(|entry| match entry {
+                    Ok(_) => ForgetCheckReason::IndexBusy,
+                    Err(_) => ForgetCheckReason::IndexUnavailable,
+                })
+            },
+        ),
+    }
 }

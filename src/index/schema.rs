@@ -381,6 +381,83 @@ pub(super) fn existing(directory: &Path) -> Result<Option<Connection>> {
     flagged(directory, OpenFlags::SQLITE_OPEN_READ_ONLY)
 }
 
+pub(super) enum ImmutableOpen {
+    Missing,
+    Uninitialized,
+    OtherVersion,
+    Open(Connection),
+}
+
+pub(super) fn has_active_sidecars(directory: &Path) -> Result<bool> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    for suffix in ["-wal", "-journal"] {
+        let path = directory.join(format!("{DATABASE}{suffix}"));
+        match fs::symlink_metadata(&path) {
+            Ok(meta)
+                if meta.is_file()
+                    && meta.nlink() == 1
+                    && meta.permissions().mode() & 0o777 == 0o600 =>
+            {
+                if meta.len() > 0 {
+                    return Ok(true);
+                }
+            }
+            Ok(meta) if meta.nlink() == 0 => {}
+            Ok(_) => {
+                return Err(Error::InvalidArgument(
+                    "index files must be private regular files with mode 0600".into(),
+                ));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(io(&path, e)),
+        }
+    }
+    Ok(false)
+}
+
+fn immutable_uri(path: &Path) -> Result<String> {
+    let raw = path
+        .to_str()
+        .ok_or_else(|| Error::InvalidArgument("index path is not valid UTF-8".into()))?;
+    let mut encoded = String::with_capacity(raw.len() + 22);
+    encoded.push_str("file://");
+    for ch in raw.chars() {
+        match ch {
+            '%' => encoded.push_str("%25"),
+            '?' => encoded.push_str("%3F"),
+            '#' => encoded.push_str("%23"),
+            _ => encoded.push(ch),
+        }
+    }
+    encoded.push_str("?immutable=1");
+    Ok(encoded)
+}
+
+pub(super) fn open_immutable(directory: &Path) -> Result<ImmutableOpen> {
+    let path = directory.join(DATABASE);
+    if !check_file(&path)? {
+        return Ok(ImmutableOpen::Missing);
+    }
+    let uri = immutable_uri(&path)?;
+    let connection = Connection::open_with_flags(
+        uri,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_URI
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    match version(&connection)? {
+        0 => Ok(ImmutableOpen::Uninitialized),
+        VERSION => {
+            if layout(&connection)? == LAYOUT {
+                Ok(ImmutableOpen::Open(connection))
+            } else {
+                Ok(ImmutableOpen::OtherVersion)
+            }
+        }
+        _ => Ok(ImmutableOpen::OtherVersion),
+    }
+}
+
 pub(super) fn editable(directory: &Path) -> Result<Option<Connection>> {
     flagged(directory, OpenFlags::SQLITE_OPEN_READ_WRITE)
 }
@@ -501,5 +578,31 @@ mod tests {
                 locked: true,
             }
         );
+    }
+
+    #[test]
+    fn immutable_uri_encodes_reserved_uri_characters_and_opens_without_sidecars() {
+        let dir = tempfile::tempdir().unwrap();
+        let tricky = dir.path().join("dir %?# space");
+        fs::create_dir(&tricky).unwrap();
+        fs::set_permissions(&tricky, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+        let db = tricky.join(DATABASE);
+        let uri = immutable_uri(&db).unwrap();
+        assert!(uri.starts_with("file://"));
+        assert!(uri.ends_with("?immutable=1"));
+        assert!(uri.contains("%25%3F%23"));
+
+        let conn = Connection::open(&db).unwrap();
+        enter_wal(&conn).unwrap();
+        create(&conn).unwrap();
+        conn.close().unwrap();
+        fs::set_permissions(&db, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+        assert!(!tricky.join(format!("{DATABASE}-wal")).exists());
+        assert!(!tricky.join(format!("{DATABASE}-shm")).exists());
+
+        let opened = open_immutable(&tricky).unwrap();
+        assert!(matches!(opened, ImmutableOpen::Open(_)));
+        assert!(!tricky.join(format!("{DATABASE}-wal")).exists());
+        assert!(!tricky.join(format!("{DATABASE}-shm")).exists());
     }
 }
