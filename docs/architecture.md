@@ -473,11 +473,11 @@ Timeline selects event metadata only, retaining in-window events and missing-tim
 ## Private SQLite snapshots
 
 SQLite can create or modify sidecars even with `mode=ro`. Slugline opens only private copies through
-SQLite. Its `sources::sqlite` captures the DB, WAL, SHM and rollback journal metadata. With
-exclusions, it copies the DB and any WAL from retained handles. Otherwise it uses
-`std::fs::copy`, which can use APFS clones or Linux reflinks. The copy must match the captured
-length. Slugline checks both paths and handles for replacement or churn and retries once on
-failure. It leaves SHM contents behind and rejects nonempty rollback journals.
+SQLite. Its `sources::sqlite` captures the DB, WAL, SHM and rollback journal metadata and copies
+the DB and any WAL from retained handles. On macOS it clones each file where the filesystem allows
+it, and otherwise streams the contents. The copy must match the captured length. Slugline checks
+both paths and handles for replacement or churn and retries once on failure. It leaves SHM contents
+behind and rejects nonempty rollback journals.
 
 Snapshots live in private 0700 directories under the session's staging directory, with 0600 files.
 Slugline opens the copy read-write for WAL recovery with `trusted_schema=OFF` and then enables
