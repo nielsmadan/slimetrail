@@ -1,4 +1,5 @@
 use super::{
+    hooks,
     lock::{self, check_file, io},
     postings,
 };
@@ -14,6 +15,7 @@ use std::{
 pub const VERSION: u32 = 10;
 pub const DATABASE: &str = "index-v10.sqlite3";
 const LAYOUT: i32 = 2;
+const RECLAIM_PAGES: u32 = 4000;
 const SIDECARS: [&str; 3] = ["-wal", "-shm", "-journal"];
 
 const SCHEMA: &str = "
@@ -69,12 +71,19 @@ CREATE TABLE IF NOT EXISTS secure_writes(id INTEGER PRIMARY KEY CHECK(id=1), ref
 CREATE TRIGGER IF NOT EXISTS secure_writes_rebuild AFTER UPDATE OF coverage_pending ON settings BEGIN DELETE FROM secure_writes; END;
 ";
 
+// Builds before `secure_delete=ON` clear sessions without advancing `refresh_seq`, but each of them
+// updates every run first.
+const SECURE_WRITES_GUARD: &str = "
+CREATE TRIGGER IF NOT EXISTS secure_writes_guard AFTER UPDATE ON refresh_runs WHEN (SELECT secure_delete FROM pragma_secure_delete)<>1 BEGIN DELETE FROM secure_writes; END;
+";
+
 pub(super) const DOCUMENTS_DELETE: &str = "CREATE TRIGGER documents_delete AFTER DELETE ON search_documents BEGIN DELETE FROM search_fts WHERE rowid=old.document_id; END;";
 
 fn create(connection: &Connection) -> Result<()> {
     connection.execute_batch(SCHEMA)?;
     ensure_policies(connection)?;
     mark_secure_written(connection, 0)?;
+    connection.execute_batch(SECURE_WRITES_GUARD)?;
     connection.execute_batch(DOCUMENTS_DELETE)?;
     connection.pragma_update(None, "application_id", LAYOUT)?;
     connection.pragma_update(None, "user_version", VERSION)?;
@@ -218,16 +227,35 @@ pub(super) fn ensure_policies(connection: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn has_table(connection: &Connection, name: &str) -> Result<bool> {
+fn has(connection: &Connection, kind: &str, name: &str) -> Result<bool> {
     Ok(connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
-        [name],
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type=?1 AND name=?2)",
+        [kind, name],
         |r| r.get(0),
     )?)
 }
 
+fn has_table(connection: &Connection, name: &str) -> Result<bool> {
+    has(connection, "table", name)
+}
+
 pub(super) fn has_policies(connection: &Connection) -> Result<bool> {
     has_table(connection, "policies")
+}
+
+/// Installs the trigger that keeps `secure_writes` true while older builds share the index. Without
+/// it the row counts only if the index is `known_clean`: an older build may have stopped half-way.
+pub(super) fn guard_secure_writes(connection: &Connection, known_clean: bool) -> Result<()> {
+    if has(connection, "trigger", "secure_writes_guard")?
+        || !has_table(connection, "secure_writes")?
+    {
+        return Ok(());
+    }
+    if !known_clean {
+        connection.execute("DELETE FROM secure_writes", [])?;
+    }
+    connection.execute_batch(SECURE_WRITES_GUARD)?;
+    Ok(())
 }
 
 pub(super) fn is_secure_written(connection: &Connection) -> Result<bool> {
@@ -548,12 +576,45 @@ fn checkpoint_truncate(connection: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// The caller must be the only process using the index.
-pub(super) fn finalize_in_place(connection: Connection, directory: &Path) -> Result<()> {
-    let freelist: i64 = connection.query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
-    if freelist != 0 {
+pub(super) fn size(connection: &Connection) -> Result<u64> {
+    let pages = |pragma: &str| connection.query_row(pragma, [], |r| r.get::<_, u64>(0));
+    Ok(pages("PRAGMA page_count")? * pages("PRAGMA page_size")?)
+}
+
+pub(super) fn free_pages(connection: &Connection) -> Result<u64> {
+    Ok(connection.query_row("PRAGMA freelist_count", [], |r| r.get(0))?)
+}
+
+pub(super) fn reclaim(connection: &Connection) -> Result<()> {
+    vacuum(connection, "PRAGMA incremental_vacuum")
+}
+
+pub(super) fn reclaim_part(connection: &Connection) -> Result<()> {
+    let before = free_pages(connection)?;
+    vacuum(
+        connection,
+        &format!("PRAGMA incremental_vacuum({RECLAIM_PAGES})"),
+    )?;
+    if free_pages(connection)? >= before {
         return Err(Error::ExclusionsRemain);
     }
+    Ok(())
+}
+
+fn vacuum(connection: &Connection, pragma: &str) -> Result<()> {
+    let mut statement = connection.prepare(pragma)?;
+    let mut rows = statement.query([])?;
+    while rows.next()?.is_some() {}
+    Ok(())
+}
+
+/// The caller must be the only process using the index.
+pub(super) fn finalize_in_place(connection: Connection, directory: &Path) -> Result<()> {
+    reclaim(&connection)?;
+    if free_pages(&connection)? != 0 {
+        return Err(Error::ExclusionsRemain);
+    }
+    postings::check_docsize(&connection)?;
     checkpoint_truncate(&connection)?;
     connection.close().map_err(|(_, error)| error)?;
     if has_active_sidecars(directory)? {
@@ -593,9 +654,10 @@ pub(super) fn replace_with_copy(
     )?;
     let tx = fresh.transaction()?;
     mark_secure_written(&tx, refresh_seq(&tx)?)?;
+    tx.execute_batch(SECURE_WRITES_GUARD)?;
     tx.commit()?;
     enter_wal(&fresh)?;
-    postings::check(&fresh)?;
+    postings::check_docsize(&fresh)?;
     fresh.close().map_err(|(_, error)| error)?;
     fs::File::open(&copy)
         .and_then(|file| file.sync_all())
@@ -604,6 +666,7 @@ pub(super) fn replace_with_copy(
     for suffix in SIDECARS {
         remove(&directory.join(format!("{DATABASE}{suffix}")))?;
     }
+    hooks::reached("copied");
     fs::rename(&copy, &path).map_err(|e| io(&path, e))
 }
 
@@ -633,6 +696,31 @@ pub(super) fn prune(directory: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn with_free_pages(auto_vacuum: &str) -> Connection {
+        let connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(&format!(
+                "PRAGMA auto_vacuum={auto_vacuum}; CREATE TABLE t(b);
+                INSERT INTO t SELECT zeroblob(20000000); DELETE FROM t;"
+            ))
+            .unwrap();
+        connection
+    }
+
+    #[test]
+    fn free_pages_are_reclaimed_in_parts() {
+        let connection = with_free_pages("INCREMENTAL");
+        let before = free_pages(&connection).unwrap();
+        reclaim_part(&connection).unwrap();
+        assert_eq!(free_pages(&connection).unwrap(), before - 4000);
+    }
+
+    #[test]
+    fn reclaiming_reports_free_pages_that_stay() {
+        let part = reclaim_part(&with_free_pages("NONE"));
+        assert!(matches!(part, Err(Error::ExclusionsRemain)));
+    }
 
     #[test]
     fn configured_coverage_applies_until_the_index_holds_data() {

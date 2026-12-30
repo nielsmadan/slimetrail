@@ -14,7 +14,7 @@ pub(crate) fn tail(
     options: &TailOptions,
 ) -> Result<Envelope<TailResult>> {
     let resolved = crate::roots::ResolvedStores::resolve(ctx)?;
-    scrub::ensure_existing(ctx, &resolved, lock::default_wait())?;
+    scrub::ensure_existing(ctx, &resolved, scrub::Limits::query(lock::default_wait()))?;
     crate::exclude::check(&ctx.exclusions, key)?;
     let needs_db_staging = matches!(
         key.agent,

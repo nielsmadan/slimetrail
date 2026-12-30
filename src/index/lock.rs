@@ -1,3 +1,4 @@
+use super::hooks;
 use crate::{
     Agent, Context, Error, Result,
     hex::hex,
@@ -274,21 +275,8 @@ pub(super) fn try_shared_existing(path: &Path, timeout: Duration) -> Result<Exis
 pub(super) const LIFECYCLE: &str = "lifecycle.lock";
 pub(crate) const WAIT: Duration = Duration::from_secs(60);
 
-#[cfg(feature = "test-hooks")]
 pub(crate) fn default_wait() -> Duration {
-    std::env::var("SLIMETRAIL_TEST_LOCK_WAIT_MS")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .map_or(WAIT, Duration::from_millis)
-}
-
-#[cfg(not(feature = "test-hooks"))]
-pub(crate) const fn default_wait() -> Duration {
-    WAIT
-}
-
-pub(super) fn alone(directory: &Path, timeout: Duration) -> Result<Option<File>> {
-    exclusive(&directory.join(LIFECYCLE), timeout)
+    hooks::number("SLIMETRAIL_TEST_LOCK_WAIT_MS").map_or(WAIT, Duration::from_millis)
 }
 
 pub(super) struct Lease {
@@ -309,32 +297,41 @@ impl Lease {
         }
     }
 
-    /// Runs `work` exclusively. A timeout returns `None` with the shared lock restored. An error can leave the lease unlocked.
-    pub(super) fn alone<T>(
+    /// Runs `work` with the lock held exclusively. A timeout returns `None`. The lease is unlocked
+    /// afterwards, also after an error.
+    pub(super) fn exclusively<T>(
         &self,
         directory: &Path,
         timeout: Duration,
         work: impl FnOnce() -> Result<T>,
     ) -> Result<Option<T>> {
         let path = directory.join(LIFECYCLE);
-        let started = Instant::now();
-        self.file.unlock().map_err(|e| io(&path, e))?;
-        let done = if poll(&self.file, &path, &Mode::Exclusive, timeout)? {
-            let done = work();
-            self.file.unlock().map_err(|e| io(&path, e))?;
-            Some(done?)
-        } else {
-            None
-        };
-        let restore = if done.is_some() {
-            timeout
-        } else {
-            timeout.saturating_sub(started.elapsed())
-        };
-        if !poll(&self.file, &path, &Mode::Shared, restore)? {
-            return Err(Error::IndexBusy);
+        self.release(directory)?;
+        if !poll(&self.file, &path, &Mode::Exclusive, timeout)? {
+            return Ok(None);
         }
-        Ok(done)
+        let done = work();
+        self.release(directory)?;
+        done.map(Some)
+    }
+
+    pub(super) fn release(&self, directory: &Path) -> Result<()> {
+        self.file
+            .unlock()
+            .map_err(|e| io(&directory.join(LIFECYCLE), e))
+    }
+
+    pub(super) fn resume(&self, directory: &Path, timeout: Duration) -> Result<()> {
+        if poll(
+            &self.file,
+            &directory.join(LIFECYCLE),
+            &Mode::Shared,
+            timeout,
+        )? {
+            Ok(())
+        } else {
+            Err(Error::IndexBusy)
+        }
     }
 
     pub(super) fn acquire(
@@ -477,7 +474,7 @@ const OWNER: &str = "owner.lock";
 
 pub(super) struct Staging {
     pub(super) path: PathBuf,
-    _owner: File,
+    owner: File,
 }
 
 impl Staging {
@@ -509,7 +506,18 @@ impl Staging {
         let path = staging.join(format!("proc-{}-{suffix}", std::process::id()));
         let temporary = temporary.keep();
         fs::rename(&temporary, &path).map_err(|e| io(&path, e))?;
-        Ok(Self { path, _owner: file })
+        Ok(Self { path, owner: file })
+    }
+
+    /// Puts the directory back after another process has cleared it.
+    pub(super) fn restore(&mut self, staging: &Path) -> Result<()> {
+        if fs::symlink_metadata(&self.path).is_ok() {
+            return Ok(());
+        }
+        let mut fresh = Self::create(staging)?;
+        fs::rename(&fresh.path, &self.path).map_err(|e| io(&self.path, e))?;
+        std::mem::swap(&mut self.owner, &mut fresh.owner);
+        Ok(())
     }
 }
 
@@ -530,7 +538,7 @@ impl Drop for Staging {
 
 #[cfg(test)]
 mod tests {
-    use super::sweep_listed;
+    use super::{Staging, clear, sweep, sweep_listed};
     use std::os::unix::fs::DirBuilderExt;
 
     #[test]
@@ -552,5 +560,16 @@ mod tests {
         let own = root.join("proc-3-own");
         sweep_listed(vec![gone, dead.clone()], &own).unwrap();
         assert!(!dead.exists());
+    }
+
+    #[test]
+    fn a_restored_folder_still_belongs_to_its_process() {
+        let temp = tempfile::tempdir().unwrap();
+        let staging = temp.path().join("staging");
+        let mut own = Staging::create(&staging).unwrap();
+        clear(&staging, None).unwrap();
+        own.restore(&staging).unwrap();
+        sweep(&staging, &staging).unwrap();
+        assert!(own.path.is_dir());
     }
 }

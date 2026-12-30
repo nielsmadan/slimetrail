@@ -206,13 +206,48 @@ links within each namespace. Each ancestor is checked against Slugline's list. A
 unindexed parent still counts.
 
 `src/index/scrub.rs` clears the index before `IndexSession::open` takes its shared lock. `tail`
-checks an existing index. `slimetrail forget` forces a scrub for a nonempty list. Under an exclusive
-`lifecycle.lock`, the scrub checks each namespace using its stored roots (either legacy `Roots` or
-per-agent `AgentRoots`). It removes matching sources and diagnostics, using `matching_path` for
-stored paths and `mentioned_in` for text such as a `#session=` locator. It merges FTS5 segments,
-checks a `VACUUM INTO` copy and removes the checkpointed WAL before replacing the file. Other index
-versions and leftover staging are removed. Queued background jobs inherit both exclusions and
-configured `[stores]`. A worker rechecks the queue after opening the index.
+checks an existing index. `slimetrail forget` forces a rewrite for a nonempty list. `Clearing` runs
+the same steps for all of them:
+
+1. Under an exclusive `lifecycle.lock`, it checks each namespace using its stored roots (either
+   legacy `Roots` or per-agent `AgentRoots`) and removes matching sources and diagnostics, using
+   `matching_path` for stored paths and `mentioned_in` for text such as a `#session=` locator. Other
+   index versions and leftover staging are removed.
+   If it removes a row, it takes back the whole `exclusions.json` first.
+2. While a segment still has deleted rows, it merges FTS5 segments in parts of 4,000 pages. It holds
+   `writer.lock` and shares `lifecycle.lock`, and gives both up about once a second, so readers and
+   writers go on and several processes can take turns. Each part is a committed transaction. FTS5
+   keeps the position in its structure record, so the next process goes on where a killed one
+   stopped, also after a writer has added text. A merge of fewer than four segments cannot do that, so
+   it keeps `writer.lock`. Rows that a writer deletes meanwhile need another pass. That pass keeps
+   `writer.lock` too, so it is the last one.
+3. `postings::check` reads every leaf page of the full-text index beside other readers and requires
+   a stored document for each posting. It keeps `writer.lock`. The result counts only for the
+   structure record it was made for. A drop that removed no listed row skips this step unless a copy
+   follows.
+4. Under the exclusive lock again, it repeats step 1, returns to step 2 or 3 if the full-text index
+   has changed, and finishes. In place, that means removing the last free pages, checking segments
+   and `search_fts_docsize` ownership, truncating the WAL and syncing the file. If `secure_writes` is
+   not current, or for `forget`, it puts a `VACUUM INTO` copy in place of the file instead. Nobody
+   else can use the index during the copy.
+
+A session that waits for `writer.lock` closes its connection and releases `lifecycle.lock` first.
+Otherwise it would keep a clearing process, which has `writer.lock`, from using the index alone. A query
+whose wait ends without the lock answers from the last published index, without listed sessions and
+with `refresh_in_progress`, also if a clearing is under way by then. The background worker keeps `lifecycle.lock` while it waits, up to 5 s: lists
+are added to its job only while nobody else uses the index, so it cannot write with an outdated list.
+`forget --check` (up to 5 s) and `IndexSession::verify_integrity` keep it too, and so do sessions of
+older builds. If the index stays busy for 6 s at step 4, clearing therefore hands `writer.lock` back
+once.
+
+`Clearing::in_time` is the only place that decides whether a command stops early. A query spends up to
+240 s on clearing, waits for other processes included, then fails with `ExclusionsUnfinished`. It asks
+`Observer::search_needs_refresh` for the background worker, with no agents, since only the clearing is
+left. On an index of 1 GiB or more it asks before the long part, because its caller may stop it at any
+time. The worker waits up to 300 s for the query and then finishes the work. The request is made with
+no lock held. `slimetrail index`, `forget` and the worker have no such limit. Queued background
+jobs inherit both exclusions and configured `[stores]`. A worker rechecks the queue after opening the
+index.
 
 `exclusions.json` records the cleared list and the index's current `refresh_seq`. A later open
 whose list the record covers checks for matching rows. A writer advances the sequence and drops
@@ -225,13 +260,10 @@ entries for database-backed or ancestry-tracked agents (Antigravity, Devin, Open
 unknown agent), and any session ref matching a dropped row's key or dependencies. Dropping a
 vanished file-backed session whose ID and dependencies do not match an ID-only list leaves the
 record intact and skips the rewrite. Whenever the record no longer covers the active list,
-`IndexSession::publish` releases its shared lock, scrubs and reacquires the lock. When a drop
-invalidated only path entries on an index whose every write since creation or the last full rewrite
-used `secure_delete=ON` (tracked by `secure_writes`), `scrub::again` cleans the index in place
-without `VACUUM INTO`: it merges FTS5 segments, drains `incremental_vacuum` to `freelist_count=0`,
-verifies settled segments and `search_fts_docsize` ownership, checkpoints and truncates the WAL
-requiring `busy=0`, and fsyncs the database. List changes, `forget`, older-build writes, and
-ambiguous drops still run the full `VACUUM INTO` rewrite and `fts5vocab` check. Refreshes with
+`IndexSession::publish` clears the index again before it answers. If a list only grows and no
+row matches it, the record keeps the earlier entries, so callers with the earlier list go on while the
+new ones are cleared. Once a row is removed, every caller with a list has to wait for the clearing or
+take part in it. Refreshes with
 exclusions publish sequence 0. A query with a list runs its own refresh. See
 [ADR 0008](decisions/0008-scrub-excluded-sessions-by-rewriting-the-index.md).
 
@@ -315,7 +347,7 @@ page tails. Deleted postings do linger in the FTS5 segments until SQLite merges 
 Version 10 rebuilds the cache from native stores for Slugline's entry origins, automation flags,
 titles and parent links. It adds `entries.origin`, `sources.policy`, and the additive `policies`
 and `secure_writes` tables since v8. `policies` is created lazily with `CREATE TABLE IF NOT EXISTS`
-in `schema::open` and `scrub::purge` (seeded from `exclusions.json` when upgrading an existing v10
+in `schema::open` and `scrub::remove_listed` (seeded from `exclusions.json` when upgrading an existing v10
 index) and checked via `sqlite_schema` on read-only opens, avoiding a `VERSION` or `LAYOUT` bump
 while remaining safe with earlier v10 binaries: older binaries ignore `policies` and match
 `sources.policy` strictly, while newer binaries verify every `policies` preimage against its
@@ -324,8 +356,10 @@ SHA-256 hash and fall back to a fresh read whenever a policy is absent or unreco
 without breaking older v10 binaries (with a `secure_writes_rebuild` trigger clearing it on any
 `settings.coverage_pending` update, covering older-binary coverage rebuilds that exit before
 `refresh_seq` advances); if an older binary writes to the index, `settings.refresh_seq` moves ahead
-of `secure_writes` (or `secure_writes` is cleared), causing the next drop under a path-entry list to
-perform one full rewrite before resuming in-place cleanup. The JSON protocol uses version 1. Schema,
+of `secure_writes` (or `secure_writes` is cleared), so the next clearing copies the file once before
+in-place clearing resumes. An older binary can also stop while it clears sessions, before
+`refresh_seq` advances. The `secure_writes_guard` trigger covers that: it empties `secure_writes` when
+a connection without `secure_delete=ON` updates `refresh_runs`, which those binaries do first. The JSON protocol uses version 1. Schema,
 reader and search normalization changes that alter existing stored data require a new index
 version.
 

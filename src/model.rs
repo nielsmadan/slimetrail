@@ -59,6 +59,8 @@ pub enum RefreshEvent {
     Finished(Progress),
 }
 pub trait Observer {
+    /// Asks for a refresh of `agents` in the background. No agents means that only the index has to
+    /// be cleared of excluded sessions. The caller holds no lock on the index during the call.
     fn search_needs_refresh(&self, _ctx: &Context, _agents: &BTreeSet<Agent>) {}
     fn cold_search_match(&self, _key: &SessionKey, _snippet: Option<&str>) {}
     fn observe(&self, event: RefreshEvent);
@@ -72,6 +74,7 @@ pub struct RefreshOptions<'a> {
 }
 #[derive(Copy, Clone)]
 pub struct ForgetOptions<'a> {
+    /// How long to wait for other processes before giving up, counted anew after each step.
     pub wait: Duration,
     pub observer: Option<&'a dyn Observer>,
 }

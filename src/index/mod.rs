@@ -3,6 +3,7 @@ pub use cache::{CachedSource, DiscoveryCache, SourceState};
 pub mod coverage;
 pub mod estimate;
 mod exact;
+mod hooks;
 mod live;
 mod lock;
 mod multi;
@@ -65,8 +66,13 @@ struct Writer {
     pending: Option<Coverage>,
     locked: bool,
     cleared: scrub::Cleared,
-    dropped: bool,
     _lock: File,
+}
+
+impl Writer {
+    fn must_clear(&self, ctx: &Context) -> bool {
+        !ctx.exclusions.is_empty() && !self.cleared.known().covers(&ctx.exclusions)
+    }
 }
 
 impl Writer {
@@ -95,7 +101,8 @@ pub struct IndexSession {
     excluded: Cell<bool>,
     matches: RefCell<Matches>,
     lease: lock::Lease,
-    wait: Duration,
+    keeps_lease: bool,
+    limits: scrub::Limits,
 }
 
 pub(crate) struct Refreshed {
@@ -141,16 +148,21 @@ impl IndexSession {
     }
 
     pub fn open_with_timeout(ctx: &Context, timeout: Duration) -> Result<Self> {
-        Self::open_within(ctx, timeout, None)
+        Self::open_within(ctx, scrub::Limits::waiting(timeout), None)
     }
 
-    pub(crate) fn open_observed(ctx: &Context, observer: Option<&dyn Observer>) -> Result<Self> {
-        Self::open_within(ctx, lock::default_wait(), observer)
+    pub(crate) fn open_for(ctx: &Context, refresh: &RefreshOptions<'_>) -> Result<Self> {
+        let wait = lock::default_wait();
+        let limits = match refresh.mode {
+            RefreshMode::Query => scrub::Limits::query(wait),
+            RefreshMode::Full => scrub::Limits::waiting(wait),
+        };
+        Self::open_within(ctx, limits, refresh.observer)
     }
 
     fn open_within(
         ctx: &Context,
-        timeout: Duration,
+        limits: scrub::Limits,
         observer: Option<&dyn Observer>,
     ) -> Result<Self> {
         let resolved = crate::roots::ResolvedStores::resolve(ctx)?;
@@ -162,8 +174,10 @@ impl IndexSession {
         if std::fs::symlink_metadata(&staging).is_ok() {
             lock::directory(&staging)?;
         }
-        let cleared = scrub::ensure(ctx, &resolved, &directory, timeout, observer)?;
-        let lease = lock::Lease::acquire(&directory, timeout, || {
+        let started = Instant::now();
+        let cleared = scrub::ensure(ctx, &resolved, &directory, limits, observer)?;
+        let limits = limits.after(started.elapsed());
+        let lease = lock::Lease::acquire(&directory, limits.lock_wait(), || {
             schema::prune(&directory)?;
             lock::cleanup(&staging)
         })?;
@@ -192,7 +206,8 @@ impl IndexSession {
             descendants: RefCell::new(None),
             deferred_antigravity: None,
             lease,
-            wait: timeout,
+            keeps_lease: false,
+            limits,
         })
     }
 
@@ -286,6 +301,8 @@ impl IndexSession {
         readers: Vec<Box<dyn Source>>,
     ) -> Result<Refreshed> {
         self.unpin()?;
+        // A clearing that timed out may have left the lease unlocked.
+        self.take_lease(Instant::now(), Duration::ZERO)?;
         match options.mode {
             RefreshMode::Query => {
                 let since = self.current_seq()?;
@@ -359,17 +376,57 @@ impl IndexSession {
         Ok(result)
     }
 
-    fn lock_writer(
-        &self,
+    /// Lets go of the index while it waits: a process that clears it needs it alone at the end, before
+    /// it gives up the writer lock.
+    fn wait_for_writer(
+        &mut self,
         wait: Duration,
         observer: Option<&dyn Observer>,
-    ) -> Result<Option<(File, Connection)>> {
+    ) -> Result<Option<File>> {
+        let directory = self.context.index_dir.clone();
         let waiting = || {
             if let Some(observer) = observer {
                 observer.observe(RefreshEvent::Waiting);
             }
         };
-        let Some(lock) = lock::writer(&self.context.index_dir, wait, waiting)? else {
+        if self.keeps_lease || wait.is_zero() {
+            return lock::writer(&directory, wait, waiting);
+        }
+        if let Some(lock) = lock::writer(&directory, Duration::ZERO, || ())? {
+            return Ok(Some(lock));
+        }
+        waiting();
+        let started = Instant::now();
+        self.connection = Connection::open_in_memory()?;
+        self.lease.release(&directory)?;
+        let lock = lock::writer(&directory, wait, || ());
+        self.take_lease(started, wait)?;
+        self.staging.restore(&directory.join(STAGING))?;
+        self.reopen()?;
+        lock
+    }
+
+    /// Waits for what is left of `wait`, or of the session's own limits if that is longer. All the time
+    /// since `started` counts toward the time limit.
+    fn take_lease(&mut self, started: Instant, wait: Duration) -> Result<()> {
+        let left = wait.saturating_sub(started.elapsed());
+        let limit = self.limits.after(started.elapsed()).lock_wait();
+        let taken = self.lease.resume(&self.context.index_dir, left.max(limit));
+        self.limits = self.limits.after(started.elapsed());
+        taken
+    }
+
+    /// Keeps other processes from using the index alone while this session waits for the writer.
+    pub(crate) const fn keep_lease(&mut self) {
+        self.keeps_lease = true;
+    }
+
+    fn lock_writer(
+        &mut self,
+        wait: Duration,
+        observer: Option<&dyn Observer>,
+    ) -> Result<Option<(File, Connection)>> {
+        let Some(lock) = self.wait_for_writer(wait, observer)? else {
             return Ok(None);
         };
         let connection = schema::open(
@@ -380,7 +437,11 @@ impl IndexSession {
         Ok(Some((lock, connection)))
     }
 
-    fn writer(&self, wait: Duration, observer: Option<&dyn Observer>) -> Result<Option<Writer>> {
+    fn writer(
+        &mut self,
+        wait: Duration,
+        observer: Option<&dyn Observer>,
+    ) -> Result<Option<Writer>> {
         let Some((lock, connection)) = self.lock_writer(wait, observer)? else {
             return Ok(None);
         };
@@ -393,16 +454,19 @@ impl IndexSession {
             pending: effective.pending,
             locked: effective.locked,
             cleared,
-            dropped: false,
             _lock: lock,
         }))
     }
 
     pub fn verify_integrity(&self) -> Result<()> {
-        let (_lock, connection) = self
-            .lock_writer(RefreshOptions::FULL.wait, None)?
+        let directory = &self.context.index_dir;
+        let _lock = lock::writer(directory, RefreshOptions::FULL.wait, || ())?
             .ok_or(crate::Error::IndexBusy)?;
-        store::verify_integrity(&connection)
+        store::verify_integrity(&schema::open(
+            directory,
+            &self.namespaces,
+            self.context.coverage,
+        )?)
     }
 
     fn mark_refreshing(&mut self, agent: Agent) {
@@ -421,24 +485,31 @@ impl IndexSession {
         self.stale.insert(agent);
     }
 
+    fn clear_again(&mut self, observer: Option<&dyn Observer>) -> Result<()> {
+        self.connection = Connection::open_in_memory()?;
+        let started = Instant::now();
+        let cleared = scrub::again(
+            &self.context,
+            &self.lease,
+            &self.staging,
+            self.limits,
+            observer,
+        );
+        self.limits = self.limits.after(started.elapsed());
+        let restored = self.staging.restore(&self.context.index_dir.join(STAGING));
+        cleared?;
+        restored
+    }
+
     fn publish(
         &mut self,
         writer: Writer,
         pin: bool,
         observer: Option<&dyn Observer>,
     ) -> Result<()> {
-        let writer = if writer.dropped && !self.context.exclusions.is_empty() {
-            let in_place = writer.cleared.in_place_seq();
+        let writer = if writer.must_clear(&self.context) {
             drop(writer);
-            self.connection = Connection::open_in_memory()?;
-            scrub::again(
-                &self.context,
-                &self.lease,
-                &self.staging,
-                self.wait,
-                observer,
-                in_place,
-            )?;
+            self.clear_again(observer)?;
             None
         } else {
             let _ = writer.connection.busy_timeout(Duration::ZERO);
@@ -825,6 +896,162 @@ mod guarded_tests {
     use crate::{Exclusions, testing::context};
     use std::path::Path;
     use std::path::PathBuf;
+
+    struct Events(std::sync::mpsc::Sender<RefreshEvent>);
+
+    impl Observer for Events {
+        fn observe(&self, event: RefreshEvent) {
+            let _ = self.0.send(event);
+        }
+    }
+
+    fn alone(ctx: &Context) -> bool {
+        lock::exclusive(&ctx.index_dir.join(lock::LIFECYCLE), Duration::ZERO)
+            .unwrap()
+            .is_some()
+    }
+
+    #[test]
+    fn a_session_that_waits_for_the_writer_leaves_the_index_to_others() {
+        let home = tempfile::tempdir().unwrap();
+        let ctx = context(home.path());
+        let agents = BTreeSet::from([Agent::Claude]);
+        crate::refresh(&ctx, &agents, &RefreshOptions::FULL).unwrap();
+        let writer = lock::exclusive(&ctx.index_dir.join(lock::WRITER), lock::WAIT).unwrap();
+        let (sender, events) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let (ctx, agents) = (&ctx, &agents);
+            let waits = scope.spawn(move || {
+                let observer = Events(sender);
+                let options = RefreshOptions {
+                    observer: Some(&observer),
+                    ..RefreshOptions::FULL
+                };
+                crate::refresh(ctx, agents, &options).map(|_| ())
+            });
+            while !matches!(events.recv().unwrap(), RefreshEvent::Waiting) {}
+            let started = Instant::now();
+            while !alone(ctx) {
+                assert!(started.elapsed() < lock::WAIT);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(!waits.is_finished());
+            drop(writer);
+            waits.join().unwrap().unwrap();
+        });
+    }
+
+    /// Runs a query of `index` that cannot get the writer lock in time, and `other` while it waits.
+    fn refused(index: &mut IndexSession, other: impl Fn(&Context) + Sync) {
+        let ctx = index.context.clone();
+        let writer = lock::exclusive(&ctx.index_dir.join(lock::WRITER), lock::WAIT).unwrap();
+        std::thread::scope(|scope| {
+            let (sender, events) = std::sync::mpsc::channel();
+            let (ctx, other) = (&ctx, &other);
+            scope.spawn(move || {
+                while !matches!(events.recv().unwrap(), RefreshEvent::Waiting) {}
+                other(ctx);
+                // Until the query ends.
+                let _ = events.recv();
+                drop(writer);
+            });
+            let observer = Events(sender);
+            let options = RefreshOptions {
+                observer: Some(&observer),
+                wait: Duration::from_secs(1),
+                ..RefreshOptions::QUERY
+            };
+            index
+                .refresh(&BTreeSet::from([Agent::Claude]), &options)
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn a_session_works_on_after_another_process_cleared_the_index_meanwhile() {
+        let home = tempfile::tempdir().unwrap();
+        let ctx = context(home.path());
+        let mut index = IndexSession::open(&ctx).unwrap();
+        refused(&mut index, |ctx| {
+            let path = ctx.index_dir.join(lock::LIFECYCLE);
+            let _alone = lock::exclusive(&path, lock::WAIT).unwrap().unwrap();
+            lock::clear(&ctx.index_dir.join(STAGING), None).unwrap();
+        });
+        assert!(index.staging.path.is_dir());
+        assert!(!alone(&ctx));
+        schema::refresh_seq(&index.connection).unwrap();
+    }
+
+    #[test]
+    fn both_waits_of_a_query_count_toward_its_time_limit() {
+        let home = tempfile::tempdir().unwrap();
+        let ctx = context(home.path());
+        let mut index = IndexSession::open(&ctx).unwrap();
+        index.limits = scrub::Limits {
+            wait: lock::WAIT,
+            work: Some(lock::WAIT),
+        };
+        let busy = Duration::from_millis(1500);
+        refused(&mut index, |ctx| {
+            let path = ctx.index_dir.join(lock::LIFECYCLE);
+            let _alone = lock::exclusive(&path, lock::WAIT).unwrap().unwrap();
+            std::thread::sleep(busy);
+        });
+        assert!(index.limits.work.unwrap() <= lock::WAIT.saturating_sub(busy));
+    }
+
+    #[test]
+    fn a_full_refresh_waits_for_the_index_as_long_as_for_the_writer() {
+        let home = tempfile::tempdir().unwrap();
+        let ctx = context(home.path());
+        let mut index = IndexSession::open(&ctx).unwrap();
+        index.limits = scrub::Limits::waiting(Duration::ZERO);
+        let writer = lock::exclusive(&ctx.index_dir.join(lock::WRITER), lock::WAIT).unwrap();
+        std::thread::scope(|scope| {
+            let (sender, events) = std::sync::mpsc::channel();
+            let ctx = &ctx;
+            scope.spawn(move || {
+                while !matches!(events.recv().unwrap(), RefreshEvent::Waiting) {}
+                let path = ctx.index_dir.join(lock::LIFECYCLE);
+                let _alone = lock::exclusive(&path, lock::WAIT).unwrap().unwrap();
+                drop(writer);
+                std::thread::sleep(Duration::from_millis(500));
+            });
+            let observer = Events(sender);
+            let options = RefreshOptions {
+                observer: Some(&observer),
+                ..RefreshOptions::FULL
+            };
+            index
+                .refresh(&BTreeSet::from([Agent::Claude]), &options)
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn a_worker_keeps_the_index_while_it_waits_for_the_writer() {
+        let home = tempfile::tempdir().unwrap();
+        let ctx = context(home.path());
+        let mut index = IndexSession::open(&ctx).unwrap();
+        index.keep_lease();
+        refused(&mut index, |ctx| {
+            let path = ctx.index_dir.join(lock::LIFECYCLE);
+            let wait = Duration::from_millis(300);
+            assert!(lock::exclusive(&path, wait).unwrap().is_none());
+        });
+    }
+
+    #[test]
+    fn a_refresh_takes_back_a_lease_that_was_lost() {
+        let home = tempfile::tempdir().unwrap();
+        let ctx = context(home.path());
+        let mut index = IndexSession::open(&ctx).unwrap();
+        index.lease.release(&ctx.index_dir).unwrap();
+        index
+            .refresh(&BTreeSet::from([Agent::Claude]), &RefreshOptions::FULL)
+            .unwrap();
+        assert!(!alone(&ctx));
+    }
 
     struct Forgetful;
 
