@@ -27,6 +27,9 @@ adds cargo-deny, cargo-machete, actionlint and rustdoc; the pre-push hook runs i
 run`. Plain `cargo test` skips tests that need the `test-hooks` feature. `just setup` installs
 pinned tools into `.cache/tools` and the Lefthook hooks; it does not install `slimetrail` globally.
 
+Workflows name actions by tag, locked by `.github/workflows/actions.lock`; run
+`gh actions-lock` (the `github/gh-actions-lock` extension) after adding or changing an action.
+
 ## Architecture
 
 Start with [architecture](docs/architecture.md). Slugline owns discovery, format handling,

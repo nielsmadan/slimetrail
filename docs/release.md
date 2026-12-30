@@ -11,14 +11,16 @@
 minimum Rust version, builds all four release targets and produces Linux coverage artifacts, which
 it uploads to Codecov for the README badge (the upload needs the `CODECOV_TOKEN` secret and never
 fails the job). The final `check` job succeeds only when every required job succeeds. Workflows use
-explicit permissions, pinned action commits, bounded jobs and Rust caches.
+explicit permissions, bounded jobs and Rust caches. They name each action by tag, and
+`.github/workflows/actions.lock` locks the tags to commits.
 
 [Dependabot](../.github/dependabot.yml) checks Cargo, Actions and the Rust toolchain weekly on
 Monday at 08:00 Europe/Berlin, groups minor and patch updates, and uses a seven-day cooldown. The
-auto-merge workflow enables squash auto-merge only for Dependabot minor and patch PRs. It runs on
-`pull_request_target` with the built-in token, reads metadata only and never checks out or executes
-PR content. It refuses to arm auto-merge unless an active branch rule requires the GitHub Actions
-`check` status, and the repository must allow auto-merge.
+auto-merge workflow calls the shared one in `nielsmadan/workflows`, pinned to a commit. For
+Dependabot minor and patch PRs it approves with the `QUANTUMCRAFTBOT_TOKEN` Dependabot secret and
+enables squash auto-merge; an update that changes `.github/workflows/` waits for a manual review. It
+never checks out PR content, and it refuses to arm auto-merge unless an active branch rule requires
+a GitHub Actions status check. The repository must allow auto-merge.
 
 An administrator can apply those settings with:
 

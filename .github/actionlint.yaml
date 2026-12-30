@@ -1,0 +1,5 @@
+# actionlint 1.7.12 does not know the $/ form of a local action.
+paths:
+  .github/workflows/*.yml:
+    ignore:
+      - 'specifying action "\$/\.github/actions/setup" in invalid format'
