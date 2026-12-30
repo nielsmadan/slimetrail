@@ -696,3 +696,328 @@ fn deleting_a_listed_file_keeps_other_sessions_reusable() {
     assert_eq!(again["data"]["reparsed"], 0);
     assert_eq!(again["data"]["reused"], 1);
 }
+
+#[cfg(feature = "test-hooks")]
+mod unfinished {
+    use super::*;
+    use slimetrail::index::DATABASE;
+    use std::os::unix::process::ExitStatusExt;
+
+    const LISTED: &[u8] = "\u{2E0E}".as_bytes();
+    /// Starts with another byte than `LISTED`: the index stores only what differs from the term before.
+    const DELETED: &[u8] = "\u{3B7C}".as_bytes();
+    const SMALL_PARTS: (&str, &str) = ("SLIMETRAIL_TEST_MERGE_PAGES", "1");
+
+    /// The checksums in the 136-byte header of a WAL index can equal a short marker by chance.
+    fn contents(path: &Path) -> Vec<u8> {
+        let bytes = fs::read(path).unwrap();
+        let header = if path.to_string_lossy().ends_with("-shm") {
+            136
+        } else {
+            0
+        };
+        bytes.into_iter().skip(header).collect()
+    }
+
+    fn holding(fixture: &Fixture, needle: &[u8]) -> Vec<PathBuf> {
+        let mut pending = vec![fixture.at("index")];
+        let mut found = Vec::new();
+        while let Some(path) = pending.pop() {
+            if path.is_dir() {
+                pending.extend(fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
+            } else if contents(&path)
+                .windows(needle.len())
+                .any(|bytes| bytes == needle)
+            {
+                found.push(path);
+            }
+        }
+        found
+    }
+
+    fn words(seed: usize) -> String {
+        (0..400).fold(String::new(), |text, n| {
+            format!("{text} {:x}", (seed * 1000 + n).wrapping_mul(2_654_435_761))
+        })
+    }
+
+    fn filled() -> (Fixture, PathBuf) {
+        let fixture = Fixture::new();
+        for n in 0..12 {
+            fixture.session(&format!("more-{n}"), &words(n));
+        }
+        fixture.session(HIDDEN, &format!("leakedword \u{2E0E} {}", words(50)));
+        let dropped = fixture.session("gone-0003", &format!("dropped \u{3B7C} {}", words(60)));
+        fixture.json(&["index"], 0);
+        assert_eq!(holding(&fixture, LISTED).len(), 1);
+        (fixture, dropped)
+    }
+
+    fn untrusted(fixture: &Fixture) {
+        Connection::open(fixture.at("index").join(DATABASE))
+            .unwrap()
+            .execute("DELETE FROM secure_writes", [])
+            .unwrap();
+    }
+
+    fn cleared(fixture: &Fixture, list: &str) -> bool {
+        let check = fixture.json(&["forget", "--check", "--exclude-file", list], 0);
+        check["data"]["status"] == "clear"
+    }
+
+    fn recorded(fixture: &Fixture, entry: &str) -> bool {
+        fs::read_to_string(fixture.at("index/exclusions.json"))
+            .is_ok_and(|record| record.contains(entry))
+    }
+
+    fn killed(fixture: &Fixture, args: &[&str], stage: &str) -> bool {
+        let status = fixture
+            .command(args)
+            .env("SLIMETRAIL_TEST_KILL_AT", stage)
+            .env(SMALL_PARTS.0, SMALL_PARTS.1)
+            .output()
+            .unwrap()
+            .status;
+        status.signal() == Some(9)
+    }
+
+    #[test]
+    fn a_run_killed_at_any_stage_is_not_taken_for_clean() {
+        std::thread::scope(|scope| {
+            for (stage, untrust) in [
+                ("removed", false),
+                ("merging", false),
+                ("merging:5", false),
+                ("merged", false),
+                ("checked", false),
+                ("cleaned", false),
+                ("copied", true),
+                ("cleaned", true),
+            ] {
+                scope.spawn(move || {
+                    let (fixture, _) = filled();
+                    if untrust {
+                        untrusted(&fixture);
+                    }
+                    let list = fixture.list("list.json", &["claude:held-0001"], &[]);
+                    let run = ["sessions", "--exclude-file", &list];
+                    assert!(killed(&fixture, &run, stage), "{stage}");
+                    assert!(!cleared(&fixture, &list), "{stage}");
+                    assert!(!recorded(&fixture, "held-0001"), "{stage}");
+                    fixture.sessions(&["--exclude-file", &list]);
+                    assert!(cleared(&fixture, &list), "{stage}");
+                    assert_eq!(holding(&fixture, LISTED), [] as [PathBuf; 0], "{stage}");
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn a_drop_killed_at_any_stage_is_cleared_by_the_next_run() {
+        std::thread::scope(|scope| {
+            for stage in ["removed", "merging", "merging:5", "merged", "cleaned"] {
+                scope.spawn(move || {
+                    let (fixture, dropped) = filled();
+                    let folder = fixture.at("elsewhere");
+                    let list = fixture.list("list.json", &[], &[folder.to_str().unwrap()]);
+                    fixture.sessions(&["--exclude-file", &list]);
+                    fs::remove_file(dropped).unwrap();
+                    let run = ["index", "--exclude-file", &list];
+                    assert!(killed(&fixture, &run, stage), "{stage}");
+                    assert!(!cleared(&fixture, &list), "{stage}");
+                    assert!(!recorded(&fixture, "elsewhere"), "{stage}");
+                    fixture.sessions(&["--exclude-file", &list]);
+                    assert!(cleared(&fixture, &list), "{stage}");
+                    assert_eq!(holding(&fixture, DELETED), [] as [PathBuf; 0], "{stage}");
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn runs_that_are_always_killed_still_reach_a_clean_index() {
+        let (fixture, _) = filled();
+        let list = fixture.list("list.json", &["claude:held-0001"], &[]);
+        let run = ["sessions", "--exclude-file", &list];
+        let mut attempts = 0;
+        while killed(&fixture, &run, "merging:3") {
+            attempts += 1;
+            assert!(attempts < 500);
+        }
+        assert!(attempts > 3, "{attempts}");
+        assert!(cleared(&fixture, &list));
+        assert_eq!(holding(&fixture, LISTED), [] as [PathBuf; 0]);
+    }
+
+    #[test]
+    fn a_query_out_of_time_names_the_command_and_leaves_the_rest_to_the_worker() {
+        let (fixture, _) = filled();
+        let list = fixture.list("list.json", &["claude:held-0001"], &[]);
+        let query = ["search", "harmless", "--exclude-file", &list];
+        let env = [("SLIMETRAIL_TEST_QUERY_LIMIT_MS", "0"), SMALL_PARTS];
+        let failed = fixture.json_with_env(&query, &env, 2);
+        assert_eq!(codes(&failed), ["fatal"]);
+        assert_eq!(
+            failed["diagnostics"][0]["message"],
+            "text of excluded or deleted sessions is not yet fully cleared from the index; the work done so far is kept, run `slimetrail index` with the same exclusion list to finish it"
+        );
+        fixture.wait_for_worker();
+        assert!(cleared(&fixture, &list));
+        assert_eq!(holding(&fixture, LISTED), [] as [PathBuf; 0]);
+        assert_eq!(fixture.json(&query, 0)["data"]["count"], 1);
+    }
+
+    #[test]
+    fn a_narrow_and_a_wide_list_taking_turns_share_the_work() {
+        let (fixture, dropped) = filled();
+        fs::remove_file(dropped).unwrap();
+        let narrow = fixture.list("narrow.json", &["claude:held-0001"], &[]);
+        let wide = fixture.list("wide.json", &["claude:held-0001", "claude:gone-0003"], &[]);
+        let mut attempts = 0;
+        loop {
+            let running = [&narrow, &wide].map(|list| {
+                fixture
+                    .command(&["sessions", "--exclude-file", list])
+                    .env("SLIMETRAIL_TEST_KILL_AT", "merging:3")
+                    .env(SMALL_PARTS.0, SMALL_PARTS.1)
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .unwrap()
+            });
+            let ended = running.map(|mut child| child.wait().unwrap());
+            if ended.iter().all(std::process::ExitStatus::success) {
+                break;
+            }
+            for status in ended {
+                assert!(status.success() || status.signal() == Some(9), "{status}");
+            }
+            attempts += 1;
+            assert!(attempts < 500);
+        }
+        assert!(cleared(&fixture, &narrow) && cleared(&fixture, &wide));
+        for needle in [LISTED, DELETED] {
+            assert_eq!(holding(&fixture, needle), [] as [PathBuf; 0]);
+        }
+    }
+
+    #[test]
+    fn an_older_build_that_stops_half_way_makes_the_next_run_copy_the_index() {
+        use std::os::unix::fs::MetadataExt;
+        let (fixture, _) = filled();
+        let list = fixture.list("list.json", &["claude:other-0004"], &[]);
+        fixture.sessions(&["--exclude-file", &list]);
+        let database = fixture.at("index").join(DATABASE);
+        let inode = || fs::metadata(&database).unwrap().ino();
+        let before = inode();
+        let update = |mode: &str| {
+            let connection = Connection::open(&database).unwrap();
+            connection
+                .execute_batch(&format!(
+                    "PRAGMA secure_delete={mode}; UPDATE refresh_runs SET diagnostics=diagnostics;"
+                ))
+                .unwrap();
+        };
+        let grown = fixture.list(
+            "grown.json",
+            &["claude:other-0004", "claude:other-0005"],
+            &[],
+        );
+        update("ON");
+        fixture.sessions(&["--exclude-file", &grown]);
+        assert_eq!(inode(), before);
+        let grown = fixture.list(
+            "more.json",
+            &["claude:other-0004", "claude:other-0006"],
+            &[],
+        );
+        update("FAST");
+        fixture.sessions(&["--exclude-file", &grown]);
+        assert_ne!(inode(), before);
+    }
+
+    #[test]
+    fn a_killed_run_takes_back_what_another_list_relied_on() {
+        for stage in ["removed", "merging:2"] {
+            let (fixture, _) = filled();
+            let folder = fixture.at("quarantine");
+            let folder = folder.to_str().unwrap();
+            let paths = fixture.list("paths.json", &[], &[folder]);
+            fixture.sessions(&["--exclude-file", &paths]);
+            assert!(cleared(&fixture, &paths));
+            fs::create_dir(fixture.at("quarantine")).unwrap();
+            fs::rename(
+                fixture.at(&format!(".claude/projects/app-{HIDDEN}/{HIDDEN}.jsonl")),
+                fixture.at("quarantine/moved.jsonl"),
+            )
+            .unwrap();
+            let both = fixture.list("both.json", &["claude:held-0001"], &[folder]);
+            let run = ["sessions", "--exclude-file", &both];
+            assert!(killed(&fixture, &run, stage), "{stage}");
+            assert!(!recorded(&fixture, "quarantine"), "{stage}");
+            fixture.sessions(&["--exclude-file", &paths]);
+            assert!(cleared(&fixture, &paths), "{stage}");
+            assert_eq!(holding(&fixture, LISTED), [] as [PathBuf; 0], "{stage}");
+        }
+    }
+
+    #[test]
+    fn the_worker_finishes_what_a_killed_query_began_on_a_large_index() {
+        let (fixture, _) = filled();
+        let list = fixture.list("list.json", &["claude:held-0001"], &[]);
+        // The worker inherits the kill and has fewer parts left than that.
+        let status = fixture
+            .command(&["sessions", "--exclude-file", &list])
+            .env("SLIMETRAIL_TEST_LARGE_INDEX", "0")
+            .env("SLIMETRAIL_TEST_KILL_AT", "merging:20")
+            .env(SMALL_PARTS.0, SMALL_PARTS.1)
+            .output()
+            .unwrap()
+            .status;
+        assert_eq!(status.signal(), Some(9));
+        fixture.wait_for_worker();
+        assert!(cleared(&fixture, &list));
+        assert_eq!(holding(&fixture, LISTED), [] as [PathBuf; 0]);
+    }
+
+    #[test]
+    fn tail_out_of_time_starts_no_worker() {
+        let (fixture, _) = filled();
+        let list = fixture.list("list.json", &["claude:held-0001"], &[]);
+        let status = fixture
+            .command(&["tail", "claude:open-0002", "--exclude-file", &list])
+            .env("SLIMETRAIL_TEST_QUERY_LIMIT_MS", "0")
+            .output()
+            .unwrap()
+            .status;
+        assert_eq!(status.code(), Some(2));
+        assert!(!fixture.at("index/search-refresh-queue.json").exists());
+    }
+
+    #[test]
+    fn an_index_without_the_guard_is_trusted_only_with_a_record() {
+        use std::os::unix::fs::MetadataExt;
+        for known in [true, false] {
+            let (fixture, _) = filled();
+            let list = fixture.list("list.json", &["claude:other-0004"], &[]);
+            fixture.sessions(&["--exclude-file", &list]);
+            let database = fixture.at("index").join(DATABASE);
+            Connection::open(&database)
+                .unwrap()
+                .execute_batch("DROP TRIGGER secure_writes_guard")
+                .unwrap();
+            if !known {
+                fs::remove_file(fixture.at("index/exclusions.json")).unwrap();
+            }
+            let before = fs::metadata(&database).unwrap().ino();
+            let grown = fixture.list(
+                "grown.json",
+                &["claude:other-0004", "claude:other-0005"],
+                &[],
+            );
+            fixture.sessions(&["--exclude-file", &grown]);
+            let kept = fs::metadata(&database).unwrap().ino() == before;
+            assert_eq!(kept, known);
+        }
+    }
+}

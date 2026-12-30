@@ -25,7 +25,7 @@ pub fn refresh(
     agents: &BTreeSet<Agent>,
     options: &RefreshOptions<'_>,
 ) -> Result<Envelope<IndexStats>> {
-    IndexSession::open_observed(ctx, options.observer)?.refresh(&selected(agents), options)
+    IndexSession::open_for(ctx, options)?.refresh(&selected(agents), options)
 }
 
 pub fn forget(ctx: &Context, options: &ForgetOptions<'_>) -> Result<Envelope<ForgetStats>> {
@@ -87,8 +87,7 @@ fn entries_in(
     emit: &mut dyn FnMut(Entry) -> Result<()>,
 ) -> Result<Envelope<Session>> {
     if refresh.mode == crate::RefreshMode::Query {
-        return IndexSession::open_observed(ctx, refresh.observer)?
-            .exact_entries(key, bounds, emit);
+        return IndexSession::open_for(ctx, refresh)?.exact_entries(key, bounds, emit);
     }
     let (index, refreshed) = prepared(ctx, &BTreeSet::from([key.agent]), refresh)?;
     crate::exclude::check(&ctx.exclusions, key)?;
@@ -157,7 +156,7 @@ fn search_result<Snippet: From<SearchSnippet>>(
     emit: &mut crate::search::Emit<'_, Snippet>,
 ) -> Result<Envelope<SearchResultWithSnippets<Snippet>>> {
     let pattern = crate::search::pattern(options)?;
-    let mut index = IndexSession::open_observed(ctx, refresh.observer)?;
+    let mut index = IndexSession::open_for(ctx, refresh)?;
     let crate::search::SearchOutcome {
         result,
         diagnostics,
@@ -286,7 +285,7 @@ fn prepared(
     agents: &BTreeSet<Agent>,
     refresh: &RefreshOptions<'_>,
 ) -> Result<(IndexSession, Refreshed)> {
-    let mut index = IndexSession::open_observed(ctx, refresh.observer)?;
+    let mut index = IndexSession::open_for(ctx, refresh)?;
     let refreshed = index.refresh_gated(&selected(agents), refresh)?;
     if refreshed.available {
         index.pin()?;

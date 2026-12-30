@@ -21,6 +21,8 @@ pub(super) const QUEUE_LOCK: &str = "search-refresh-queue.lock";
 pub(super) const QUEUE: &str = "search-refresh-queue.json";
 const SUBMIT_WAIT: Duration = Duration::from_millis(100);
 const WORKER_WAIT: Duration = Duration::from_secs(5);
+/// Outlasts a query that is clearing the index, so that the worker goes on when it is stopped.
+const CLEARING_WAIT: Duration = Duration::from_secs(300);
 
 #[derive(Default, Deserialize, Serialize)]
 struct Pending {
@@ -58,7 +60,7 @@ impl Job {
             .is_some_and(|job| job.exclusions == self.exclusions))
     }
 
-    fn refresh(&self, directory: &Path, namespace: &str) -> Result<JobOutcome> {
+    fn refresh(&self, directory: &Path, namespace: &str, clearing: Duration) -> Result<JobOutcome> {
         let cwd = OsString::from_vec(self.cwd.clone()).into();
         let context = Context::new(
             self.roots.clone(),
@@ -70,11 +72,17 @@ impl Job {
         .with_coverage(self.coverage, self.coverage_explicit)
         .with_exclusions(self.exclusions.clone())
         .with_stores(self.stores.clone());
-        let agents = self.agents.keys().copied().collect();
-        let mut index = IndexSession::open_with_timeout(&context, WORKER_WAIT)?;
-        // Exclusions are added to queued jobs while no index session is open.
+        let agents: BTreeSet<_> = self.agents.keys().copied().collect();
+        let mut index = IndexSession::open_with_timeout(&context, clearing)?;
+        // Exclusions are added to queued jobs while no index session is open. That keeps this answer true
+        // until the last row is written.
+        index.keep_lease();
         if !self.current(directory, namespace)? {
             return Ok(JobOutcome::Superseded);
+        }
+        // A refresh takes an empty set for all agents.
+        if agents.is_empty() {
+            return Ok(JobOutcome::Done);
         }
         let outcome = index.refresh(
             &agents,
@@ -170,7 +178,7 @@ impl Queue {
         if let Some(job) = self.pending.jobs.get_mut(namespace) {
             job.agents
                 .retain(|agent, generation| Some(&*generation) != completed.agents.get(agent));
-            if job.agents.is_empty() {
+            if job.agents.is_empty() && job.exclusions == completed.exclusions {
                 self.pending.jobs.remove(namespace);
             }
         }
@@ -190,10 +198,8 @@ pub(super) fn restrict(directory: &Path, exclusions: &Exclusions) -> Result<()> 
     queue.save()
 }
 
+/// Without agents the worker only clears the index of excluded sessions.
 pub fn submit(ctx: &Context, agents: &BTreeSet<Agent>) -> Result<Option<File>> {
-    if agents.is_empty() {
-        return Ok(None);
-    }
     let resolved = crate::roots::ResolvedStores::resolve(ctx)?;
     let directory = lock::validate(ctx, &resolved)?;
     let namespace = lock::namespaces(ctx, &resolved)?.context;
@@ -203,6 +209,10 @@ pub fn submit(ctx: &Context, agents: &BTreeSet<Agent>) -> Result<Option<File>> {
 }
 
 pub fn run(directory: &Path, lease: &File) -> Result<()> {
+    run_within(directory, lease, CLEARING_WAIT)
+}
+
+fn run_within(directory: &Path, lease: &File, clearing: Duration) -> Result<()> {
     let path = directory.join(LEASE);
     if !lock::check_file(&path)? {
         return Err(Error::InvalidArgument(
@@ -234,7 +244,7 @@ pub fn run(directory: &Path, lease: &File) -> Result<()> {
             return lease.unlock().map_err(|error| lock::io(&path, error));
         };
         drop(queue);
-        match job.refresh(directory, &namespace) {
+        match job.refresh(directory, &namespace, clearing) {
             Ok(JobOutcome::Superseded) => {}
             Err(Error::IndexBusy | Error::ExclusionsBusy) => retry_later = true,
             _ => completed = Some((namespace, job)),
@@ -245,6 +255,8 @@ pub fn run(directory: &Path, lease: &File) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const WAIT: Duration = Duration::from_millis(300);
 
     fn context(home: &Path, index: &Path) -> Context {
         Context::new(
@@ -353,6 +365,65 @@ mod tests {
     }
 
     #[test]
+    fn a_job_without_agents_indexes_nothing() {
+        let directory = tempfile::tempdir().unwrap();
+        let index = directory.path().join("index");
+        let ctx = context(directory.path(), &index);
+        let lease = submit(&ctx, &BTreeSet::new()).unwrap().unwrap();
+        run_within(&index, &lease, WAIT).unwrap();
+        assert!(
+            Queue::open(&index, Duration::ZERO)
+                .unwrap()
+                .next()
+                .is_none()
+        );
+        assert!(super::super::schema::existing(&index).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_list_cannot_join_a_job_that_waits_to_write() {
+        let directory = tempfile::tempdir().unwrap();
+        let index = directory.path().join("index");
+        let ctx = context(directory.path(), &index);
+        let agents = BTreeSet::from([Agent::Claude]);
+        let lease = submit(&ctx, &agents).unwrap().unwrap();
+        run_within(&index, &lease, WAIT).unwrap();
+        submit(&ctx, &agents).unwrap();
+        let alone = |wait| lock::exclusive(&index.join(lock::LIFECYCLE), wait).unwrap();
+        let writer = lock::exclusive(&index.join(lock::WRITER), WAIT).unwrap();
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| run_within(&index, &lease, lock::WAIT).unwrap());
+            while alone(Duration::ZERO).is_some() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(alone(WAIT * 2).is_none());
+            drop(writer);
+            worker.join().unwrap();
+        });
+    }
+
+    #[test]
+    fn a_list_that_arrives_while_the_worker_clears_stays_queued() {
+        let directory = tempfile::tempdir().unwrap();
+        let index = directory.path().join("index");
+        let ctx = context(directory.path(), &index);
+        let listing = |id: &str| {
+            let list = serde_json::json!({"version": 1, "sessions": [id], "paths": []});
+            Exclusions::parse(list.to_string().as_bytes()).unwrap()
+        };
+        let (one, two) = (listing("claude:one"), listing("claude:two"));
+        let submit_for = |list: &Exclusions| {
+            submit(&ctx.clone().with_exclusions(list.clone()), &BTreeSet::new()).unwrap()
+        };
+        let _lease = submit_for(&one);
+        let taken = Queue::open(&index, Duration::ZERO).unwrap().next().unwrap();
+        submit_for(&two);
+        let mut queue = Queue::open(&index, Duration::ZERO).unwrap();
+        queue.complete(&taken.0, &taken.1).unwrap();
+        assert_eq!(queue.next().unwrap().1.exclusions, one.union(two));
+    }
+
+    #[test]
     fn exclusions_reach_jobs_that_were_queued_without_them() {
         let directory = tempfile::tempdir().unwrap();
         let index = directory.path().join("index");
@@ -378,7 +449,7 @@ mod tests {
         let taken = queued();
         assert!(taken.current(&index, &namespace).unwrap());
         restrict(&index, &exclusions("claude:one")).unwrap();
-        assert!(taken.refresh(&index, &namespace).unwrap() == JobOutcome::Superseded);
+        assert!(taken.refresh(&index, &namespace, WAIT).unwrap() == JobOutcome::Superseded);
         assert_eq!(queued().exclusions, exclusions("claude:one"));
 
         let second = ctx.with_exclusions(exclusions("claude:two"));
@@ -390,10 +461,10 @@ mod tests {
 
         let reader = File::open(index.join("lifecycle.lock")).unwrap();
         reader.lock_shared().unwrap();
-        run(&index, &lease).unwrap();
+        run_within(&index, &lease, WAIT).unwrap();
         assert_eq!(queued().agents.len(), 1);
         reader.unlock().unwrap();
-        run(&index, &lease).unwrap();
+        run_within(&index, &lease, WAIT).unwrap();
         assert!(
             Queue::open(&index, Duration::ZERO)
                 .unwrap()

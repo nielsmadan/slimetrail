@@ -15,6 +15,10 @@ pub enum Error {
         "text of deleted sessions could not be removed from the index; delete the index directory and run `slimetrail index`"
     )]
     ExclusionsRemain,
+    #[error(
+        "text of excluded or deleted sessions is not yet fully cleared from the index; the work done so far is kept, run `slimetrail index` with the same exclusion list to finish it"
+    )]
+    ExclusionsUnfinished,
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
     #[error("I/O failure at {path}: {source}")]

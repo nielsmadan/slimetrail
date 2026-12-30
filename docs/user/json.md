@@ -75,7 +75,8 @@ JSON output never prompts. `slimetrail index` is never limited; it waits up to a
 refresh, and that wait timing out is a fatal exit 2. Opening an index also fails with exit 2 if it
 cannot take the shared lifecycle lock within 60 s, or cannot get the index to itself within 60 s to
 [clear excluded sessions](excluding.md#remove-text-that-is-already-indexed); `forget` waits up to
-60 s as well, and `forget --check` waits up to 5 s before reporting `index_busy` with exit 0.
+60 s as well. A query that has spent 240 s on that clearing fails with exit 2 too and names the
+command that finishes it. `forget --check` waits up to 5 s before reporting `index_busy` with exit 0.
 
 For an exact `read`, `entries` or `tail` ref that does not exist, a complete inventory produces a
 fatal not-found error. If the inventory is partial, `read` returns `data: null`, and `entries` and

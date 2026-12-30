@@ -721,25 +721,6 @@ pub(super) fn delete_source(
     Ok(())
 }
 
-pub(super) fn has_diagnostic(
-    connection: &Connection,
-    predicate: impl Fn(&str, &Diagnostic) -> Result<bool>,
-) -> Result<bool> {
-    let mut statement = connection
-        .prepare("SELECT namespace,diagnostics FROM refresh_runs WHERE diagnostics<>'[]'")?;
-    let mut rows = statement.query([])?;
-    while let Some(row) = rows.next()? {
-        let namespace: String = row.get(0)?;
-        let stored: String = row.get(1)?;
-        for diagnostic in decode::<Vec<Diagnostic>>(&stored)? {
-            if predicate(&namespace, &diagnostic)? {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
-}
-
 pub(super) fn retain_diagnostics(
     connection: &Connection,
     keep: impl Fn(&str, &Diagnostic) -> Result<bool>,
@@ -1151,17 +1132,10 @@ pub(super) fn rebuild_documents(
         "UPDATE settings SET coverage=?1,coverage_pending=NULL WHERE id=1",
         [target.as_str()],
     )?;
-    reclaim(connection)?;
+    schema::reclaim(connection)?;
     if was_secure {
         schema::mark_secure_written(connection, schema::refresh_seq(connection)?)?;
     }
-    Ok(())
-}
-
-pub(super) fn reclaim(connection: &Connection) -> Result<()> {
-    let mut statement = connection.prepare("PRAGMA incremental_vacuum")?;
-    let mut rows = statement.query([])?;
-    while rows.next()?.is_some() {}
     Ok(())
 }
 

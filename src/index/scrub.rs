@@ -1,4 +1,4 @@
-use super::{STAGING, lock, postings, schema, search_refresh, store};
+use super::{STAGING, hooks, lock, postings, schema, search_refresh, store};
 use crate::{
     Agent, Context, Diagnostic, Error, Exclusions, ForgetCheck, ForgetCheckReason, ForgetOptions,
     ForgetStats, Observer, RefreshEvent, Result, Roots, SessionKey,
@@ -17,7 +17,6 @@ use std::{
 };
 
 const RECORD: &str = "exclusions.json";
-const RETRY: Duration = Duration::from_millis(250);
 
 /// What the index holds nothing of, not even in deleted postings or pages. Older versions index
 /// without updating the record, so it counts only while its refresh number is the index's own.
@@ -185,33 +184,11 @@ fn retain_after_drop(
     Ok(remaining)
 }
 
-fn can_clean_in_place(
-    exclusions: &Exclusions,
-    cwd: &Path,
-    matcher_roots: &[Roots],
-    dropped: &[store::DroppedRow],
-    any_source_exists: bool,
-    remaining: &Exclusions,
-) -> Result<bool> {
-    if any_source_exists {
-        return Ok(false);
-    }
-    let non_paths = strip_for_drop(exclusions, &BTreeSet::new())?;
-    if !remaining.covers(&non_paths) {
-        return Ok(false);
-    }
-    let guard = MultiMatcher::new(exclusions, matcher_roots, cwd);
-    Ok(dropped
-        .iter()
-        .all(|row| guard.matching(&row.key, &row.dependencies).is_empty()))
-}
-
 /// Keeps the record true while a writer adds sessions.
 pub(super) struct Cleared {
     directory: PathBuf,
     known: Exclusions,
     seq: i64,
-    in_place_ok: bool,
 }
 
 impl Cleared {
@@ -222,21 +199,12 @@ impl Cleared {
         if known.is_empty() {
             unrecord(&directory)?;
         }
-        let in_place_ok = !ctx.exclusions.is_empty() && known.covers(&ctx.exclusions);
+        schema::guard_secure_writes(connection, !known.is_empty())?;
         Ok(Self {
             directory,
             known,
             seq,
-            in_place_ok,
         })
-    }
-
-    pub(super) const fn in_place_seq(&self) -> Option<i64> {
-        if self.in_place_ok {
-            Some(self.seq)
-        } else {
-            None
-        }
     }
 
     pub(super) fn advance(&mut self, seq: i64) -> Result<()> {
@@ -274,9 +242,6 @@ impl Cleared {
         }
         *matcher = None;
         let updated = self.known.without(&matching);
-        if self.in_place_ok && !updated.covers(&ctx.exclusions) {
-            self.in_place_ok = false;
-        }
         self.keep(&updated)
     }
 
@@ -293,7 +258,6 @@ impl Cleared {
         Ok(())
     }
 
-    #[must_use = "caller must schedule a scrub when this returns true"]
     pub(super) fn record_drops(
         &mut self,
         ctx: &Context,
@@ -301,9 +265,9 @@ impl Cleared {
         matcher: Option<&mut Option<MultiMatcher<'_>>>,
         dropped: &[store::DroppedRow],
         seen: &BTreeSet<String>,
-    ) -> Result<bool> {
+    ) -> Result<()> {
         if dropped.is_empty() {
-            return Ok(false);
+            return Ok(());
         }
         let any_source_exists = dropped
             .iter()
@@ -331,18 +295,7 @@ impl Cleared {
                 self.keep(&remaining)?;
             }
         }
-        let needs_scrub = !ctx.exclusions.is_empty() && !self.known.covers(&ctx.exclusions);
-        if needs_scrub && self.in_place_ok {
-            self.in_place_ok = can_clean_in_place(
-                &ctx.exclusions,
-                &ctx.cwd,
-                matcher_roots,
-                dropped,
-                any_source_exists,
-                &self.known,
-            )?;
-        }
-        Ok(needs_scrub)
+        Ok(())
     }
 
     fn keep(&mut self, exclusions: &Exclusions) -> Result<()> {
@@ -355,11 +308,49 @@ impl Cleared {
     }
 }
 
+/// How long a command waits for other processes, and how long it works on clearing the index.
+#[derive(Clone, Copy)]
+pub(super) struct Limits {
+    pub(super) wait: Duration,
+    pub(super) work: Option<Duration>,
+}
+
+impl Limits {
+    pub(super) const fn waiting(wait: Duration) -> Self {
+        Self { wait, work: None }
+    }
+
+    pub(super) fn query(wait: Duration) -> Self {
+        Self {
+            wait,
+            work: Some(query_limit()),
+        }
+    }
+
+    pub(super) fn lock_wait(self) -> Duration {
+        self.work.map_or(self.wait, |work| work.min(self.wait))
+    }
+
+    pub(super) fn after(self, spent: Duration) -> Self {
+        Self {
+            work: self.work.map(|work| work.saturating_sub(spent)),
+            ..self
+        }
+    }
+}
+
+// Ends before callers that stop a command after five minutes, so that they get the message.
+const QUERY_LIMIT: Duration = Duration::from_secs(240);
+
+fn query_limit() -> Duration {
+    hooks::number("SLIMETRAIL_TEST_QUERY_LIMIT_MS").map_or(QUERY_LIMIT, Duration::from_millis)
+}
+
 pub(super) fn ensure(
     ctx: &Context,
     resolved: &ResolvedStores,
     directory: &Path,
-    timeout: Duration,
+    limits: Limits,
     observer: Option<&dyn Observer>,
 ) -> Result<Matches> {
     let mut cleared = Matches::default();
@@ -368,27 +359,15 @@ pub(super) fn ensure(
     }
     sweep_scratch(ctx, resolved)?;
     let started = Instant::now();
-    loop {
-        let left = timeout.saturating_sub(started.elapsed());
-        {
-            let _lease = lock::Lease::shared(directory, left).map_err(|error| match error {
-                Error::IndexBusy => Error::ExclusionsBusy,
-                other => other,
-            })?;
-            if clean(&ctx.exclusions, directory)? {
-                return Ok(cleared);
-            }
-        }
-        let left = timeout.saturating_sub(started.elapsed());
-        if let Some(_alone) = lock::alone(directory, left.min(RETRY))? {
-            let (_, matching) = scrub(ctx, directory, None, Rewrite::FullIfNeeded, observer)?;
-            cleared.add_entries(&matching);
-            return Ok(cleared);
-        }
-        if started.elapsed() >= timeout {
-            return Err(Error::ExclusionsBusy);
-        }
+    let lease = lock::Lease::shared(directory, limits.lock_wait()).map_err(busy)?;
+    let found = Clearing {
+        started,
+        waiting: started,
+        ..Clearing::new(ctx, directory, &lease, limits, observer)
     }
+    .run()?;
+    cleared.add_entries(&found.matching);
+    Ok(cleared)
 }
 
 /// Clears the index again for a session that holds `lease` and has no open connection.
@@ -396,25 +375,23 @@ pub(super) fn again(
     ctx: &Context,
     lease: &lock::Lease,
     staging: &lock::Staging,
-    timeout: Duration,
+    limits: Limits,
     observer: Option<&dyn Observer>,
-    in_place_seq: Option<i64>,
 ) -> Result<()> {
-    let directory = &ctx.index_dir;
-    let mode = in_place_seq.map_or(Rewrite::FullIfNeeded, Rewrite::InPlaceIfPossible);
-    lease
-        .alone(directory, timeout, || {
-            let own = Some(staging.path.as_path());
-            scrub(ctx, directory, own, mode, observer)
-        })?
-        .map(|_| ())
-        .ok_or(Error::ExclusionsBusy)
+    Clearing {
+        purpose: Purpose::Drop {
+            own_staging: &staging.path,
+        },
+        ..Clearing::new(ctx, &ctx.index_dir, lease, limits, observer)
+    }
+    .run()
+    .map(|_| ())
 }
 
 pub(super) fn ensure_existing(
     ctx: &Context,
     resolved: &ResolvedStores,
-    timeout: Duration,
+    limits: Limits,
 ) -> Result<()> {
     if ctx.exclusions.is_empty() {
         return Ok(());
@@ -423,7 +400,7 @@ pub(super) fn ensure_existing(
         return sweep_scratch(ctx, resolved);
     }
     let directory = lock::validate(ctx, resolved)?;
-    ensure(ctx, resolved, &directory, timeout, None)?;
+    ensure(ctx, resolved, &directory, limits, None)?;
     lock::sweep_existing(&directory.join(STAGING))
 }
 
@@ -443,8 +420,20 @@ pub(crate) fn forget(
         });
     }
     let directory = lock::validate(ctx, &resolved)?;
-    let _alone = lock::alone(&directory, *wait)?.ok_or(Error::ExclusionsBusy)?;
-    scrub(ctx, &directory, None, Rewrite::Always, *observer).map(|(stats, _)| stats)
+    let waiting = Instant::now();
+    let lease = lock::Lease::shared(&directory, *wait).map_err(busy)?;
+    let found = Clearing {
+        purpose: Purpose::Forget,
+        waiting,
+        ..Clearing::new(ctx, &directory, &lease, Limits::waiting(*wait), *observer)
+    }
+    .run()?;
+    Ok(ForgetStats {
+        removed: found.sessions.len() as u64,
+        indexes_removed: found.indexes_removed,
+        unmatched: ctx.exclusions.clone().without(&found.matching).entries(),
+        unrecognized_files: unrecognized(&directory)?,
+    })
 }
 
 fn sweep_scratch(ctx: &Context, resolved: &ResolvedStores) -> Result<()> {
@@ -484,76 +473,401 @@ fn clean(exclusions: &Exclusions, directory: &Path) -> Result<bool> {
     Ok(listed(&connection, exclusions, &guards)?.rows.is_empty())
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Rewrite {
-    Always,
-    FullIfNeeded,
-    InPlaceIfPossible(i64),
+fn busy(error: Error) -> Error {
+    match error {
+        Error::IndexBusy => Error::ExclusionsBusy,
+        other => other,
+    }
 }
 
-/// The caller must be the only process using the index.
-fn scrub(
-    ctx: &Context,
-    directory: &Path,
-    own_staging: Option<&Path>,
-    rewrite: Rewrite,
-    observer: Option<&dyn Observer>,
-) -> Result<(ForgetStats, Exclusions)> {
-    schema::preflight(directory)?;
-    let staging = directory.join(STAGING);
-    lock::clear(&staging, own_staging)?;
-    search_refresh::restrict(directory, &ctx.exclusions)?;
-    let indexes_removed = remove_other_indexes(directory)?;
-    let Some(connection) = schema::editable(directory)? else {
-        let abandoned = schema::leftover(directory)?;
-        schema::remove_database(directory)?;
-        sync(directory)?;
-        record(directory, &ctx.exclusions, 0)?;
-        let stats = ForgetStats {
-            removed: 0,
-            indexes_removed: indexes_removed + u64::from(abandoned),
-            unmatched: ctx.exclusions.entries(),
-            unrecognized_files: unrecognized(directory)?,
-        };
-        return Ok((stats, Exclusions::default()));
-    };
-    let seq = schema::refresh_seq(&connection)?;
-    let known = recorded(directory, seq)?;
-    let guards = guards(&connection, &ctx.exclusions)?;
-    let found = listed(&connection, &ctx.exclusions, &guards)?;
-    if rewrite == Rewrite::Always || !found.rows.is_empty() || !known.covers(&ctx.exclusions) {
-        if let Some(observer) = observer {
-            observer.observe(RefreshEvent::Clearing);
-        }
-        unrecord(directory)?;
-        let can_clean = matches!(rewrite, Rewrite::InPlaceIfPossible(expected) if expected == seq)
-            && found.rows.is_empty()
-            && schema::is_secure_written(&connection)?
-            && !has_excluded_diagnostics(&connection, &ctx.exclusions, &guards)?;
-        if can_clean {
-            clean_in_place(connection, directory)?;
-        } else {
-            purge(Purge {
-                connection,
-                exclusions: &ctx.exclusions,
-                known: &known,
-                guards: &guards,
-                found: &found.rows,
-                directory,
-                staging: &staging,
-            })?;
+const RETRY: Duration = Duration::from_millis(250);
+const TURN: Duration = Duration::from_secs(1);
+const YIELD: Duration = Duration::from_millis(20);
+/// Sessions of older versions wait for the writer lock while they keep the index busy: queries for 5 s,
+/// `slimetrail index` for an hour.
+const HAND_BACK: Duration = Duration::from_secs(6);
+const LOOSE_PAGES: u64 = 1000;
+const COPY_BYTES_PER_MS: u64 = 200_000;
+const LARGE: u64 = 1 << 30;
+
+enum Step {
+    Done,
+    Merge,
+    CheckPostings,
+}
+
+/// What a run does at most once.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Once {
+    Announce,
+    ReportWaiting,
+    HandOverEarly,
+    HandBackWriter,
+}
+
+#[derive(Default)]
+struct Found {
+    sessions: BTreeSet<SessionKey>,
+    matching: Exclusions,
+    indexes_removed: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Purpose<'a> {
+    List,
+    Drop { own_staging: &'a Path },
+    Forget,
+}
+
+/// Clears the index of the listed sessions and of deleted text. The long parts run beside readers
+/// and in committed parts, so several processes can share them and a killed one loses one part.
+struct Clearing<'a> {
+    ctx: &'a Context,
+    directory: &'a Path,
+    lease: &'a lock::Lease,
+    observer: Option<&'a dyn Observer>,
+    limits: Limits,
+    purpose: Purpose<'a>,
+    started: Instant,
+    waiting: Instant,
+    /// Kept from the end of the merge to the last step, so that no other process deletes rows there.
+    writer: Option<File>,
+    /// The state of the full-text index whose postings were checked.
+    checked: Option<Vec<u8>>,
+    /// The refresh number and the record that this run took back.
+    withdrawn: Option<(i64, Exclusions)>,
+    turn: Duration,
+    pages: i64,
+    passes: u32,
+    size: u64,
+    done: BTreeSet<Once>,
+    found: Found,
+}
+
+impl<'a> Clearing<'a> {
+    fn new(
+        ctx: &'a Context,
+        directory: &'a Path,
+        lease: &'a lock::Lease,
+        limits: Limits,
+        observer: Option<&'a dyn Observer>,
+    ) -> Self {
+        let now = Instant::now();
+        Self {
+            ctx,
+            directory,
+            lease,
+            observer,
+            limits,
+            purpose: Purpose::List,
+            started: now,
+            waiting: now,
+            writer: None,
+            checked: None,
+            withdrawn: None,
+            turn: TURN,
+            pages: postings::part_pages(),
+            passes: 0,
+            size: 0,
+            done: BTreeSet::new(),
+            found: Found::default(),
         }
     }
-    sync(directory)?;
-    record(directory, &known.union(ctx.exclusions.clone()), seq)?;
-    let sessions: BTreeSet<_> = found.rows.into_iter().map(|row| row.key).collect();
-    let stats = ForgetStats {
-        removed: sessions.len() as u64,
-        indexes_removed,
-        unmatched: ctx.exclusions.clone().without(&found.matching).entries(),
-        unrecognized_files: unrecognized(directory)?,
+
+    fn run(mut self) -> Result<Found> {
+        let done = self.clear();
+        if matches!(done, Err(Error::ExclusionsUnfinished)) {
+            // The caller gets the reason it stopped, whatever happens to the lease here. An earlier
+            // request may have found another worker that has given up since.
+            let _ = self.hand_over();
+        }
+        done.map(|()| self.found)
+    }
+
+    fn clear(&mut self) -> Result<()> {
+        loop {
+            if self.purpose != Purpose::Forget && clean(&self.ctx.exclusions, self.directory)? {
+                return Ok(());
+            }
+            let step = self.alone()?;
+            if self.size >= large()
+                && matches!(step, Some(Step::Merge | Step::CheckPostings))
+                && self.done.insert(Once::HandOverEarly)
+            {
+                self.hand_over()?;
+            }
+            match step {
+                Some(Step::Done) => return Ok(()),
+                Some(Step::Merge) => self.merge()?,
+                Some(Step::CheckPostings) => self.check_postings()?,
+                None => {
+                    if self.patience().is_zero() {
+                        return Err(self.gave_up());
+                    }
+                    if self.writer.is_some()
+                        && self.waiting.elapsed() >= HAND_BACK
+                        && self.done.insert(Once::HandBackWriter)
+                    {
+                        self.writer = None;
+                    }
+                    continue;
+                }
+            }
+            self.waiting = Instant::now();
+        }
+    }
+
+    /// The only place that decides whether a command stops before the index is clear.
+    fn in_time(&self, needed: Duration) -> Result<()> {
+        match self.limits.work {
+            Some(limit) if self.started.elapsed() + needed >= limit => {
+                Err(Error::ExclusionsUnfinished)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn time_left(&self) -> Option<Duration> {
+        let limit = self.limits.work?;
+        Some(limit.saturating_sub(self.started.elapsed()))
+    }
+
+    /// How much longer to wait for processes that use the index.
+    fn patience(&self) -> Duration {
+        let left = self.limits.wait.saturating_sub(self.waiting.elapsed());
+        self.time_left().map_or(left, |time| time.min(left))
+    }
+
+    fn gave_up(&self) -> Error {
+        self.in_time(Duration::ZERO)
+            .err()
+            .unwrap_or(Error::ExclusionsBusy)
+    }
+
+    fn resume(&self) -> Result<()> {
+        match self
+            .lease
+            .resume(self.directory, self.patience().max(RETRY))
+        {
+            Err(Error::IndexBusy) => Err(self.gave_up()),
+            other => other,
+        }
+    }
+
+    /// Asks the observer to have the clearing finished elsewhere. A query on a large index does so
+    /// before the long part, because its caller may stop it at any time.
+    fn hand_over(&mut self) -> Result<()> {
+        let Some(observer) = self.observer else {
+            return Ok(());
+        };
+        if self.limits.work.is_none() {
+            return Ok(());
+        }
+        let mut ctx = self.ctx.clone();
+        ctx.roots = ctx.reader_roots();
+        ctx.index_dir = self.directory.into();
+        self.writer = None;
+        self.lease.release(self.directory)?;
+        observer.search_needs_refresh(&ctx, &BTreeSet::new());
+        self.resume()
+    }
+
+    fn alone(&mut self) -> Result<Option<Step>> {
+        let (lease, directory) = (self.lease, self.directory);
+        let wait = self.patience().min(RETRY);
+        let step = lease.exclusively(directory, wait, || self.step());
+        let resumed = self.resume();
+        let step = step?;
+        resumed?;
+        Ok(step)
+    }
+
+    /// The caller must be the only process using the index.
+    fn step(&mut self) -> Result<Step> {
+        let (ctx, directory) = (self.ctx, self.directory);
+        schema::preflight(directory)?;
+        let staging = directory.join(STAGING);
+        let own_staging = match self.purpose {
+            Purpose::Drop { own_staging } => Some(own_staging),
+            Purpose::List | Purpose::Forget => None,
+        };
+        lock::clear(&staging, own_staging)?;
+        search_refresh::restrict(directory, &ctx.exclusions)?;
+        self.found.indexes_removed += remove_other_indexes(directory)?;
+        let Some(mut connection) = schema::editable(directory)? else {
+            self.found.indexes_removed += u64::from(schema::leftover(directory)?);
+            schema::remove_database(directory)?;
+            sync(directory)?;
+            record(directory, &ctx.exclusions, 0)?;
+            return Ok(Step::Done);
+        };
+        let seq = schema::refresh_seq(&connection)?;
+        let mut known = recorded(directory, seq)?;
+        schema::guard_secure_writes(&connection, !known.is_empty())?;
+        let guards = guards(&connection, &ctx.exclusions)?;
+        let listed = listed(&connection, &ctx.exclusions, &guards)?;
+        if self.purpose != Purpose::Forget
+            && listed.rows.is_empty()
+            && known.covers(&ctx.exclusions)
+        {
+            sync(directory)?;
+            return Ok(Step::Done);
+        }
+        if let Some(observer) = self.observer
+            && self.done.insert(Once::Announce)
+        {
+            observer.observe(RefreshEvent::Clearing);
+        }
+        if !listed.rows.is_empty() {
+            // A row can hold text of a file that has moved to where another entry lists it.
+            unrecord(directory)?;
+        }
+        remove_listed(
+            &mut connection,
+            &ctx.exclusions,
+            &known,
+            &guards,
+            &listed.rows,
+        )?;
+        if !listed.rows.is_empty() {
+            self.withdrawn = Some((seq, std::mem::take(&mut known)));
+        }
+        self.found.matching = std::mem::take(&mut self.found.matching).union(listed.matching);
+        self.found
+            .sessions
+            .extend(listed.rows.into_iter().map(|row| row.key));
+        hooks::reached("removed");
+        self.size = schema::size(&connection)?;
+        if merge_left(&connection)? {
+            return Ok(Step::Merge);
+        }
+        let copy = self.purpose == Purpose::Forget || !schema::is_secure_written(&connection)?;
+        let only_dropped =
+            matches!(self.purpose, Purpose::Drop { .. }) && self.found.sessions.is_empty();
+        if (copy || !only_dropped)
+            && self.checked.as_ref() != Some(&postings::structure(&connection)?)
+        {
+            return Ok(Step::CheckPostings);
+        }
+        let known = known.union(self.still_true(&connection, seq)?);
+        if copy {
+            self.in_time(Duration::from_millis(self.size / COPY_BYTES_PER_MS))?;
+            schema::replace_with_copy(connection, directory, &staging)?;
+        } else {
+            schema::finalize_in_place(connection, directory)?;
+        }
+        sync(directory)?;
+        hooks::reached("cleaned");
+        record(directory, &known.union(ctx.exclusions.clone()), seq)?;
+        Ok(Step::Done)
+    }
+
+    /// The withdrawn entries hold again once the whole index is checked, unless rows came for them.
+    fn still_true(&self, connection: &Connection, seq: i64) -> Result<Exclusions> {
+        let Some((_, entries)) = self.withdrawn.as_ref().filter(|(at, _)| *at == seq) else {
+            return Ok(Exclusions::default());
+        };
+        let guards = guards(connection, entries)?;
+        let listed = listed(connection, entries, &guards)?;
+        Ok(if listed.rows.is_empty() {
+            entries.clone()
+        } else {
+            Exclusions::default()
+        })
+    }
+
+    /// Waits without the lease, so that a third process can still use the index alone for a moment.
+    fn lock_writer(&mut self) -> Result<()> {
+        if self.writer.is_some() {
+            return Ok(());
+        }
+        self.lease.release(self.directory)?;
+        let wait = self.time_left().unwrap_or(self.limits.wait);
+        let (observer, done) = (self.observer, &mut self.done);
+        let writer = lock::writer(self.directory, wait, || {
+            if let Some(observer) = observer
+                && done.insert(Once::ReportWaiting)
+            {
+                observer.observe(RefreshEvent::Waiting);
+            }
+        });
+        self.waiting = Instant::now();
+        let resumed = self.resume();
+        self.writer = Some(writer?.ok_or_else(|| self.gave_up())?);
+        resumed
+    }
+
+    /// The first pass lets other writers in between its turns, if it can go on after they wrote. What
+    /// they delete needs another pass, which keeps them out.
+    fn merge(&mut self) -> Result<()> {
+        loop {
+            self.lock_writer()?;
+            let quiet = {
+                let Some(connection) = schema::editable(self.directory)? else {
+                    return Ok(());
+                };
+                let turn = Instant::now();
+                loop {
+                    if !merge_left(&connection)? {
+                        hooks::reached("merged");
+                        return Ok(());
+                    }
+                    self.in_time(Duration::ZERO)?;
+                    self.passes += u32::from(merge_part(&connection, self.pages)?);
+                    if turn.elapsed() >= self.turn {
+                        break;
+                    }
+                }
+                postings::needs_quiet(&connection)?
+            };
+            if self.passes < 2 && !quiet {
+                self.writer = None;
+            }
+            self.lease.release(self.directory)?;
+            std::thread::sleep(YIELD);
+            self.waiting = Instant::now();
+            self.resume()?;
+        }
+    }
+
+    fn check_postings(&mut self) -> Result<()> {
+        if self.writer.is_none() {
+            // Another process may have finished the clearing meanwhile, so the caller looks again.
+            return self.lock_writer();
+        }
+        let Some(connection) = schema::existing(self.directory)? else {
+            return Ok(());
+        };
+        connection.execute_batch("BEGIN")?;
+        if postings::holds_deleted(&connection)? {
+            return Ok(());
+        }
+        let state = postings::structure(&connection)?;
+        postings::check(&connection, &|| self.in_time(Duration::ZERO))?;
+        self.checked = Some(state);
+        hooks::reached("checked");
+        Ok(())
+    }
+}
+
+fn large() -> u64 {
+    hooks::number("SLIMETRAIL_TEST_LARGE_INDEX").unwrap_or(LARGE)
+}
+
+fn merge_left(connection: &Connection) -> Result<bool> {
+    Ok(postings::holds_deleted(connection)? || schema::free_pages(connection)? > LOOSE_PAGES)
+}
+
+/// Returns whether the part began a new pass over the full-text index.
+fn merge_part(connection: &Connection, pages: i64) -> Result<bool> {
+    let began = if postings::holds_deleted(connection)? {
+        postings::merge_on(connection, pages)?
+    } else {
+        schema::reclaim_part(connection)?;
+        false
     };
-    Ok((stats, found.matching))
+    hooks::reached("merging");
+    Ok(began)
 }
 
 fn remove_other_indexes(directory: &Path) -> Result<u64> {
@@ -798,16 +1112,6 @@ fn listed(
     Ok(found)
 }
 
-struct Purge<'a> {
-    connection: Connection,
-    exclusions: &'a Exclusions,
-    known: &'a Exclusions,
-    guards: &'a BTreeMap<String, MultiMatcher<'a>>,
-    found: &'a BTreeSet<Row>,
-    directory: &'a Path,
-    staging: &'a Path,
-}
-
 fn diagnostic_matches_exclusion(
     diagnostic: &Diagnostic,
     exclusions: &Exclusions,
@@ -819,52 +1123,31 @@ fn diagnostic_matches_exclusion(
         })
 }
 
-fn has_excluded_diagnostics(
-    connection: &Connection,
+fn remove_listed(
+    connection: &mut Connection,
     exclusions: &Exclusions,
+    known: &Exclusions,
     guards: &BTreeMap<String, MultiMatcher<'_>>,
-) -> Result<bool> {
-    store::has_diagnostic(connection, |namespace, diagnostic| {
-        let guard = guard(guards, namespace)?;
-        Ok(diagnostic_matches_exclusion(diagnostic, exclusions, guard))
-    })
-}
-
-fn clean_in_place(connection: Connection, directory: &Path) -> Result<()> {
-    connection.execute_batch("PRAGMA wal_autocheckpoint=0;")?;
-    postings::merge(&connection)?;
-    store::reclaim(&connection)?;
-    postings::check_docsize(&connection)?;
-    schema::finalize_in_place(connection, directory)
-}
-
-fn purge(mut request: Purge<'_>) -> Result<()> {
-    let transaction = request.connection.transaction()?;
+    rows: &BTreeSet<Row>,
+) -> Result<()> {
+    let transaction = connection.transaction()?;
     schema::ensure_policies(&transaction)?;
-    store::record_policy(&transaction, request.known)?;
-    for row in request.found {
+    store::record_policy(&transaction, known)?;
+    for row in rows {
         store::delete_source(&transaction, &row.namespace, row.key.agent, &row.source)?;
     }
-
-    let removed_sources: BTreeSet<&str> = request
-        .found
-        .iter()
-        .map(|row| row.source.as_str())
-        .collect();
+    let removed_sources: BTreeSet<&str> = rows.iter().map(|row| row.source.as_str()).collect();
     store::retain_diagnostics(&transaction, |namespace, diagnostic| {
-        let guard = guard(request.guards, namespace)?;
-        Ok(
-            !diagnostic_matches_exclusion(diagnostic, request.exclusions, guard)
-                && !diagnostic
-                    .source
-                    .as_deref()
-                    .is_some_and(|source| removed_sources.contains(source)),
-        )
+        let guard = guard(guards, namespace)?;
+        Ok(!diagnostic_matches_exclusion(diagnostic, exclusions, guard)
+            && !diagnostic
+                .source
+                .as_deref()
+                .is_some_and(|source| removed_sources.contains(source)))
     })?;
     store::prune_policies(&transaction)?;
     transaction.commit()?;
-    postings::merge(&request.connection)?;
-    schema::replace_with_copy(request.connection, request.directory, request.staging)
+    Ok(())
 }
 
 pub(crate) fn check(ctx: &Context, wait: Duration) -> Result<ForgetCheck> {
@@ -1008,5 +1291,258 @@ fn staging_state(staging: &Path) -> Option<ForgetCheckReason> {
                 })
             },
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{RefreshOptions, testing::context};
+    use std::cell::RefCell;
+
+    const WAIT: Duration = Duration::from_millis(500);
+
+    fn exclusions(id: &str) -> Exclusions {
+        let list = serde_json::json!({"version": 1, "sessions": [id], "paths": []});
+        Exclusions::parse(list.to_string().as_bytes()).unwrap()
+    }
+
+    fn indexed(home: &Path) -> Context {
+        let ctx = context(home);
+        crate::refresh(
+            &ctx,
+            &BTreeSet::from([Agent::Claude]),
+            &RefreshOptions::FULL,
+        )
+        .unwrap();
+        ctx.with_exclusions(exclusions("claude:listed"))
+    }
+
+    fn leave_deleted_row(ctx: &Context) {
+        let connection = schema::editable(&ctx.index_dir).unwrap().unwrap();
+        connection
+            .execute_batch(
+                "INSERT INTO search_fts(rowid,folded) VALUES(7,'some text');
+                DELETE FROM search_fts WHERE rowid=7;",
+            )
+            .unwrap();
+        assert!(merge_left(&connection).unwrap());
+    }
+
+    fn free(directory: &Path, name: &str, wait: Duration) -> bool {
+        lock::exclusive(&directory.join(name), wait)
+            .unwrap()
+            .is_some()
+    }
+
+    struct Events(std::sync::mpsc::Sender<RefreshEvent>);
+
+    impl Observer for Events {
+        fn observe(&self, event: RefreshEvent) {
+            self.0.send(event).unwrap();
+        }
+    }
+
+    #[derive(Default)]
+    struct Asked(RefCell<Vec<(BTreeSet<Agent>, bool)>>);
+
+    impl Observer for Asked {
+        fn observe(&self, _: RefreshEvent) {}
+        fn search_needs_refresh(&self, ctx: &Context, agents: &BTreeSet<Agent>) {
+            let free = [lock::LIFECYCLE, lock::WRITER]
+                .iter()
+                .all(|name| free(&ctx.index_dir, name, Duration::ZERO));
+            self.0.borrow_mut().push((agents.clone(), free));
+        }
+    }
+
+    #[test]
+    fn a_query_out_of_time_asks_for_the_clearing_with_no_lock_held() {
+        let home = tempfile::tempdir().unwrap();
+        let ctx = indexed(home.path());
+        leave_deleted_row(&ctx);
+        let lease = lock::Lease::shared(&ctx.index_dir, WAIT).unwrap();
+        let limits = Limits {
+            wait: WAIT,
+            work: Some(Duration::ZERO),
+        };
+        let asked = Asked::default();
+        let run = Clearing {
+            done: BTreeSet::from([Once::HandOverEarly]),
+            ..Clearing::new(&ctx, &ctx.index_dir, &lease, limits, Some(&asked))
+        }
+        .run();
+        assert!(matches!(run, Err(Error::ExclusionsUnfinished)));
+        assert_eq!(asked.0.take(), [(BTreeSet::new(), true)]);
+        assert!(!free(&ctx.index_dir, lock::LIFECYCLE, Duration::ZERO));
+    }
+
+    #[test]
+    fn a_process_that_waits_to_merge_leaves_the_index_to_others() {
+        let home = tempfile::tempdir().unwrap();
+        let ctx = indexed(home.path());
+        let writer = lock::exclusive(&ctx.index_dir.join(lock::WRITER), WAIT).unwrap();
+        let (sender, events) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let (ctx, limits) = (&ctx, Limits::waiting(lock::WAIT));
+            let waits = scope.spawn(move || {
+                let observer = Events(sender);
+                let lease = lock::Lease::shared(&ctx.index_dir, WAIT).unwrap();
+                Clearing::new(ctx, &ctx.index_dir, &lease, limits, Some(&observer))
+                    .run()
+                    .map(|_| ())
+            });
+            assert!(matches!(events.recv().unwrap(), RefreshEvent::Clearing));
+            assert!(matches!(events.recv().unwrap(), RefreshEvent::Waiting));
+            assert!(free(&ctx.index_dir, lock::LIFECYCLE, Duration::ZERO));
+            drop(writer);
+            waits.join().unwrap().unwrap();
+        });
+    }
+
+    #[test]
+    fn a_second_pass_keeps_other_writers_out() {
+        let home = tempfile::tempdir().unwrap();
+        let ctx = indexed(home.path());
+        leave_deleted_row(&ctx);
+        let lease = lock::Lease::shared(&ctx.index_dir, WAIT).unwrap();
+        let mut clearing = Clearing {
+            turn: Duration::ZERO,
+            passes: 1,
+            ..Clearing::new(&ctx, &ctx.index_dir, &lease, Limits::waiting(WAIT), None)
+        };
+        clearing.lock_writer().unwrap();
+        std::thread::scope(|scope| {
+            let other = scope.spawn(|| free(&ctx.index_dir, lock::WRITER, WAIT));
+            clearing.merge().unwrap();
+            assert!(!other.join().unwrap());
+        });
+    }
+
+    #[test]
+    fn a_first_pass_over_few_segments_keeps_other_writers_out() {
+        let home = tempfile::tempdir().unwrap();
+        let ctx = indexed(home.path());
+        let text = (0..20_000_u32).fold(String::new(), |text, n| {
+            format!("{text} {:x}", n.wrapping_mul(2_654_435_761))
+        });
+        schema::editable(&ctx.index_dir)
+            .unwrap()
+            .unwrap()
+            .execute("INSERT INTO search_fts(rowid,folded) VALUES(8,?1)", [text])
+            .unwrap();
+        leave_deleted_row(&ctx);
+        let lease = lock::Lease::shared(&ctx.index_dir, WAIT).unwrap();
+        let mut clearing = Clearing {
+            turn: Duration::ZERO,
+            pages: 1,
+            ..Clearing::new(&ctx, &ctx.index_dir, &lease, Limits::waiting(WAIT), None)
+        };
+        clearing.lock_writer().unwrap();
+        std::thread::scope(|scope| {
+            let other = scope.spawn(|| free(&ctx.index_dir, lock::WRITER, WAIT / 5));
+            clearing.merge().unwrap();
+            assert!(!other.join().unwrap());
+        });
+        assert_eq!(clearing.passes, 1);
+    }
+
+    #[test]
+    fn a_process_that_cannot_use_the_index_alone_hands_the_writer_lock_back() {
+        let home = tempfile::tempdir().unwrap();
+        let ctx = indexed(home.path());
+        let _busy = lock::Lease::shared(&ctx.index_dir, WAIT).unwrap();
+        let lease = lock::Lease::shared(&ctx.index_dir, WAIT).unwrap();
+        let limits = Limits::waiting(HAND_BACK + WAIT);
+        let mut clearing = Clearing::new(&ctx, &ctx.index_dir, &lease, limits, None);
+        clearing.lock_writer().unwrap();
+        clearing.waiting = Instant::now().checked_sub(HAND_BACK).unwrap();
+        assert!(matches!(clearing.clear(), Err(Error::ExclusionsBusy)));
+        assert!(free(&ctx.index_dir, lock::WRITER, Duration::ZERO));
+    }
+
+    #[test]
+    fn a_process_keeps_the_writer_lock_once_it_has_handed_it_back() {
+        let home = tempfile::tempdir().unwrap();
+        let ctx = indexed(home.path());
+        let _busy = lock::Lease::shared(&ctx.index_dir, WAIT).unwrap();
+        let lease = lock::Lease::shared(&ctx.index_dir, WAIT).unwrap();
+        let limits = Limits::waiting(HAND_BACK + WAIT);
+        let mut clearing = Clearing {
+            done: BTreeSet::from([Once::HandBackWriter]),
+            ..Clearing::new(&ctx, &ctx.index_dir, &lease, limits, None)
+        };
+        clearing.lock_writer().unwrap();
+        clearing.waiting = Instant::now().checked_sub(HAND_BACK).unwrap();
+        assert!(matches!(clearing.clear(), Err(Error::ExclusionsBusy)));
+        assert!(!free(&ctx.index_dir, lock::WRITER, Duration::ZERO));
+    }
+
+    #[test]
+    fn a_process_that_got_the_writer_lock_looks_again_before_it_checks() {
+        let home = tempfile::tempdir().unwrap();
+        let ctx = indexed(home.path());
+        let lease = lock::Lease::shared(&ctx.index_dir, WAIT).unwrap();
+        let mut clearing = Clearing::new(&ctx, &ctx.index_dir, &lease, Limits::waiting(WAIT), None);
+        clearing.check_postings().unwrap();
+        assert!(clearing.writer.is_some() && clearing.checked.is_none());
+    }
+
+    #[test]
+    fn a_query_out_of_time_does_not_begin_a_copy() {
+        let home = tempfile::tempdir().unwrap();
+        let ctx = indexed(home.path());
+        schema::editable(&ctx.index_dir)
+            .unwrap()
+            .unwrap()
+            .execute("DELETE FROM secure_writes", [])
+            .unwrap();
+        let lease = lock::Lease::shared(&ctx.index_dir, WAIT).unwrap();
+        let mut clearing = Clearing::new(&ctx, &ctx.index_dir, &lease, Limits::waiting(WAIT), None);
+        clearing.lock_writer().unwrap();
+        clearing.check_postings().unwrap();
+        clearing.limits.work = Some(Duration::ZERO);
+        assert!(matches!(clearing.step(), Err(Error::ExclusionsUnfinished)));
+    }
+
+    #[test]
+    fn a_command_has_one_time_limit_for_all_its_clearing() {
+        let limits = Limits {
+            wait: WAIT,
+            work: Some(WAIT),
+        };
+        assert_eq!(limits.after(WAIT / 5).work, Some(WAIT / 5 * 4));
+    }
+
+    #[test]
+    fn the_first_wait_for_the_index_is_part_of_the_time_limit() {
+        let home = tempfile::tempdir().unwrap();
+        let ctx = indexed(home.path());
+        let resolved = ResolvedStores::resolve(&ctx).unwrap();
+        let _alone = lock::exclusive(&ctx.index_dir.join(lock::LIFECYCLE), WAIT)
+            .unwrap()
+            .unwrap();
+        let limits = Limits {
+            wait: Duration::from_secs(60),
+            work: Some(WAIT),
+        };
+        let started = Instant::now();
+        let done = ensure(&ctx, &resolved, &ctx.index_dir, limits, None);
+        assert!(matches!(done, Err(Error::ExclusionsBusy)));
+        assert!(started.elapsed() < limits.wait / 2);
+    }
+
+    #[test]
+    fn rows_deleted_before_the_check_are_merged_first() {
+        let home = tempfile::tempdir().unwrap();
+        let ctx = indexed(home.path());
+        leave_deleted_row(&ctx);
+        let lease = lock::Lease::shared(&ctx.index_dir, WAIT).unwrap();
+        let mut clearing = Clearing::new(&ctx, &ctx.index_dir, &lease, Limits::waiting(WAIT), None);
+        clearing.lock_writer().unwrap();
+        clearing.check_postings().unwrap();
+        assert_eq!(clearing.checked, None);
+        clearing.run().unwrap();
+        assert!(clean(&ctx.exclusions, &ctx.index_dir).unwrap());
     }
 }

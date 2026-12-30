@@ -125,18 +125,35 @@ itself was never indexed.
 
 **Check `unmatched`.** The exit code is 0 even if nothing matched. A ref appears there when no
 indexed session, descendant or dependency matches it. Check the ID and `--index-dir`. The index
-knows a file by the path it had when indexed, so list a session's ID as well as its path.
+knows a file by the path it had when indexed, so list a session's ID as well as its path. If an earlier
+run was stopped or failed after it had removed a session, that session's entry appears there too. Use
+`forget --check` to see whether the index is clear.
 
 It rewrites the index file, so the text cannot be recovered from deleted search postings, free pages
 or the write-ahead log. It also deletes index files of other slimetrail versions and leftover
-database copies. This needs the index to itself. `forget` waits up to 60 s for other slimetrail
-processes, then fails with exit 2 and leaves the index as it was. Before the new file replaces the
+database copies. This needs the index to itself at the start and the end. `forget` waits up to 60 s for
+other slimetrail processes, then fails with exit 2. Listed text can then still be in the file, and the
+next run goes on. Before the new file replaces the
 old one, slimetrail checks that it holds no text without a session, and fails with exit 2 if it does.
 An empty list changes nothing.
 
-Every other command does the same before it answers, if the index has not been cleared of the listed
+Every other command clears the index too before it answers, if that has not been done for the listed
 sessions yet. It waits up to 60 s for other processes, then fails with exit 2. `tail` does so only
 when an index exists.
+
+On a large index this can take minutes. A query spends up to 240 s on it. If that is not enough, it
+fails with exit 2 and keeps the work done so far. A command that is stopped keeps its work as well, so
+the next one goes on from there. Many programs stop a command after five minutes, so the query ends
+before that and can say what is left. To finish without that limit, run `slimetrail index` with the
+same list.
+
+When a query cannot finish, a background process does. On an index of 1 GiB or more, the query starts
+it before the long part, so the work goes on even if the query is stopped. `tail` starts none.
+
+Commands without a list, and commands whose list was cleared before, can use the index meanwhile. Once
+clearing has removed a session from the index, every command with a list waits for it or helps. A query
+that was already waiting to update the index can still answer, without the listed sessions and with
+exit 1.
 
 **The exception is a file that moved to a listed path after it was indexed, when its session ID
 is not listed.** The index still has its text under the old path, which the list does not match, so
@@ -148,18 +165,15 @@ of the store cannot be read, or when `sessions` or `timeline`
 run `slimetrail forget`.
 
 Allow about as much free space as the index uses for a full rewrite. `forget` rewrites the index
-every time. Other commands do so once after entries are added to the list, and then only check the
-index. When a refresh drops an unrelated file-backed session while the list has path entries,
-slimetrail clears its text in place (merging full-text segments, vacuuming free pages, and
-truncating the WAL) without copying the database file; an index last written by an older release
-performs one full rewrite first. A full rewrite still runs when a dropped file still exists on disk
-(such as a changed internal session ID, symlink, companion or unseen Codex twin), when a
-database-backed or ancestry-tracked agent (Antigravity, Devin, OpenCode) drops a session while one
-of its IDs is listed, when a dropped row matches a listed ID or subagent folder, or when a run
-without the list has indexed a listed session. Deleting an unlisted file-backed session when the
-list contains only session IDs updates the index in place without merging or rewriting.
+every time. Other commands clear the text in place, by merging full-text segments and removing free
+pages and the write-ahead log. They rewrite the file once if an older release wrote to it last.
+Commands do this after entries are added to the list, when a run without the list has indexed a listed
+session, and when a refresh drops a session that a list entry could match, which any path entry could.
+Deleting an unlisted file-backed session when the list contains only session IDs needs no clearing.
 
-After adding to the list, run `forget` first so that the next search does not wait for it.
+After adding to the list, run `forget` or `slimetrail index` first so that the next search does not wait
+for it. `forget` also names entries that match nothing. `index` lets other commands use the index for
+most of the time.
 
 ### Check whether the index holds listed sessions
 

@@ -274,12 +274,24 @@ fn files_below(directory: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// The checksums in the 136-byte header of a WAL index can equal a short marker by chance.
+fn contents(path: &Path) -> Vec<u8> {
+    let bytes = fs::read(path).unwrap();
+    let header = if path.to_string_lossy().ends_with("-shm") {
+        136
+    } else {
+        0
+    };
+    bytes.into_iter().skip(header).collect()
+}
+
 fn holding(directory: &Path, needle: &[u8]) -> Vec<PathBuf> {
     files_below(directory)
         .into_iter()
         .filter(|path| {
-            let bytes = fs::read(path).unwrap();
-            bytes.windows(needle.len()).any(|window| window == needle)
+            contents(path)
+                .windows(needle.len())
+                .any(|window| window == needle)
         })
         .collect()
 }
@@ -789,50 +801,71 @@ fn holding_ids(ctx: &Context, ids: &[&str]) -> Context {
     ctx.clone().with_exclusions(list(&ids, &[]))
 }
 
+fn covers(listing: &Context) -> bool {
+    let check = forget_check(listing, WAIT).unwrap().data.unwrap();
+    check == ForgetCheck::clear()
+}
+
+/// Pages that name deleted rows. Clearing merges them away.
+fn tombstones(ctx: &Context) -> u64 {
+    Connection::open(ctx.index_dir.join(DATABASE))
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM search_fts_data WHERE id>=?1",
+            [1_i64 << 53],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
 fn identity(ctx: &Context) -> u64 {
     fs::metadata(ctx.index_dir.join(DATABASE)).unwrap().ino()
 }
 
 #[test]
-fn an_index_is_rewritten_only_for_what_it_may_still_hold() {
+fn an_index_is_cleared_again_only_for_what_it_may_still_hold() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = support::context(dir.path());
     let run = |ids: &[&str]| {
-        session_ids(&holding_ids(&ctx, ids), Agent::Claude);
-        identity(&ctx)
+        let heard = Heard(Vec::new().into());
+        let options = RefreshOptions {
+            observer: Some(&heard),
+            ..RefreshOptions::QUERY
+        };
+        sessions(
+            &holding_ids(&ctx, ids),
+            &everywhere(Agent::Claude),
+            &options,
+        )
+        .unwrap();
+        heard.0.take().contains(&RefreshEvent::Clearing)
     };
     claude(&ctx, SHOWN, "harmless");
     fs::remove_file(claude(&ctx, HIDDEN, MARKER)).unwrap();
     index_all(&ctx);
-    let scrubbed = run(&[HIDDEN, "other-0004"]);
+    assert!(run(&[HIDDEN, "other-0004"]), "a new list");
     claude(&ctx, "third", "also harmless");
     index_all(&ctx);
-    assert_eq!(
-        run(&[HIDDEN, "other-0004"]),
-        scrubbed,
-        "nothing listed came"
-    );
+    assert!(!run(&[HIDDEN, "other-0004"]), "nothing listed came");
 
     let other = claude(&ctx, "other-0004", MARKER);
     index_all(&ctx);
-    assert_eq!(run(&[HIDDEN]), scrubbed, "an unrelated entry came back");
+    assert!(!run(&[HIDDEN]), "an unrelated entry came back");
     fs::remove_file(other).unwrap();
     index_all(&ctx);
-    let again = run(&[HIDDEN, "other-0004"]);
-    assert_ne!(again, scrubbed, "a listed session came back");
+    assert!(run(&[HIDDEN, "other-0004"]), "a listed session came back");
     assert_eq!(holding(&ctx.index_dir, RARE), Vec::<PathBuf>::new());
 
     claude(&ctx, "fifth-0005", MARKER);
     index_all(&ctx);
-    let grown = run(&["fifth-0005"]);
-    assert_ne!(grown, again, "the list grew");
+    assert!(run(&["fifth-0005"]), "the list grew");
     assert_eq!(holding(&ctx.index_dir, RARE), Vec::<PathBuf>::new());
-    assert_eq!(run(&[HIDDEN]), grown, "both lists stay recorded");
+    assert!(!run(&[HIDDEN]), "both lists stay recorded");
 
     let newer = ctx.index_dir.join("index-v99.sqlite3");
     write(&newer, MARKER);
     fs::set_permissions(&newer, fs::Permissions::from_mode(0o600)).unwrap();
-    assert_eq!(run(&[HIDDEN]), grown, "only another version's file came");
+    assert!(!run(&[HIDDEN]), "only another version's file came");
     assert!(!newer.exists());
 }
 
@@ -881,10 +914,31 @@ fn an_interrupted_scrub_is_done_again() {
     let error = forget(&listing, &waiting(WAIT)).unwrap_err();
     assert!(matches!(error, Error::ExclusionsBusy), "{error}");
     drop(store);
-    let interrupted = identity(&ctx);
+    assert!(!ctx.index_dir.join("exclusions.json").exists());
     session_ids(&listing, Agent::Claude);
-    assert_ne!(identity(&ctx), interrupted);
     assert_eq!(holding(&ctx.index_dir, RARE), Vec::<PathBuf>::new());
+}
+
+#[test]
+fn a_refresh_after_a_failed_clearing_clears_the_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = support::context(dir.path());
+    claude(&ctx, SHOWN, "harmless");
+    let gone = claude(&ctx, "unlisted-1", MARKER);
+    let held = dir.path().join("elsewhere");
+    let listing = ctx.clone().with_exclusions(list(&[], &[&held]));
+    index_all(&listing);
+    let mut index = IndexSession::open(&listing).unwrap();
+    let mut again = || index.refresh(&BTreeSet::from([Agent::Claude]), &RefreshOptions::QUERY);
+    fs::remove_file(gone).unwrap();
+    let staging = ctx.index_dir.join("staging");
+    fs::set_permissions(&staging, fs::Permissions::from_mode(0o755)).unwrap();
+    again().unwrap_err();
+    fs::set_permissions(&staging, fs::Permissions::from_mode(0o700)).unwrap();
+    again().unwrap();
+    assert_eq!(holding(&ctx.index_dir, RARE), Vec::<PathBuf>::new());
+    drop(index);
+    assert!(covers(&listing));
 }
 
 #[test]
@@ -971,13 +1025,17 @@ fn an_index_that_keeps_text_of_no_session_is_not_accepted_as_cleared() {
     let ctx = support::context(dir.path());
     claude(&ctx, SHOWN, "harmless");
     index_all(&ctx);
-    Connection::open(ctx.index_dir.join(DATABASE))
-        .unwrap()
+    let store = Connection::open(ctx.index_dir.join(DATABASE)).unwrap();
+    store
         .execute(
             "INSERT INTO search_fts(rowid,folded) VALUES(999999,?)",
             [MARKER],
         )
         .unwrap();
+    store
+        .execute("DELETE FROM search_fts_docsize WHERE id=999999", [])
+        .unwrap();
+    drop(store);
     let before = identity(&ctx);
     let listing = holding_ids(&ctx, &[HIDDEN]);
     for error in [
@@ -2076,7 +2134,6 @@ fn unlisted_delete_with_id_only_list_does_not_block_on_shared_readers() {
     let gone = claude(&ctx, "earlier", "temporary");
     let listing = holding_ids(&ctx, &[HIDDEN]);
     index_all(&listing);
-    let before = identity(&ctx);
 
     let mut index = IndexSession::open(&listing).unwrap();
     let reader = File::open(ctx.index_dir.join("lifecycle.lock")).unwrap();
@@ -2087,7 +2144,7 @@ fn unlisted_delete_with_id_only_list_does_not_block_on_shared_readers() {
         .unwrap();
     assert!(!refreshed.incomplete);
     assert_eq!(refreshed.data.unwrap().removed, 1);
-    assert_eq!(identity(&ctx), before);
+    assert!(tombstones(&ctx) > 0);
 }
 
 #[test]
@@ -2101,7 +2158,6 @@ fn unlisted_refresh_and_cross_agent_deletions_preserve_id_only_exclusions() {
     let anti = place(&ctx, Agent::Antigravity, "anti-open", "antigravity text");
     let listing = holding_ids(&ctx, &[HIDDEN]);
     index_all(&listing);
-    let before = identity(&ctx);
 
     fs::remove_file(gone).unwrap();
     let unlisted = index_all(&ctx);
@@ -2112,7 +2168,7 @@ fn unlisted_refresh_and_cross_agent_deletions_preserve_id_only_exclusions() {
         hits(&listing, Agent::Claude, "harmless").data.unwrap(),
         [SHOWN]
     );
-    assert_eq!(identity(&ctx), before);
+    assert!(tombstones(&ctx) > 0);
 
     Connection::open(&ctx.roots.devin_sessions_db)
         .unwrap()
@@ -2126,7 +2182,7 @@ fn unlisted_refresh_and_cross_agent_deletions_preserve_id_only_exclusions() {
     let indexed = index_all(&listing);
     assert!(!indexed.incomplete);
     assert_eq!(indexed.data.unwrap().removed, 3);
-    assert_eq!(identity(&ctx), before);
+    assert!(tombstones(&ctx) > 0);
 }
 
 #[test]
@@ -2151,8 +2207,7 @@ fn a_list_with_paths_cleans_in_place_on_drop_while_other_runs_still_invalidate_p
     let mut ids = session_ids(&mixed, Agent::Claude).data.unwrap();
     ids.sort();
     assert_eq!(ids, [SHOWN, "unlisted-2", "unlisted-3"]);
-    let after_first = identity(&ctx);
-    assert_eq!(after_first, before);
+    assert_eq!(identity(&ctx), before);
     assert_eq!(holding(&ctx.index_dir, first_rare), Vec::<PathBuf>::new());
     assert_eq!(holding(&ctx.index_dir, b"firstgone"), Vec::<PathBuf>::new());
     assert_eq!(holding(&ctx.index_dir, RARE).len(), 1);
@@ -2161,24 +2216,23 @@ fn a_list_with_paths_cleans_in_place_on_drop_while_other_runs_still_invalidate_p
     let mut ids = session_ids(&id_only, Agent::Claude).data.unwrap();
     ids.sort();
     assert_eq!(ids, [SHOWN, "unlisted-3"]);
-    assert_eq!(identity(&ctx), after_first);
+    assert!(!covers(&mixed));
     let mut ids = session_ids(&mixed, Agent::Claude).data.unwrap();
     ids.sort();
     assert_eq!(ids, [SHOWN, "unlisted-3"]);
-    let after_mixed = identity(&ctx);
-    assert_ne!(after_mixed, after_first);
+    assert!(covers(&mixed));
 
     fs::remove_file(third_gone).unwrap();
     index_all(&ctx);
     assert_eq!(session_ids(&id_only, Agent::Claude).data.unwrap(), [SHOWN]);
-    assert_eq!(identity(&ctx), after_mixed);
+    assert!(!covers(&mixed));
     assert_eq!(session_ids(&mixed, Agent::Claude).data.unwrap(), [SHOWN]);
-    assert_ne!(identity(&ctx), after_mixed);
+    assert_eq!(identity(&ctx), before);
     assert_eq!(holding(&ctx.index_dir, RARE), Vec::<PathBuf>::new());
 }
 
 #[test]
-fn in_place_session_replacement_under_id_only_list_rewrites_only_when_replaced_id_is_listed() {
+fn replacing_a_listed_session_in_its_file_clears_the_replaced_text() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = support::context(dir.path());
     let path = ctx.roots.pi_sessions.join("reused.jsonl");
@@ -2189,11 +2243,10 @@ fn in_place_session_replacement_under_id_only_list_rewrites_only_when_replaced_i
     reuse("earlier", "temporary");
     let listing = holding_agent_ids(&ctx, Agent::Pi, &[HIDDEN]);
     index_all(&listing);
-    let before = identity(&ctx);
 
     reuse(SHOWN, "harmless");
     assert_eq!(session_ids(&listing, Agent::Pi).data.unwrap(), [SHOWN]);
-    assert_eq!(identity(&ctx), before);
+    assert!(tombstones(&ctx) > 0);
 
     reuse(HIDDEN, MARKER);
     index_all(&ctx);
@@ -2201,26 +2254,23 @@ fn in_place_session_replacement_under_id_only_list_rewrites_only_when_replaced_i
     forge_record(&listing);
     reuse(SHOWN, "replaced harmless");
     index_all(&ctx);
-    let after_replace = identity(&ctx);
     assert_eq!(session_ids(&listing, Agent::Pi).data.unwrap(), [SHOWN]);
-    assert_ne!(identity(&ctx), after_replace);
     assert_eq!(holding(&ctx.index_dir, RARE), Vec::<PathBuf>::new());
 }
 
 #[test]
-fn moving_an_unlisted_session_skips_rewrite_while_moving_a_listed_subagent_rewrites() {
+fn moving_a_listed_subagent_clears_its_text() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = support::context(dir.path());
     let old = claude(&ctx, SHOWN, "harmless");
     let listing = holding_ids(&ctx, &[HIDDEN]);
     index_all(&listing);
-    let before = identity(&ctx);
 
     let moved = ctx.roots.claude_projects.join("app-moved/moved.jsonl");
     fs::create_dir_all(moved.parent().unwrap()).unwrap();
     fs::rename(&old, &moved).unwrap();
     assert_eq!(session_ids(&listing, Agent::Claude).data.unwrap(), [SHOWN]);
-    assert_eq!(identity(&ctx), before);
+    assert!(tombstones(&ctx) > 0);
 
     let subagent = claude_subagent(&ctx, HIDDEN, "agent-1", MARKER);
     index_all(&ctx);
@@ -2231,16 +2281,14 @@ fn moving_an_unlisted_session_skips_rewrite_while_moving_a_listed_subagent_rewri
     fs::remove_file(&subagent).unwrap();
     write(&relocated, &lines(&[updated]));
     index_all(&ctx);
-    let after_move = identity(&ctx);
     let mut ids = session_ids(&listing, Agent::Claude).data.unwrap();
     ids.sort();
     assert_eq!(ids, ["agent-1", SHOWN]);
-    assert_ne!(identity(&ctx), after_move);
     assert_eq!(holding(&ctx.index_dir, RARE), Vec::<PathBuf>::new());
 }
 
 #[test]
-fn editing_an_indexed_files_internal_id_to_a_listed_id_triggers_a_rewrite() {
+fn editing_an_indexed_files_internal_id_to_a_listed_id_clears_its_text() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = support::context(dir.path());
     claude(&ctx, SHOWN, "harmless");
@@ -2250,17 +2298,15 @@ fn editing_an_indexed_files_internal_id_to_a_listed_id_triggers_a_rewrite() {
     let listing = holding_ids(&ctx, &[HIDDEN]);
     index_all(&listing);
     assert_eq!(holding(&ctx.index_dir, RARE).len(), 1);
-    let before = identity(&ctx);
 
     let became_listed = json!({"type":"user","sessionId":HIDDEN,"uuid":"u1","cwd":"/fixture/project","timestamp":"2026-08-10T10:00:00Z","message":{"role":"user","content":"now listed"}});
     write(&neutral, &lines(&[became_listed]));
     assert_eq!(session_ids(&listing, Agent::Claude).data.unwrap(), [SHOWN]);
-    assert_ne!(identity(&ctx), before);
     assert_eq!(holding(&ctx.index_dir, RARE), Vec::<PathBuf>::new());
 }
 
 #[test]
-fn replacing_an_indexed_file_with_a_listed_or_dangling_symlink_triggers_a_rewrite() {
+fn replacing_an_indexed_file_with_a_listed_or_dangling_symlink_clears_its_text() {
     for dangling in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let ctx = support::context(dir.path());
@@ -2278,12 +2324,10 @@ fn replacing_an_indexed_file_with_a_listed_or_dangling_symlink_triggers_a_rewrit
         let listing = holding_ids(&ctx, &[HIDDEN]);
         index_all(&listing);
         assert_eq!(holding(&ctx.index_dir, RARE).len(), 1);
-        let before = identity(&ctx);
 
         fs::remove_file(&alias).unwrap();
         std::os::unix::fs::symlink(&target, &alias).unwrap();
         assert_eq!(session_ids(&listing, Agent::Claude).data.unwrap(), [SHOWN]);
-        assert_ne!(identity(&ctx), before, "dangling={dangling}");
         assert_eq!(
             holding(&ctx.index_dir, RARE),
             Vec::<PathBuf>::new(),
@@ -2293,7 +2337,7 @@ fn replacing_an_indexed_file_with_a_listed_or_dangling_symlink_triggers_a_rewrit
 }
 
 #[test]
-fn codex_twin_transition_skips_rewrite_when_unlisted_and_rewrites_when_listed() {
+fn codex_twin_transition_clears_the_replaced_text_when_listed() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = support::context(dir.path());
     let shown = place(&ctx, Agent::Codex, SHOWN, "harmless").files.remove(0);
@@ -2309,7 +2353,6 @@ fn codex_twin_transition_skips_rewrite_when_unlisted_and_rewrites_when_listed() 
     let listing = holding_agent_ids(&ctx, Agent::Codex, &[HIDDEN]);
     index_all(&listing);
     assert_eq!(holding(&ctx.index_dir, RARE).len(), 1);
-    let before = identity(&ctx);
 
     let shown_zst = shown.with_extension("jsonl.zst");
     let shown_bytes = fs::read(&shown).unwrap();
@@ -2325,7 +2368,7 @@ fn codex_twin_transition_skips_rewrite_when_unlisted_and_rewrites_when_listed() 
     let mut ids = session_ids(&listing, Agent::Codex).data.unwrap();
     ids.sort();
     assert_eq!(ids, ["earlier", SHOWN]);
-    assert_eq!(identity(&ctx), before);
+    assert!(tombstones(&ctx) > 0);
 
     let listed_zst = plain.with_extension("jsonl.zst");
     let listed_body = codex_text(HIDDEN, "now listed");
@@ -2339,12 +2382,11 @@ fn codex_twin_transition_skips_rewrite_when_unlisted_and_rewrites_when_listed() 
     .unwrap();
     fs::remove_file(&plain).unwrap();
     assert_eq!(session_ids(&listing, Agent::Codex).data.unwrap(), [SHOWN]);
-    assert_ne!(identity(&ctx), before);
     assert_eq!(holding(&ctx.index_dir, RARE), Vec::<PathBuf>::new());
 }
 
 #[test]
-fn antigravity_new_parent_link_triggers_a_rewrite() {
+fn antigravity_new_parent_link_clears_the_childs_text() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = support::context(dir.path());
     place(&ctx, Agent::Antigravity, SHOWN, "harmless");
@@ -2352,7 +2394,6 @@ fn antigravity_new_parent_link_triggers_a_rewrite() {
     let listing = holding_agent_ids(&ctx, Agent::Antigravity, &[HIDDEN]);
     index_all(&listing);
     assert_eq!(holding(&ctx.index_dir, RARE).len(), 1);
-    let before = identity(&ctx);
 
     Connection::open(ctx.roots.antigravity_data.join("conversation_summaries.db"))
         .unwrap()
@@ -2365,12 +2406,11 @@ fn antigravity_new_parent_link_triggers_a_rewrite() {
         session_ids(&listing, Agent::Antigravity).data.unwrap(),
         [SHOWN]
     );
-    assert_ne!(identity(&ctx), before);
     assert_eq!(holding(&ctx.index_dir, RARE), Vec::<PathBuf>::new());
 }
 
 #[test]
-fn antigravity_deleted_child_triggers_a_rewrite_when_antigravity_id_is_listed() {
+fn antigravity_deleted_child_is_cleared_when_an_antigravity_id_is_listed() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = support::context(dir.path());
     place(&ctx, Agent::Antigravity, SHOWN, "harmless");
@@ -2378,19 +2418,17 @@ fn antigravity_deleted_child_triggers_a_rewrite_when_antigravity_id_is_listed() 
     let listing = holding_agent_ids(&ctx, Agent::Antigravity, &[HIDDEN]);
     index_all(&listing);
     assert_eq!(holding(&ctx.index_dir, RARE).len(), 1);
-    let before = identity(&ctx);
 
     remove_antigravity_session(&ctx, &child, "child-1");
     assert_eq!(
         session_ids(&listing, Agent::Antigravity).data.unwrap(),
         [SHOWN]
     );
-    assert_ne!(identity(&ctx), before);
     assert_eq!(holding(&ctx.index_dir, RARE), Vec::<PathBuf>::new());
 }
 
 #[test]
-fn antigravity_summary_only_session_renamed_to_cross_agent_id_triggers_a_rewrite() {
+fn antigravity_summary_only_session_renamed_to_cross_agent_id_is_cleared() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = support::context(dir.path());
     place(&ctx, Agent::Antigravity, SHOWN, "harmless");
@@ -2405,7 +2443,6 @@ fn antigravity_summary_only_session_renamed_to_cross_agent_id_triggers_a_rewrite
     let listing = holding_ids(&ctx, &[HIDDEN]);
     index_all(&listing);
     assert_eq!(holding(&ctx.index_dir, RARE).len(), 1);
-    let before = identity(&ctx);
 
     store
         .execute(
@@ -2418,12 +2455,11 @@ fn antigravity_summary_only_session_renamed_to_cross_agent_id_triggers_a_rewrite
         session_ids(&listing, Agent::Antigravity).data.unwrap(),
         [SHOWN]
     );
-    assert_ne!(identity(&ctx), before);
     assert_eq!(holding(&ctx.index_dir, RARE), Vec::<PathBuf>::new());
 }
 
 #[test]
-fn db_backed_sessions_renamed_to_listed_ids_still_trigger_a_rewrite() {
+fn db_backed_sessions_renamed_to_listed_ids_are_cleared() {
     for (agent, sessions_table, messages_table) in [
         (Agent::Devin, "sessions", "message_nodes"),
         (Agent::Opencode, "session_v2", "session_message"),
@@ -2435,7 +2471,6 @@ fn db_backed_sessions_renamed_to_listed_ids_still_trigger_a_rewrite() {
         let listing = holding_agent_ids(&ctx, agent, &[HIDDEN]);
         index_all(&listing);
         assert_eq!(holding(&ctx.index_dir, RARE).len(), 1, "{agent}");
-        let before = identity(&ctx);
 
         let db = match agent {
             Agent::Devin => &ctx.roots.devin_sessions_db,
@@ -2461,7 +2496,6 @@ fn db_backed_sessions_renamed_to_listed_ids_still_trigger_a_rewrite() {
             [SHOWN],
             "{agent}"
         );
-        assert_ne!(identity(&ctx), before, "{agent}");
         assert_eq!(
             holding(&ctx.index_dir, RARE),
             Vec::<PathBuf>::new(),
@@ -2483,23 +2517,22 @@ fn db_backed_drop_distrusts_only_that_agent_in_exclusions_record() {
     let claude_only = holding_ids(&ctx, &[HIDDEN]);
     let devin_only = holding_agent_ids(&ctx, Agent::Devin, &[HIDDEN]);
     index_all(&both);
-    let before = identity(&ctx);
 
     Connection::open(&ctx.roots.devin_sessions_db)
         .unwrap()
         .execute("DELETE FROM sessions WHERE id='devin-open'", [])
         .unwrap();
     assert_eq!(index_all(&ctx).data.unwrap().removed, 1);
+    assert!(covers(&claude_only) && !covers(&devin_only));
     assert_eq!(
         session_ids(&claude_only, Agent::Claude).data.unwrap(),
         [SHOWN]
     );
-    assert_eq!(identity(&ctx), before);
     assert_eq!(
         session_ids(&devin_only, Agent::Devin).data.unwrap(),
         Vec::<String>::new()
     );
-    assert_ne!(identity(&ctx), before);
+    assert!(covers(&devin_only));
 }
 
 #[test]
@@ -2516,17 +2549,15 @@ fn claude_subagent_drop_distrusts_only_its_listed_parent_id() {
     forge_record(&both);
     fs::remove_file(&subagent).unwrap();
     assert_eq!(index_all(&ctx).data.unwrap().removed, 1);
-    let before = identity(&ctx);
+    assert!(covers(&other_only) && !covers(&hidden_only));
     assert_eq!(
         session_ids(&other_only, Agent::Claude).data.unwrap(),
         [SHOWN]
     );
-    assert_eq!(identity(&ctx), before);
     assert_eq!(
         session_ids(&hidden_only, Agent::Claude).data.unwrap(),
         [SHOWN]
     );
-    assert_ne!(identity(&ctx), before);
     assert_eq!(holding(&ctx.index_dir, RARE), Vec::<PathBuf>::new());
 }
 
@@ -2556,14 +2587,12 @@ fn cursor_subagent_drop_distrusts_its_listed_parent_id() {
     forge_record(&listing);
     fs::remove_file(&subagent).unwrap();
     assert_eq!(index_all(&ctx).data.unwrap().removed, 1);
-    let before = identity(&ctx);
     assert_eq!(session_ids(&listing, Agent::Cursor).data.unwrap(), [SHOWN]);
-    assert_ne!(identity(&ctx), before);
     assert_eq!(holding(&ctx.index_dir, RARE), Vec::<PathBuf>::new());
 }
 
 #[test]
-fn a_dropped_source_with_a_stale_listed_session_id_still_rewrites() {
+fn a_dropped_source_with_a_stale_listed_session_id_is_cleared() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = support::context(dir.path());
     place(&ctx, Agent::Pi, SHOWN, "harmless");
@@ -2583,22 +2612,19 @@ fn a_dropped_source_with_a_stale_listed_session_id_still_rewrites() {
     forge_record(&listing);
     fs::remove_file(&neutral).unwrap();
     assert_eq!(index_all(&ctx).data.unwrap().removed, 1);
-    let before = identity(&ctx);
     assert_eq!(session_ids(&listing, Agent::Pi).data.unwrap(), [SHOWN]);
-    assert_ne!(identity(&ctx), before);
     assert_eq!(holding(&ctx.index_dir, RARE), Vec::<PathBuf>::new());
 }
 
 #[test]
-fn concurrent_record_invalidation_before_an_unlisted_drop_still_rewrites() {
+fn an_unlisted_drop_is_cleared_after_the_record_was_lost() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = support::context(dir.path());
     claude(&ctx, SHOWN, "harmless");
-    let gone = claude(&ctx, "unlisted-1", "temporary");
+    let gone = claude(&ctx, "unlisted-1", MARKER);
     let listing = holding_ids(&ctx, &[HIDDEN]);
     index_all(&listing);
     let mut index = IndexSession::open(&listing).unwrap();
-    let before = identity(&ctx);
 
     fs::remove_file(ctx.index_dir.join("exclusions.json")).unwrap();
     fs::remove_file(gone).unwrap();
@@ -2607,7 +2633,9 @@ fn concurrent_record_invalidation_before_an_unlisted_drop_still_rewrites() {
         .unwrap();
     assert!(!refreshed.incomplete);
     assert_eq!(refreshed.data.unwrap().removed, 1);
-    assert_ne!(identity(&ctx), before);
+    drop(index);
+    assert_eq!(holding(&ctx.index_dir, RARE), Vec::<PathBuf>::new());
+    assert!(covers(&listing));
 }
 
 #[test]
@@ -2619,11 +2647,10 @@ fn forget_check_reports_clear_after_unlisted_delete_skips_rewrite() {
     claude(&ctx, HIDDEN, MARKER);
     let listing = holding_ids(&ctx, &[HIDDEN]);
     index_all(&listing);
-    let before = identity(&ctx);
 
     fs::remove_file(gone).unwrap();
     assert_eq!(session_ids(&listing, Agent::Claude).data.unwrap(), [SHOWN]);
-    assert_eq!(identity(&ctx), before);
+    assert!(tombstones(&ctx) > 0);
     let checked = forget_check(&listing, WAIT).unwrap();
     assert!(!checked.incomplete);
     assert_eq!(checked.data, Some(ForgetCheck::clear()));
@@ -3536,8 +3563,7 @@ fn path_entry_drop_with_busy_wal_stays_uncleared_until_recovered_then_cleans_in_
 
     let recovered = index_all(&listing);
     assert!(!recovered.incomplete, "{:?}", recovered.diagnostics);
-    let after_recovery = identity(&ctx);
-    assert_ne!(after_recovery, before);
+    assert_eq!(identity(&ctx), before);
     for needle in [
         RARE,
         b"leakedword".as_slice(),
@@ -3554,7 +3580,7 @@ fn path_entry_drop_with_busy_wal_stays_uncleared_until_recovered_then_cleans_in_
     fs::remove_file(&next_path).unwrap();
     let second = index_all(&listing);
     assert!(!second.incomplete, "{:?}", second.diagnostics);
-    assert_eq!(identity(&ctx), after_recovery);
+    assert_eq!(identity(&ctx), before);
     assert_eq!(holding(&ctx.index_dir, next_rare), Vec::<PathBuf>::new());
     assert_eq!(session_ids(&listing, Agent::Claude).data.unwrap(), [SHOWN]);
 }
@@ -3646,6 +3672,7 @@ fn index_written_by_older_fast_build_rewrites_once_on_path_drop_then_cleans_in_p
         conn.execute_batch(
             "INSERT INTO search_fts(search_fts) VALUES('optimize');
              DROP TRIGGER IF EXISTS secure_writes_rebuild;
+             DROP TRIGGER IF EXISTS secure_writes_guard;
              DROP TABLE secure_writes;
              UPDATE settings SET refresh_seq=refresh_seq+1 WHERE id=1;
              PRAGMA incremental_vacuum;
@@ -3693,7 +3720,7 @@ fn index_written_by_older_fast_build_rewrites_once_on_path_drop_then_cleans_in_p
 }
 
 #[test]
-fn path_entry_drop_rewrites_when_run_diagnostics_mention_an_exclusion() {
+fn path_entry_drop_clears_run_diagnostics_that_mention_an_exclusion() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = support::context(dir.path());
     claude(&ctx, SHOWN, "harmless");
@@ -3708,6 +3735,7 @@ fn path_entry_drop_rewrites_when_run_diagnostics_mention_an_exclusion() {
 
     let set_pi_diag = |diag: Diagnostic| {
         let conn = Connection::open(ctx.index_dir.join(DATABASE)).unwrap();
+        conn.execute_batch("PRAGMA secure_delete=ON").unwrap();
         conn.execute(
             "UPDATE refresh_runs SET diagnostics=?1 WHERE agent='pi'",
             [serde_json::to_string(&vec![diag]).unwrap()],
@@ -3759,9 +3787,12 @@ fn path_entry_drop_rewrites_when_run_diagnostics_mention_an_exclusion() {
         &RefreshOptions::FULL,
     )
     .unwrap();
-    let after_msg = identity(&ctx);
-    assert_ne!(after_msg, before);
+    assert_eq!(identity(&ctx), before);
     assert_eq!(pi_diag(), Vec::<Diagnostic>::new());
+    assert_eq!(
+        holding(&ctx.index_dir, b"could not read"),
+        Vec::<PathBuf>::new()
+    );
 
     set_pi_diag(Diagnostic {
         agent: Some(Agent::Pi),
@@ -3776,12 +3807,16 @@ fn path_entry_drop_rewrites_when_run_diagnostics_mention_an_exclusion() {
         &RefreshOptions::FULL,
     )
     .unwrap();
-    assert_ne!(identity(&ctx), after_msg);
+    assert_eq!(identity(&ctx), before);
     assert_eq!(pi_diag(), Vec::<Diagnostic>::new());
+    assert_eq!(
+        holding(&ctx.index_dir, b"#session=s1"),
+        Vec::<PathBuf>::new()
+    );
 }
 
 #[test]
-fn ambiguous_drops_under_path_lists_still_trigger_a_full_rewrite() {
+fn ambiguous_drops_under_path_lists_are_cleared() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = support::context(dir.path());
     claude(&ctx, SHOWN, "harmless");
@@ -3801,7 +3836,6 @@ fn ambiguous_drops_under_path_lists_still_trigger_a_full_rewrite() {
     );
     let path_only = ctx.clone().with_exclusions(list(&[], &[&target]));
     index_all(&path_only);
-    let before = identity(&ctx);
 
     fs::remove_file(&alias).unwrap();
     std::os::unix::fs::symlink(&target, &alias).unwrap();
@@ -3809,7 +3843,6 @@ fn ambiguous_drops_under_path_lists_still_trigger_a_full_rewrite() {
         session_ids(&path_only, Agent::Claude).data.unwrap(),
         [SHOWN]
     );
-    assert_ne!(identity(&ctx), before);
     assert_eq!(holding(&ctx.index_dir, RARE), Vec::<PathBuf>::new());
 
     place(&ctx, Agent::Devin, "devin-drop", MARKER);
@@ -3817,7 +3850,6 @@ fn ambiguous_drops_under_path_lists_still_trigger_a_full_rewrite() {
         .clone()
         .with_exclusions(list(&[format!("devin:{HIDDEN}")], &[&target]));
     index_all(&mixed_devin);
-    let before_devin = identity(&ctx);
     Connection::open(&ctx.roots.devin_sessions_db)
         .unwrap()
         .execute("DELETE FROM sessions WHERE id='devin-drop'", [])
@@ -3826,6 +3858,5 @@ fn ambiguous_drops_under_path_lists_still_trigger_a_full_rewrite() {
         session_ids(&mixed_devin, Agent::Devin).data.unwrap(),
         Vec::<String>::new()
     );
-    assert_ne!(identity(&ctx), before_devin);
     assert_eq!(holding(&ctx.index_dir, RARE), Vec::<PathBuf>::new());
 }

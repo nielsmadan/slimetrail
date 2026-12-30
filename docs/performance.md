@@ -94,23 +94,38 @@ measurements](tests/search-performance/runs/2026-11-24-per-agent-real.md)
 
 ## Clearing excluded sessions
 
-[Clearing listed sessions](user/excluding.md#remove-text-that-is-already-indexed) merges the index's
-postings, copies the whole file and reads every posting in the copy: every time for `forget`, and
-for other commands after entries are added or when a dropped session could match a listed ID (a
-surviving file on disk, a database-backed agent with a listed ID, or a matching ID or subagent
-path), or once after an index was last written by an older release. When a list holds path entries
-and an unrelated file-backed session is dropped, slimetrail cleans the index in place without
-copying the database or scanning `fts5vocab`, by merging the FTS5 segments under
-`PRAGMA secure_delete=ON`, running `incremental_vacuum`, checking settled segments and
-`search_fts_docsize`, and truncating the WAL. That avoids the `fts5vocab` scan and the full-file
-copy, though the FTS5 segment merge still grows with the size of the FTS5 index and still uses
-transient free space (up to roughly 2–3 × the FTS5 index size for the new merged segment and WAL
-frames before truncation). On a synthetic 550 MiB index, a post-drop refresh dropped from
-~11.4–12.9 s to ~2.4–4.0 s, while first-build time rose from ~14.1 s to ~16.6 s from zeroing freed
-pages during automerge; global `PRAGMA secure_delete=ON` also adds zeroing I/O when deleting or
-reparsing large sessions or rebuilding search coverage. Deleting an unlisted file-backed session
-under an ID-only list skips both merging and rewriting. Other processes cannot use the index while a
-full rewrite or in-place merge runs.
+[Clearing listed sessions](user/excluding.md#remove-text-that-is-already-indexed) has up to three
+long parts. Merging the postings grows with the full-text index and runs only if it holds deleted
+rows. The posting check reads the whole full-text index once, when entries were added or a listed
+session was removed. Copying the file runs for `forget`, and once after an older release wrote to the
+index.
+
+Single runs on synthetic indexes, before and after clearing in parts (2026-12-30):
+
+| Index | Case | One transaction | In parts |
+|---|---|---:|---:|
+| 3.3 GB | entries added, none matches | 127 s | 15 s |
+| 3.3 GB | entries added, one session matches | 133 s | 41 s |
+| 3.3 GB | an unrelated session was deleted | 45 s | 31–51 s |
+| 11.6 GB | entries added, none matches | 450 s | 50 s |
+| 11.6 GB | entries added, one session matches | not measured | 149–157 s |
+| 11.6 GB | an unrelated session was deleted | 139 s | 147 s |
+| 11.6 GB | `forget` again (a copy) | not measured | 31 s |
+
+**Clearing after an unrelated session was deleted can take longer than before:** 6 % at 11.6 GB, and
+about 40 % in one comparison at 3.3 GB. Merging in parts writes more than one `optimize` does. In
+exchange, a stopped command loses about a second of merging, and commands that need no clearing
+themselves can use the index meanwhile.
+
+At 11.6 GB, beside a run whose added entries matched nothing, another process with the earlier list
+waited at most 6 s to read and 51 s to write. When a session was deleted or removed, every command with
+a list waited until the index was clear: 187 s beside a reader and a writer. Commands that were always
+stopped after 60 s cleared the index in three attempts and 161 s without the background process.
+
+The posting check and the copy start again after a stop. The merge needs transient free space for the
+new segment, up to roughly 2–3 × the full-text index, and a copy needs room for a second index.
+`PRAGMA secure_delete=ON` zeroes freed pages: building a synthetic 550 MiB index took ~16.6 s with it
+and ~14.1 s without. Deleting an unlisted file-backed session under an ID-only list needs no clearing.
 
 ## Build estimates
 

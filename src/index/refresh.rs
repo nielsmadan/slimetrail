@@ -1,6 +1,7 @@
 use super::{
     IndexSession, Refreshed, Writer,
     estimate::{self, Gate, Work},
+    schema,
     store::{self, SourceStatus},
 };
 use crate::{
@@ -187,7 +188,7 @@ fn ingest_once(
         let replaced = store::replaced(&transaction, index.namespace_for(raw.key.agent), raw)?;
         if !replaced.is_empty() {
             let seen = BTreeSet::from([raw.source.clone()]);
-            writer.dropped |= writer.cleared.record_drops(
+            writer.cleared.record_drops(
                 &index.context,
                 &index.matcher_roots,
                 Some(matcher),
@@ -677,8 +678,8 @@ pub(super) fn write(
         index.mark_refreshed(agent);
     }
     store::prune_policies(&writer.connection)?;
-    if !writer.dropped || index.context.exclusions.is_empty() {
-        store::reclaim(&writer.connection)?;
+    if !writer.must_clear(&index.context) {
+        schema::reclaim(&writer.connection)?;
     }
     tracker.finish();
     stats.elapsed_ms = started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
@@ -1082,7 +1083,7 @@ fn publish_agent(
             if dropped.is_empty() {
                 0
             } else {
-                writer.dropped |= writer.cleared.record_drops(
+                writer.cleared.record_drops(
                     &index.context,
                     &index.matcher_roots,
                     None,
