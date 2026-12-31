@@ -22,7 +22,9 @@ updates:
           - "minor"
 
   - package-ecosystem: "github-actions"
-    directory: "/"
+    directories:
+      - "/"
+      - "/.github/actions/setup"
     schedule:
       interval: "weekly"
       day: "monday"
@@ -35,6 +37,7 @@ updates:
       - "nielsmadan"
     groups:
       non-breaking:
+        group-by: "dependency-name"
         patterns:
           - "*"
         update-types:
