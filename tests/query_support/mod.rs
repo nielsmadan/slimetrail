@@ -1,3 +1,4 @@
+pub(crate) use crate::support::write;
 use crate::support::{context_at, devin_session, devin_store, opencode_session, opencode_store};
 use serde_json::{Value, json};
 use slimetrail::*;
@@ -30,10 +31,6 @@ pub(crate) const fn case_mode(sensitive: bool) -> CaseMode {
     } else {
         CaseMode::Insensitive
     }
-}
-pub(crate) fn write(path: &Path, text: &str) {
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, text).unwrap();
 }
 pub(crate) fn records(path: &Path, values: &[Value]) {
     write(

@@ -3,7 +3,8 @@
 **Status:** accepted
 
 **Recorded:** 2026-12-25, from the exclusion list. Changed 2026-12-30: clearing goes on after a stop
-and copies the file only when it has to. Changed 2026-12-31: Antigravity parent links are stored.
+and copies the file only when it has to. Changed 2026-12-31: Antigravity parent links are stored, and
+sessions are reused under a shorter list.
 
 ## Context
 
@@ -120,6 +121,13 @@ Older builds do not know the table. Triggers do this for them. Three gaps remain
   descendant can then remain while `forget --check` of a current build answers `clear`. The rows show
   nothing of it, so only a `forget` removes them.
 
+**A stored session outlives a change of the list, in both directions.** A row is reused if a read under
+the active list would store the same. Nearly everything a list changes in a visible session shows in
+its dependencies or fingerprint. [Three effects on Antigravity
+conversations](../architecture.md#reuse-under-another-list) do not, and the rows they can concern are
+read again. A reused row is stamped with the active list, so older builds, which trust the stamp, stay
+correct too. The one exception is an archived copy without a parent when a list is first set.
+
 A left-out session is reported by the informational `sessions_excluded` diagnostic. The same
 diagnostic names list entries that matched nothing, since a mistyped entry protects nothing. For the
 same reason a config file that was asked for by name but does not exist stops the run: a list must
@@ -140,6 +148,10 @@ Rejected alternatives:
 - Letting the trigger on `conversation_links` also delete the rows that name the deleted conversation.
   When an older build deletes a listed root, the child's row is the only evidence that the child's
   text has to go. Without it, a later `forget` leaves the text.
+- Keeping the stamp of the list a row was read under. Clearing, exact reads and `forget --check` would
+  each have to consider two lists, and older builds would go on reading everything again.
+- Recording per row whether the list affected it. Older builds would not write the mark. What is stored
+  already tells which rows can be affected.
 - Marking exclusions as incomplete results, which would make every run with a list exit 1.
 
 ## Consequences
@@ -164,6 +176,8 @@ Rejected alternatives:
   text in deleted postings or free pages remains until the next rewrite (such as `forget`).
 - A scrub deletes newer index versions, which pruning otherwise keeps, because this version cannot
   check them.
-- A run without the list can index a listed session again. The next run with it scrubs again.
+- A run without the list can index a listed session again. The next run with it scrubs again. When
+  callers take turns with different lists, each run whose list names a session that another caller's run
+  has indexed has to clear it again. It does not read the other sessions again.
 - `tail` opens an existing index when it is given a list, which narrows
   [0007](0007-tail-reads-without-the-index.md). It still never creates one.

@@ -9,7 +9,7 @@ use std::{
     sync::Once,
     time::{Duration, SystemTime},
 };
-use support::{RefreshSpy, forge_record, holding};
+use support::{RefreshSpy, forge_record, holding, set_mtime};
 
 const WAIT: Duration = Duration::from_secs(5);
 // The last character occurs nowhere else, so its bytes reveal text and full-text postings alike.
@@ -49,15 +49,9 @@ fn conversation(id: &str) -> Conversation<'_> {
 }
 
 fn add(ctx: &Context, new: &Conversation<'_>) {
-    let path = ctx.roots.antigravity_data.join("conversation_summaries.db");
-    let summaries = if path.exists() {
-        Connection::open(path).unwrap()
-    } else {
-        support::antigravity_summary(ctx)
-    };
     let database = support::antigravity_native(
         ctx,
-        &summaries,
+        &support::summaries(ctx),
         new.id,
         new.text,
         new.indexed,
@@ -65,11 +59,6 @@ fn add(ctx: &Context, new: &Conversation<'_>) {
     );
     // Slugline withholds the links of a database that was just written.
     set_mtime(&database, SystemTime::now() - Duration::from_secs(60));
-}
-
-fn set_mtime(database: &Path, time: SystemTime) {
-    let file = fs::File::options().write(true).open(database).unwrap();
-    file.set_modified(time).unwrap();
 }
 
 fn database(ctx: &Context, id: &str) -> PathBuf {
@@ -770,15 +759,18 @@ fn a_parent_in_one_store_folder_keeps_a_copy_in_another_in_the_record() {
     };
     add(&second, &child);
     let stores = Stores {
-        antigravity: vec![second.roots.antigravity_data],
+        antigravity: vec![second.roots.antigravity_data.clone()],
         ..Stores::default()
     };
     let both = first.clone().with_stores(stores);
     let listing = listing(&both, &[], &[&database(&first, "twin-0001")]);
     index_all(&listing);
 
-    // A shorter list reads every conversation again.
-    assert_eq!(refreshed(&both).data.unwrap().reparsed, 2);
+    set_mtime(
+        &database(&second, "child-0002"),
+        SystemTime::now() - Duration::from_secs(30),
+    );
+    assert_eq!(refreshed(&both).data.unwrap().reparsed, 1);
 
     assert_eq!(checked(&listing), ForgetCheck::clear());
 }

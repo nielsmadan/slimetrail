@@ -50,13 +50,14 @@ Or set it in [`config.toml`](index.md#choose-search-coverage), as an absolute pa
 exclude_file = "/home/me/held.json"
 ```
 
-When both are set, both lists apply. Prefer the config key for a list you always want to use.
-The list applies to every folder configured under [`[stores]`](index.md#additional-session-folders)
-as well as the stores resolved from `HOME` and the environment.
-A run without the list can index the listed sessions again. Adding entries to the effective list
-keeps unaffected fresh sessions reusable so subsequent commands do not reread the whole store;
-removing entries, retargeting a listed symlink, or hitting a partial session or affected shared
-metadata forces a fresh read.
+When both are set, both lists apply. Prefer the config key for a list you always want to use. The
+list applies to every folder configured under [`[stores]`](index.md#additional-session-folders) as
+well as the stores resolved from `HOME` and the environment. A run without the list can index the
+listed sessions again. When the list changes, slimetrail reads only the sessions that come back and
+those whose stored text, title, project folder or parent the changed entries could affect. Commands
+with different lists can take turns on one index. If one list names a session that the other leaves
+visible, one command indexes it each time and the other [clears
+it](#remove-text-that-is-already-indexed) again, which can take minutes on a large index.
 
 `search`, `sessions`, `timeline` and `index` report omitted sessions or files with an informational
 [`sessions_excluded`](json.md#informational-diagnostics) note. A ref named in the list gives

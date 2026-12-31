@@ -1149,7 +1149,7 @@ fn guard<'a, 'b>(
         .ok_or_else(|| Error::InvalidArgument("index namespace metadata is inconsistent".into()))
 }
 
-fn diagnostic_path_matches(source: &str, guard: &MultiMatcher<'_>) -> Exclusions {
+pub(super) fn diagnostic_path_matches(source: &str, guard: &MultiMatcher<'_>) -> Exclusions {
     let matching = guard.matching_path(Path::new(source));
     if let Some((path, _)) = source.split_once("#session=") {
         matching.union(guard.matching_path(Path::new(path)))

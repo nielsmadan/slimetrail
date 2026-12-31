@@ -247,7 +247,10 @@ pub(super) struct Cached {
     pub discovery: DiscoveryCache,
     pub links: BTreeMap<PathBuf, ConversationLinks>,
     pub diagnostics: BTreeMap<String, Vec<Diagnostic>>,
+    /// Rows of another list that need a complete inventory.
     cross_policy: BTreeSet<String>,
+    /// Rows of a list with entries that the active one lacks.
+    uncovered: BTreeSet<String>,
 }
 
 impl Cached {
@@ -262,6 +265,13 @@ impl Cached {
 
     pub(super) fn allows_cross_policy(&self, source: &str, complete: bool) -> bool {
         complete || !self.cross_policy.contains(source)
+    }
+
+    /// Whether a row can be served when discovery does not return its source to compare it with.
+    pub(super) fn serves_unseen(&self, source: &str, complete: bool) -> bool {
+        self.discovery.by_source.contains_key(source)
+            && !self.uncovered.contains(source)
+            && self.allows_cross_policy(source, complete)
     }
 
     pub(super) fn reusable(&self, raw: &RawSession, complete: bool) -> bool {
@@ -340,13 +350,24 @@ pub(super) fn stored_policy(
         .filter(|list| super::policy_hash(list).is_ok_and(|hash| hash == policy)))
 }
 
-struct PolicyCoverage<'a> {
-    connection: &'a Connection,
-    current: &'a crate::Exclusions,
-    memo: BTreeMap<String, bool>,
+/// From the list that a stored row was last read or kept under to the active one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ListChange {
+    /// There was no list before.
+    First,
+    Grown,
+    /// Entries are gone. Others can be new.
+    Reduced,
+    Cleared,
 }
 
-impl<'a> PolicyCoverage<'a> {
+struct EarlierLists<'a> {
+    connection: &'a Connection,
+    current: &'a crate::Exclusions,
+    memo: BTreeMap<String, Option<ListChange>>,
+}
+
+impl<'a> EarlierLists<'a> {
     const fn new(connection: &'a Connection, current: &'a crate::Exclusions) -> Self {
         Self {
             connection,
@@ -355,29 +376,83 @@ impl<'a> PolicyCoverage<'a> {
         }
     }
 
-    fn covers(&mut self, policy: &str) -> Result<bool> {
-        if let Some(&covered) = self.memo.get(policy) {
-            return Ok(covered);
+    /// `None` if the earlier list is not known.
+    fn change_from(&mut self, policy: &str) -> Result<Option<ListChange>> {
+        if let Some(&change) = self.memo.get(policy) {
+            return Ok(change);
         }
-        let covered = policy == empty_policy()
-            || stored_policy(self.connection, policy)?
-                .is_some_and(|prev| policy_covers(self.current, prev));
-        self.memo.insert(policy.to_owned(), covered);
-        Ok(covered)
+        let change = if policy == empty_policy() {
+            Some(ListChange::First)
+        } else {
+            stored_policy(self.connection, policy)?.map(|earlier| {
+                if self.current.is_empty() {
+                    ListChange::Cleared
+                } else if policy_covers(self.current, earlier) {
+                    ListChange::Grown
+                } else {
+                    ListChange::Reduced
+                }
+            })
+        };
+        self.memo.insert(policy.to_owned(), change);
+        Ok(change)
     }
 }
 
-fn hidden_antigravity_parent(
-    parent_id: Option<&str>,
-    source: &str,
-    matcher: Option<&MultiMatcher<'_>>,
-) -> bool {
-    let (Some(parent_id), Some(matcher)) = (parent_id, matcher) else {
-        return false;
-    };
-    !matcher
-        .matching_beside(Path::new(source), &links::conversation(parent_id.into()))
-        .is_empty()
+#[derive(Clone, Copy)]
+struct AntigravityRow<'a> {
+    source: &'a str,
+    dependencies: &'a [PathBuf],
+    parent: Option<&'a str>,
+    /// Partial and without a single entry.
+    textless: bool,
+}
+
+impl AntigravityRow<'_> {
+    /// An archived copy is a single file. Its parent comes from the shared summaries, which are not
+    /// among its dependencies.
+    fn archived(&self) -> bool {
+        self.dependencies == [Path::new(self.source)]
+    }
+
+    fn has_hidden_parent(&self, matcher: Option<&MultiMatcher<'_>>, staging: &Path) -> bool {
+        self.parent.zip(matcher).is_some_and(|(parent, matcher)| {
+            !matcher
+                .matching_beside(Path::new(self.source), &links::conversation(parent.into()))
+                .is_empty()
+                || self.archived() && matcher.hides_antigravity_summaries(staging)
+        })
+    }
+
+    /// Whether the change of the list has no effect that the dependencies and the fingerprint do not
+    /// show. A hidden parent and an incomplete inventory are for the caller to check.
+    fn independent_of(
+        &self,
+        change: ListChange,
+        links: &BTreeMap<PathBuf, ConversationLinks>,
+    ) -> bool {
+        let source = Path::new(self.source);
+        // With a list, a conversation without readable ancestry is stored without its text.
+        if self.textless && change != ListChange::First {
+            return false;
+        }
+        if self.archived() {
+            // Only a run with a list looks up the parent. A copy from a run without one is kept
+            // without it, or the first list would read every archived copy again.
+            return if self.parent.is_some() {
+                change != ListChange::Cleared
+            } else {
+                change != ListChange::Reduced
+            };
+        }
+        // Of all parents, only one from the conversation's own database is hidden without a trace.
+        self.parent.is_some()
+            || matches!(change, ListChange::First | ListChange::Grown)
+            || source.extension().is_none_or(|extension| extension != "db")
+            || links
+                .get(source)
+                .is_some_and(|links| links.parent.is_none())
+    }
 }
 
 fn hidden_conversations<'a>(
@@ -405,86 +480,93 @@ fn decode_cached_source(
     })
 }
 
-fn cache_sql(has_exclusions: bool, agent: Agent) -> String {
-    let parent_expr = if has_exclusions && agent == Agent::Antigravity {
-        "json_extract(t.metadata,'$.parent.id')"
+const PARSED_SOURCES: &str = "FROM sources s JOIN sessions t ON t.namespace=s.namespace AND t.agent=s.agent AND t.id=s.id AND t.source=s.source \
+     WHERE s.namespace=?1 AND s.agent=?2 AND s.status IN (?3,?4)";
+
+/// The last two columns are the parent and `AntigravityRow::textless`, for rows of another list only.
+fn cache_sql(agent: Agent) -> String {
+    let antigravity = if agent == Agent::Antigravity {
+        "CASE WHEN s.policy<>?5 THEN json_extract(t.metadata,'$.parent.id') END,\
+         s.policy<>?5 AND s.status=?4 AND NOT EXISTS(SELECT 1 FROM entries e WHERE e.namespace=t.namespace AND e.agent=t.agent AND e.id=t.id AND e.source=t.source)"
     } else {
-        "NULL"
-    };
-    let policy_clause = if has_exclusions {
-        ""
-    } else {
-        " AND s.policy=?5"
+        "NULL,0"
     };
     format!(
-        "SELECT s.id,s.source,s.dependencies,s.fingerprint,s.state,s.diagnostics,s.status,s.policy,{parent_expr} \
-         FROM sources s JOIN sessions t ON t.namespace=s.namespace AND t.agent=s.agent AND t.id=s.id AND t.source=s.source \
-         WHERE s.namespace=?1 AND s.agent=?2 AND s.status IN (?3,?4) AND s.recheck=0{policy_clause}"
+        "SELECT s.id,s.source,s.dependencies,s.fingerprint,s.state,s.diagnostics,s.policy,s.policy<>?5,{antigravity} \
+         {PARSED_SOURCES} AND s.recheck=0"
     )
 }
 
 pub(super) fn cache(connection: &Connection, index: &IndexSession, agent: Agent) -> Result<Cached> {
     let namespace = index.namespace_for(agent);
-    let has_exclusions = !index.context.exclusions.is_empty();
-    let sql = cache_sql(has_exclusions, agent);
-    let matcher = has_exclusions.then(|| {
-        MultiMatcher::new(
-            &index.context.exclusions,
-            &index.matcher_roots,
-            &index.context.cwd,
-        )
-    });
-    let mut coverage = PolicyCoverage::new(connection, &index.context.exclusions);
+    let exclusions = &index.context.exclusions;
+    let matcher = (!exclusions.is_empty())
+        .then(|| MultiMatcher::new(exclusions, &index.matcher_roots, &index.context.cwd));
+    let mut lists = EarlierLists::new(connection, exclusions);
     let mut hidden = Hidden::default();
-    let mut statement = connection.prepare(&sql)?;
-    let mut rows = if has_exclusions {
-        statement.query(params![
-            namespace,
-            agent.as_str(),
-            SourceStatus::Fresh.as_str(),
-            SourceStatus::Partial.as_str(),
-        ])?
-    } else {
-        statement.query(params![
-            namespace,
-            agent.as_str(),
-            SourceStatus::Fresh.as_str(),
-            SourceStatus::Partial.as_str(),
-            index.policy,
-        ])?
-    };
-    let mut cached = Cached::default();
-    if has_exclusions && agent == Agent::Antigravity {
-        let rows = links::rows(connection, Some(namespace))?;
-        if let Some(matcher) = matcher.as_ref().filter(|_| index.checks_ancestry(agent)) {
-            let exclusions = &index.context.exclusions;
-            hidden = hidden_conversations(connection, namespace, exclusions, matcher, &rows)?;
+    let mut links = if let Some(matcher) = matcher.as_ref().filter(|_| agent == Agent::Antigravity)
+    {
+        let stored = links::rows(connection, Some(namespace))?;
+        if index.checks_ancestry(agent) {
+            hidden = hidden_conversations(connection, namespace, exclusions, matcher, &stored)?;
         }
-        cached.links = links::by_database(rows);
-    }
+        Some(links::by_database(stored))
+    } else {
+        None
+    };
+    let mut statement = connection.prepare(&cache_sql(agent))?;
+    let mut rows = statement.query(params![
+        namespace,
+        agent.as_str(),
+        SourceStatus::Fresh.as_str(),
+        SourceStatus::Partial.as_str(),
+        index.policy,
+    ])?;
+    let mut cached = Cached::default();
     while let Some(row) = rows.next()? {
         let source: String = row.get(1)?;
-        let row_policy: String = row.get(7)?;
-        let same_policy = row_policy == index.policy;
-        let diagnostics_raw: String = row.get(5)?;
-        if !same_policy {
-            let status: String = row.get(6)?;
-            if status != SourceStatus::Fresh.as_str() || diagnostics_raw != "[]" {
+        let dependencies: Vec<PathBuf> = decode(&row.get::<_, String>(2)?)?;
+        let diagnostics: Vec<Diagnostic> = decode(&row.get::<_, String>(5)?)?;
+        let other_list: bool = row.get(7)?;
+        if other_list {
+            let Some(change) = lists.change_from(&row.get::<_, String>(6)?)? else {
                 continue;
+            };
+            if matches!(change, ListChange::Reduced | ListChange::Cleared) {
+                cached.uncovered.insert(source.clone());
             }
-            if !coverage.covers(&row_policy)? {
-                continue;
-            }
-            let parent_id: Option<String> = row.get(8)?;
-            if agent == Agent::Antigravity
-                && hidden_antigravity_parent(parent_id.as_deref(), &source, matcher.as_ref())
+            if diagnostics
+                .iter()
+                .any(|diagnostic| names_listed_file(diagnostic, matcher.as_ref()))
             {
                 continue;
             }
+            if agent == Agent::Antigravity {
+                let links = match &mut links {
+                    Some(links) => links,
+                    none => none.insert(links::by_database(links::rows(
+                        connection,
+                        Some(namespace),
+                    )?)),
+                };
+                let parent: Option<String> = row.get(8)?;
+                let stored = AntigravityRow {
+                    source: &source,
+                    dependencies: &dependencies,
+                    parent: parent.as_deref(),
+                    textless: row.get(9)?,
+                };
+                if stored.has_hidden_parent(matcher.as_ref(), &index.staging.path)
+                    || !stored.independent_of(change, links)
+                {
+                    continue;
+                }
+            }
         }
-        let id: String = row.get(0)?;
-        let dependencies: Vec<PathBuf> = decode(&row.get::<_, String>(2)?)?;
-        let key = SessionKey { agent, id };
+        let key = SessionKey {
+            agent,
+            id: row.get(0)?,
+        };
         if matcher
             .as_ref()
             .is_some_and(|m| !m.matching(&key, &dependencies).is_empty())
@@ -499,11 +581,6 @@ pub(super) fn cache(connection: &Connection, index: &IndexSession, agent: Agent)
                 continue;
             }
         }
-        let diagnostics: Vec<Diagnostic> = if diagnostics_raw == "[]" {
-            Vec::new()
-        } else {
-            decode(&diagnostics_raw)?
-        };
         let entry = decode_cached_source(
             key,
             dependencies,
@@ -513,12 +590,23 @@ pub(super) fn cache(connection: &Connection, index: &IndexSession, agent: Agent)
         if !diagnostics.is_empty() {
             cached.diagnostics.insert(source.clone(), diagnostics);
         }
-        if !same_policy && agent == Agent::Antigravity {
+        if other_list && agent == Agent::Antigravity && matcher.is_some() {
             cached.cross_policy.insert(source.clone());
         }
         cached.discovery.by_source.insert(source, entry);
     }
+    cached.links = links.unwrap_or_default();
     Ok(cached)
+}
+
+fn names_listed_file(diagnostic: &Diagnostic, matcher: Option<&MultiMatcher<'_>>) -> bool {
+    diagnostic
+        .source
+        .as_deref()
+        .zip(matcher)
+        .is_some_and(|(source, matcher)| {
+            !super::scrub::diagnostic_path_matches(source, matcher).is_empty()
+        })
 }
 
 pub(super) fn rechecked(
@@ -526,16 +614,22 @@ pub(super) fn rechecked(
     index: &IndexSession,
     agent: Agent,
 ) -> Result<BTreeMap<String, CachedSource>> {
-    let mut statement = connection.prepare("SELECT s.id,s.source,s.dependencies,s.fingerprint,s.state FROM sources s JOIN sessions t ON t.namespace=s.namespace AND t.agent=s.agent AND t.id=s.id AND t.source=s.source WHERE s.namespace=?1 AND s.agent=?2 AND s.status IN (?3,?4) AND s.recheck=1 AND s.policy=?5")?;
+    let mut statement = connection.prepare(&format!(
+        "SELECT s.id,s.source,s.dependencies,s.fingerprint,s.state,s.policy {PARSED_SOURCES} AND s.recheck=1"
+    ))?;
     let mut rows = statement.query(params![
         index.namespace_for(agent),
         agent.as_str(),
         SourceStatus::Fresh.as_str(),
         SourceStatus::Partial.as_str(),
-        index.policy
     ])?;
+    let mut lists = EarlierLists::new(connection, &index.context.exclusions);
     let mut by_source = BTreeMap::new();
     while let Some(row) = rows.next()? {
+        let policy: String = row.get(5)?;
+        if policy != index.policy && lists.change_from(&policy)?.is_none() {
+            continue;
+        }
         let source: String = row.get(1)?;
         let cached = decode_cached_source(
             SessionKey {
@@ -669,7 +763,7 @@ pub(super) fn keep_reused(
         return Ok(());
     }
     connection.execute(
-        "UPDATE sources SET generation=?1,policy=?2 WHERE namespace=?3 AND agent=?4 AND NOT recheck AND (status=?6 OR (status=?7 AND policy=?2)) AND source IN (SELECT value FROM json_each(?5))",
+        "UPDATE sources SET generation=?1,policy=?2 WHERE namespace=?3 AND agent=?4 AND NOT recheck AND status IN (?6,?7) AND source IN (SELECT value FROM json_each(?5))",
         params![
             generation,
             policy,
@@ -1894,6 +1988,176 @@ mod tests {
             })
             .collect();
         (dir, index, keys)
+    }
+
+    #[test]
+    fn append_checkpoints_outlast_a_change_to_another_known_list() {
+        let (_dir, index, _) = fixture(1);
+        let held = crate::Exclusions::new(["claude:held".parse().unwrap()].into(), []).unwrap();
+        let policy = super::super::policy_hash(&held).unwrap();
+        let writer = stored_under(&index, &policy);
+        writer.execute("UPDATE sources SET recheck=1", []).unwrap();
+        let found = || rechecked(&index.connection, &index, Agent::Claude).unwrap();
+
+        assert!(found().is_empty());
+        record_policy(&writer, &held).unwrap();
+        assert_eq!(found().len(), 2);
+    }
+
+    fn stored_under(index: &IndexSession, policy: &str) -> Connection {
+        let writer =
+            Connection::open(index.context.index_dir.join(super::super::DATABASE)).unwrap();
+        writer
+            .execute("UPDATE sources SET policy=?1", [policy])
+            .unwrap();
+        writer
+    }
+
+    #[test]
+    fn a_row_is_served_unseen_only_if_the_active_list_has_every_earlier_entry() {
+        let list = |ids: &[&str]| {
+            let ids = ids.iter().map(|id| id.parse().unwrap()).collect();
+            crate::Exclusions::new(ids, []).unwrap()
+        };
+        let (one, both) = (
+            list(&["claude:held-1"]),
+            list(&["claude:held-1", "claude:held-2"]),
+        );
+        for (name, earlier, current, recorded, served) in [
+            ("first", list(&[]), &one, true, true),
+            ("grown", one.clone(), &both, true, true),
+            ("reduced", both.clone(), &one, true, false),
+            ("cleared", one.clone(), &list(&[]), true, false),
+            ("unknown", one.clone(), &both, false, false),
+        ] {
+            let (_dir, index, keys) = fixture(1);
+            let writer = stored_under(&index, &super::super::policy_hash(&earlier).unwrap());
+            if recorded {
+                record_policy(&writer, &earlier).unwrap();
+            }
+            drop(writer);
+            let ctx = index.context.clone().with_exclusions(current.clone());
+            drop(index);
+            let index = IndexSession::open(&ctx).unwrap();
+            let file = format!("{}.jsonl", keys[0].id);
+            let source = ctx.roots.claude_projects.join(file);
+            let cached = cache(&index.connection, &index, Agent::Claude).unwrap();
+
+            assert_eq!(
+                cached.serves_unseen(source.to_str().unwrap(), true),
+                served,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_row_with_a_diagnostic_about_a_listed_file_is_not_reused() {
+        let (dir, index, _) = fixture(1);
+        let titles = dir.path().join("titles.jsonl");
+        let list = crate::Exclusions::new(BTreeSet::new(), [titles.clone()]).unwrap();
+        let ctx = index.context.clone().with_exclusions(list);
+        drop(index);
+        let index = IndexSession::open(&ctx).unwrap();
+        let about = crate::Diagnostic {
+            source: Some(titles.to_str().unwrap().into()),
+            ..super::super::refresh::diagnostic(Agent::Claude, None, "malformed_records", "")
+        };
+        stored_under(&index, empty_policy())
+            .execute(
+                "UPDATE sources SET diagnostics=?1 WHERE id='chosen'",
+                [encode(&[about]).unwrap()],
+            )
+            .unwrap();
+
+        let cached = cache(&index.connection, &index, Agent::Claude).unwrap();
+
+        let ids: Vec<_> = cached
+            .discovery
+            .by_source
+            .values()
+            .map(|source| source.key.id.as_str())
+            .collect();
+        assert_eq!(ids, ["other"]);
+    }
+
+    #[test]
+    fn an_antigravity_row_is_reused_only_if_no_list_changed_it() {
+        use ListChange::{Cleared, First, Grown, Reduced};
+        let database = "/store/conversations/child.db";
+        let links = |parent: Option<&str>| {
+            let row = links::tests::row("/store/conversations", "child", parent, None);
+            links::by_database(vec![row])
+        };
+        let native = AntigravityRow {
+            source: database,
+            dependencies: &[database.into(), "/store/history.jsonl".into()],
+            parent: None,
+            textless: false,
+        };
+        let child = AntigravityRow {
+            parent: Some("top"),
+            ..native
+        };
+        let legacy = AntigravityRow {
+            source: "/store/conversations/child.pb",
+            ..native
+        };
+        let textless = AntigravityRow {
+            textless: true,
+            ..child
+        };
+        let archived = AntigravityRow {
+            source: "/archive/child.jsonl",
+            dependencies: &["/archive/child.jsonl".into()],
+            ..native
+        };
+        let archived_child = AntigravityRow {
+            parent: Some("top"),
+            ..archived
+        };
+        let unknown = BTreeMap::new();
+        for (name, row, links, reused) in [
+            ("links unknown", native, &unknown, &[First, Grown][..]),
+            (
+                "a parent in its links",
+                native,
+                &links(Some("top")),
+                &[First, Grown],
+            ),
+            (
+                "no parent in its links",
+                native,
+                &links(None),
+                &[First, Grown, Reduced, Cleared],
+            ),
+            (
+                "a stored parent",
+                child,
+                &unknown,
+                &[First, Grown, Reduced, Cleared],
+            ),
+            (
+                "no database",
+                legacy,
+                &unknown,
+                &[First, Grown, Reduced, Cleared],
+            ),
+            ("textless", textless, &unknown, &[First]),
+            ("archived", archived, &unknown, &[First, Grown, Cleared]),
+            (
+                "archived child",
+                archived_child,
+                &unknown,
+                &[First, Grown, Reduced],
+            ),
+        ] {
+            let changes: Vec<_> = [First, Grown, Reduced, Cleared]
+                .into_iter()
+                .filter(|change| row.independent_of(*change, links))
+                .collect();
+            assert_eq!(changes, reused, "{name}");
+        }
     }
 
     fn plan(index: &IndexSession, sql: &str, bindings: impl rusqlite::Params) -> Vec<String> {

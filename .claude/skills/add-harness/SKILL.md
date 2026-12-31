@@ -146,6 +146,9 @@ rg -iw 'pi|eight' README.md AGENTS.md docs/user docs/reference scripts tests
   check `has_db_backed_identity` in `src/index/scrub.rs`. Set compact and full calibration defaults
   in `src/index/estimate.rs` from measurements or a comparable agent. If listing a parent hides
   children, check how `src/index/scrub.rs` and indexed reads apply that rule to stored sessions.
+  Check what an exclusion list changes in a session that stays visible, and add it to the table in
+  [Reuse under another list](../../../docs/architecture.md#reuse-under-another-list). An effect that
+  shows in neither dependencies nor fingerprint needs its own rule in `store::cache`.
 - **Timeline.** Check child inclusion in `src/timeline.rs` against the mapping.
 - **Version.** Bump `VERSION` and `DATABASE` in `src/index/schema.rs` when a new root changes the
   namespace or reader changes affect stored data. Test pruning and [index upgrades](../../../docs/user/index.md#upgrades-and-disk-space).
