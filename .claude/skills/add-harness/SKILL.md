@@ -6,7 +6,7 @@ description: Add a coding-agent store to Slimetrail. Check Slugline support, sur
 # Add a harness to slimetrail
 
 [Slugline](https://github.com/nielsmadan/slugline) owns native readers and the normalized model.
-Slimetrail uses Slugline 0.8.0 from crates.io and owns indexing, search and the CLI. Check the
+Slimetrail uses Slugline 0.9.0 from crates.io and owns indexing, search and the CLI. Check the
 version in [Cargo.lock](../../../Cargo.lock) for an existing Rust reader. Use its evidence to fill the
 [probe matrix](references/probes.md), and probe gaps. Record each feature or cite the source
 showing it is unsupported. If the reader is missing, implement it in Slugline first.

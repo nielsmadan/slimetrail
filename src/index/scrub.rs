@@ -1,9 +1,14 @@
-use super::{STAGING, hooks, lock, postings, schema, search_refresh, store};
+use super::{
+    IndexSession, STAGING, hooks,
+    lineage::{Hidden, Lineages},
+    links, lock, postings, schema, search_refresh, store,
+};
 use crate::{
     Agent, Context, Diagnostic, Error, Exclusions, ForgetCheck, ForgetCheckReason, ForgetOptions,
     ForgetStats, Observer, RefreshEvent, Result, Roots, SessionKey,
     exclude::{Matches, MultiMatcher},
     roots::{AgentRoots, ResolvedStores},
+    sources::ConversationLinks,
 };
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
@@ -122,7 +127,7 @@ fn codex_twin(source: &str) -> Option<PathBuf> {
     Some(path.with_file_name(twin))
 }
 
-fn path_present(path: &Path) -> bool {
+pub(super) fn path_present(path: &Path) -> bool {
     !matches!(
         fs::symlink_metadata(path),
         Err(error) if error.kind() == ErrorKind::NotFound
@@ -228,21 +233,9 @@ impl Cleared {
         key: &SessionKey,
         dependencies: &[PathBuf],
     ) -> Result<()> {
-        if self.known.is_empty() {
-            return Ok(());
-        }
-        let matching = match matcher {
-            Some(matcher) => matcher.matching(key, dependencies),
-            None => {
-                MultiMatcher::new(&self.known, matcher_roots, &ctx.cwd).matching(key, dependencies)
-            }
-        };
-        if matching.is_empty() {
-            return Ok(());
-        }
-        *matcher = None;
-        let updated = self.known.without(&matching);
-        self.keep(&updated)
+        self.admit_with(ctx, matcher_roots, matcher, |matcher| {
+            matcher.matching(key, dependencies)
+        })
     }
 
     pub(super) fn admit_parent(
@@ -251,11 +244,74 @@ impl Cleared {
         matcher_roots: &[Roots],
         matcher: &mut Option<MultiMatcher<'_>>,
         parent: &SessionKey,
+        source: &str,
     ) -> Result<()> {
-        if parent.agent == Agent::Antigravity {
-            self.admit(ctx, matcher_roots, matcher, parent, &[])?;
+        if parent.agent != Agent::Antigravity {
+            return Ok(());
         }
-        Ok(())
+        self.admit_with(ctx, matcher_roots, matcher, |matcher| {
+            matcher.matching_beside(Path::new(source), parent)
+        })
+    }
+
+    /// For lost text of an Antigravity conversation that can descend from a listed one: takes out the
+    /// refs that were not on the list it was last `judged` under.
+    pub(super) fn admit_unjudged(
+        &mut self,
+        matcher: &mut Option<MultiMatcher<'_>>,
+        judged: Option<&Exclusions>,
+    ) -> Result<()> {
+        let ids = antigravity_ids(&self.known)?;
+        let open = judged.map_or_else(|| ids.clone(), |list| ids.without(list));
+        self.take_out(matcher, &open)
+    }
+
+    fn admit_with(
+        &mut self,
+        ctx: &Context,
+        matcher_roots: &[Roots],
+        matcher: &mut Option<MultiMatcher<'_>>,
+        find: impl Fn(&MultiMatcher<'_>) -> Exclusions,
+    ) -> Result<()> {
+        if self.known.is_empty() {
+            return Ok(());
+        }
+        let matching = match matcher {
+            Some(matcher) => find(matcher),
+            None => find(&MultiMatcher::new(&self.known, matcher_roots, &ctx.cwd)),
+        };
+        self.take_out(matcher, &matching)
+    }
+
+    /// Expects `storable` rows, which name nothing on the active list.
+    pub(super) fn admit_links(&mut self, index: &IndexSession, rows: &[links::Row]) -> Result<()> {
+        let others = self.known.without(&index.context.exclusions);
+        if rows.is_empty() || others.is_empty() {
+            return Ok(());
+        }
+        let guards = index.conversation_guards(&others)?;
+        let mut conversations = Conversations::new(&guards, Hidden::default());
+        let mut matching = Exclusions::default();
+        for row in rows {
+            for key in row.named() {
+                matching =
+                    matching.union(conversations.matching(&row.namespace, key, &row.database)?);
+            }
+        }
+        self.take_out(&mut None, &matching)
+    }
+
+    fn take_out(
+        &mut self,
+        matcher: &mut Option<MultiMatcher<'_>>,
+        matching: &Exclusions,
+    ) -> Result<()> {
+        if matching.is_empty() {
+            return Ok(());
+        }
+        *matcher = None;
+        let updated = self.known.without(matching);
+        self.keep(&updated)
     }
 
     pub(super) fn record_drops(
@@ -470,7 +526,7 @@ fn clean(exclusions: &Exclusions, directory: &Path) -> Result<bool> {
         return Ok(false);
     }
     let guards = guards(&connection, exclusions)?;
-    Ok(listed(&connection, exclusions, &guards)?.rows.is_empty())
+    Ok(listed(&connection, exclusions, &guards)?.is_empty())
 }
 
 fn busy(error: Error) -> Error {
@@ -706,10 +762,7 @@ impl<'a> Clearing<'a> {
         schema::guard_secure_writes(&connection, !known.is_empty())?;
         let guards = guards(&connection, &ctx.exclusions)?;
         let listed = listed(&connection, &ctx.exclusions, &guards)?;
-        if self.purpose != Purpose::Forget
-            && listed.rows.is_empty()
-            && known.covers(&ctx.exclusions)
-        {
+        if self.purpose != Purpose::Forget && listed.is_empty() && known.covers(&ctx.exclusions) {
             sync(directory)?;
             return Ok(Step::Done);
         }
@@ -718,24 +771,17 @@ impl<'a> Clearing<'a> {
         {
             observer.observe(RefreshEvent::Clearing);
         }
-        if !listed.rows.is_empty() {
+        if !listed.is_empty() {
             // A row can hold text of a file that has moved to where another entry lists it.
             unrecord(directory)?;
         }
-        remove_listed(
-            &mut connection,
-            &ctx.exclusions,
-            &known,
-            &guards,
-            &listed.rows,
-        )?;
-        if !listed.rows.is_empty() {
+        remove_listed(&mut connection, &ctx.exclusions, &known, &guards, &listed)?;
+        if !listed.is_empty() {
             self.withdrawn = Some((seq, std::mem::take(&mut known)));
         }
-        self.found.matching = std::mem::take(&mut self.found.matching).union(listed.matching);
-        self.found
-            .sessions
-            .extend(listed.rows.into_iter().map(|row| row.key));
+        self.found.matching =
+            std::mem::take(&mut self.found.matching).union(listed.matching.clone());
+        self.found.sessions.extend(listed.into_keys());
         hooks::reached("removed");
         self.size = schema::size(&connection)?;
         if merge_left(&connection)? {
@@ -769,7 +815,7 @@ impl<'a> Clearing<'a> {
         };
         let guards = guards(connection, entries)?;
         let listed = listed(connection, entries, &guards)?;
-        Ok(if listed.rows.is_empty() {
+        Ok(if listed.is_empty() {
             entries.clone()
         } else {
             Exclusions::default()
@@ -916,80 +962,142 @@ struct Row {
 #[derive(Default)]
 struct Listed {
     rows: BTreeSet<Row>,
+    /// Stored links, each with its database as the source.
+    links: BTreeSet<Row>,
     matching: Exclusions,
 }
 
-pub(super) fn lists_antigravity(exclusions: &Exclusions) -> bool {
-    exclusions
-        .entries()
-        .iter()
-        .any(|entry| entry_matches_agent(entry, Agent::Antigravity))
+impl Listed {
+    fn is_empty(&self) -> bool {
+        self.rows.is_empty() && self.links.is_empty()
+    }
+
+    fn into_keys(self) -> impl Iterator<Item = SessionKey> {
+        self.rows.into_iter().chain(self.links).map(|row| row.key)
+    }
 }
 
-#[derive(Default)]
-pub(super) struct Descendants(BTreeMap<String, BTreeMap<SessionKey, SessionKey>>);
+pub(super) fn lists_antigravity(exclusions: &Exclusions) -> bool {
+    antigravity_entries(exclusions).next().is_some()
+}
 
-impl Descendants {
-    pub(super) fn load(
+fn antigravity_entries(exclusions: &Exclusions) -> impl Iterator<Item = String> {
+    let entries = exclusions.entries().into_iter();
+    entries.filter(|entry| entry_matches_agent(entry, Agent::Antigravity))
+}
+
+fn antigravity_ids(exclusions: &Exclusions) -> Result<Exclusions> {
+    let listed = antigravity_entries(exclusions)
+        .map(|entry| entry.parse())
+        .collect::<slugline::Result<_>>()?;
+    Ok(Exclusions::new(listed, [])?)
+}
+
+/// What the list says about Antigravity conversations. Each is matched once.
+struct Conversations<'a, 'b> {
+    guards: &'a BTreeMap<String, MultiMatcher<'b>>,
+    hidden: Hidden,
+    matched: BTreeMap<(String, Option<&'a Path>, String), Exclusions>,
+}
+
+impl<'a, 'b> Conversations<'a, 'b> {
+    fn load<'r>(
         connection: &Connection,
         namespace: Option<&str>,
         exclusions: &Exclusions,
+        guards: &'a BTreeMap<String, MultiMatcher<'b>>,
+        rows: impl IntoIterator<Item = &'r links::Row>,
     ) -> Result<Self> {
-        let query = "SELECT namespace,id,json_extract(metadata,'$.parent.id') FROM sessions
-                     WHERE agent=?1 AND json_extract(metadata,'$.parent.agent')=?1";
-        let agent = Agent::Antigravity.as_str();
-        let mut statement = match namespace {
-            Some(_) => connection.prepare(&format!("{query} AND namespace=?2"))?,
-            None => connection.prepare(query)?,
+        let hidden = if lists_antigravity(exclusions) {
+            let store =
+                |namespace: &str, path: &Path| Some(store_of(guards, namespace, path)?.into());
+            Lineages::load(connection, namespace, rows, store)?.hidden(exclusions)
+        } else {
+            Hidden::default()
         };
-        let mut rows = match namespace {
-            Some(namespace) => statement.query((agent, namespace))?,
-            None => statement.query([agent])?,
-        };
-        let mut families = BTreeMap::<String, BTreeMap<SessionKey, Vec<SessionKey>>>::new();
-        while let Some(row) = rows.next()? {
-            let key = |column| -> rusqlite::Result<SessionKey> {
-                Ok(SessionKey {
-                    agent: Agent::Antigravity,
-                    id: row.get(column)?,
-                })
-            };
-            families
-                .entry(row.get(0)?)
-                .or_default()
-                .entry(key(2)?)
-                .or_default()
-                .push(key(1)?);
-        }
-
-        let mut descendants = Self::default();
-        for (namespace, mut children) in families {
-            let mut hidden = BTreeMap::new();
-            let listed: Vec<_> = children
-                .keys()
-                .filter(|parent| exclusions.lists(parent))
-                .cloned()
-                .collect();
-            for ancestor in listed {
-                let mut pending = vec![ancestor.clone()];
-                while let Some(parent) = pending.pop() {
-                    for child in children.remove(&parent).into_iter().flatten() {
-                        pending.push(child.clone());
-                        hidden.insert(child, ancestor.clone());
-                    }
-                }
-            }
-            descendants.0.insert(namespace, hidden);
-        }
-        Ok(descendants)
+        Ok(Self::new(guards, hidden))
     }
 
-    pub(super) fn matching(&self, namespace: &str, key: &SessionKey) -> Result<Exclusions> {
-        let Some(ancestor) = self.0.get(namespace).and_then(|hidden| hidden.get(key)) else {
-            return Ok(Exclusions::default());
-        };
-        Ok(Exclusions::new([ancestor.clone()].into(), [])?)
+    const fn new(guards: &'a BTreeMap<String, MultiMatcher<'b>>, hidden: Hidden) -> Self {
+        Self {
+            guards,
+            hidden,
+            matched: BTreeMap::new(),
+        }
     }
+
+    fn store(&self, namespace: &str, path: &str) -> Option<&'a Path> {
+        store_of(self.guards, namespace, Path::new(path))
+    }
+
+    /// Notes that no entry covers the session, whose files were part of that check.
+    fn settle(&mut self, namespace: &str, key: &SessionKey, source: &str) {
+        if let store @ Some(_) = self.store(namespace, source) {
+            let conversation = (namespace.to_owned(), store, key.id.clone());
+            self.matched.insert(conversation, Exclusions::default());
+        }
+    }
+
+    fn hiding(&self, namespace: &str, key: &SessionKey, source: &str) -> Result<Exclusions> {
+        self.hidden
+            .matching(namespace, self.store(namespace, source), &key.id)
+    }
+
+    /// The entries that cover or hide a conversation of the folder that holds `path`.
+    fn matching(&mut self, namespace: &str, key: &SessionKey, path: &str) -> Result<Exclusions> {
+        let store = self.store(namespace, path);
+        let hiding = self.hidden.matching(namespace, store, &key.id)?;
+        let guard = guard(self.guards, namespace)?;
+        let matched = self
+            .matched
+            .entry((namespace.to_owned(), store, key.id.clone()))
+            .or_insert_with_key(|(_, store, _)| guard.matching_in(*store, key));
+        Ok(hiding.union(matched.clone()))
+    }
+}
+
+fn store_of<'a>(
+    guards: &'a BTreeMap<String, MultiMatcher<'_>>,
+    namespace: &str,
+    path: &Path,
+) -> Option<&'a Path> {
+    guards.get(namespace)?.antigravity_store(path)
+}
+
+/// The new links that clearing would leave in the index. Any others would start it again.
+pub(super) fn storable(
+    connection: &Connection,
+    index: &IndexSession,
+    new: Vec<ConversationLinks>,
+) -> Result<Vec<links::Row>> {
+    if new.is_empty() {
+        return Ok(Vec::new());
+    }
+    let exclusions = &index.context.exclusions;
+    let namespace = index.namespace_for(Agent::Antigravity);
+    let guards = index.conversation_guards(exclusions)?;
+    let new: BTreeMap<_, _> = new
+        .into_iter()
+        .filter_map(|links| links::Row::new(namespace, links))
+        .map(|row| (row.database.clone(), row))
+        .collect();
+    let stored = links::rows(connection, Some(namespace))?;
+    let rows = stored
+        .iter()
+        .filter(|row| !new.contains_key(&row.database))
+        .chain(new.values());
+    let mut conversations =
+        Conversations::load(connection, Some(namespace), exclusions, &guards, rows)?;
+    let listed: BTreeSet<_> = links::removable(new.values(), |row, key| {
+        conversations.matching(&row.namespace, key, &row.database)
+    })?
+    .into_iter()
+    .map(|(row, _)| row.database.clone())
+    .collect();
+    Ok(new
+        .into_values()
+        .filter(|row| !listed.contains(&row.database))
+        .collect())
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1017,13 +1125,19 @@ fn guards<'a>(
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
         .map(|row| {
             let (namespace, roots): (String, String) = row?;
-            let roots: StoredMetaRoots = serde_json::from_str(&roots)?;
-            Ok((
-                namespace,
-                MultiMatcher::new(exclusions, &roots.to_matcher_roots(), Path::new("/")),
-            ))
+            Ok((namespace, guard_for(&roots, exclusions)?))
         })
         .collect()
+}
+
+/// The matcher that clearing uses for a namespace, from the roots stored with it.
+pub(super) fn guard_for<'a>(roots: &str, exclusions: &'a Exclusions) -> Result<MultiMatcher<'a>> {
+    let roots: StoredMetaRoots = serde_json::from_str(roots)?;
+    Ok(MultiMatcher::new(
+        exclusions,
+        &roots.to_matcher_roots(),
+        Path::new("/"),
+    ))
 }
 
 fn guard<'a, 'b>(
@@ -1049,11 +1163,8 @@ fn listed(
     exclusions: &Exclusions,
     guards: &BTreeMap<String, MultiMatcher<'_>>,
 ) -> Result<Listed> {
-    let descendants = if lists_antigravity(exclusions) {
-        Descendants::load(connection, None, exclusions)?
-    } else {
-        Descendants::default()
-    };
+    let stored = links::rows(connection, None)?;
+    let mut conversations = Conversations::load(connection, None, exclusions, guards, &stored)?;
     let mut statement = connection.prepare(
         "SELECT s.namespace,s.agent,s.source,s.id,s.dependencies,s.diagnostics,
                 CASE WHEN s.agent='antigravity' THEN json_extract(t.metadata,'$.parent.id') END
@@ -1078,18 +1189,18 @@ fn listed(
             id: row.get(3)?,
         };
         let dependencies: Vec<PathBuf> = serde_json::from_str(&row.get::<_, String>(4)?)?;
+        let source: String = row.get(2)?;
         let guard = guard(guards, &namespace)?;
-        let mut matching = guard
-            .matching(&key, &dependencies)
-            .union(descendants.matching(&namespace, &key)?);
-        if key.agent == Agent::Antigravity
-            && let Some(parent_id) = row.get::<_, Option<String>>(6)?
-        {
-            let parent = SessionKey {
-                agent: Agent::Antigravity,
-                id: parent_id,
-            };
-            matching = matching.union(guard.matching(&parent, &[]));
+        let mut matching = guard.matching(&key, &dependencies);
+        if key.agent == Agent::Antigravity {
+            if matching.is_empty() {
+                conversations.settle(&namespace, &key, &source);
+            }
+            matching = matching.union(conversations.hiding(&namespace, &key, &source)?);
+            if let Some(parent) = row.get::<_, Option<String>>(6)? {
+                let parent = links::conversation(parent);
+                matching = matching.union(conversations.matching(&namespace, &parent, &source)?);
+            }
         }
         let diagnostics_raw: String = row.get(5)?;
         if diagnostics_raw != "[]" {
@@ -1105,11 +1216,68 @@ fn listed(
             found.rows.insert(Row {
                 namespace,
                 key,
-                source: row.get(2)?,
+                source,
             });
         }
     }
+    for (row, matching) in links::removable(&stored, |row, key| {
+        conversations.matching(&row.namespace, key, &row.database)
+    })? {
+        found.matching = found.matching.union(matching);
+        found.links.insert(Row {
+            namespace: row.namespace.clone(),
+            key: row.key(),
+            source: row.database.clone(),
+        });
+    }
     Ok(found)
+}
+
+/// Whether the index holds an Antigravity session that can have a listed ancestor unknown to it: its
+/// stored links do not lead to the top, and it was last read under a list without these IDs. A failed
+/// read judges nothing.
+fn unjudged(
+    connection: &Connection,
+    exclusions: &Exclusions,
+    guards: &BTreeMap<String, MultiMatcher<'_>>,
+) -> Result<bool> {
+    let ids = antigravity_ids(exclusions)?;
+    if ids.is_empty() {
+        return Ok(false);
+    }
+    let stored = links::rows(connection, None)?;
+    let folder = |namespace: &str, path: &Path| store_of(guards, namespace, path);
+    let lineages = Lineages::load(connection, None, &stored, |namespace, path| {
+        folder(namespace, path).map(Path::to_path_buf)
+    })?;
+    let mut statement = connection.prepare(
+        "SELECT s.namespace,s.id,s.source,CASE s.status WHEN ?2 THEN '' ELSE s.policy END FROM sources s
+         JOIN sessions t ON t.namespace=s.namespace AND t.agent=s.agent AND t.id=s.id AND t.source=s.source
+         WHERE s.agent=?1",
+    )?;
+    let sessions = statement
+        .query_map(
+            [
+                Agent::Antigravity.as_str(),
+                store::SourceStatus::Failed.as_str(),
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )?
+        .collect::<rusqlite::Result<Vec<(String, String, String, String)>>>()?;
+    let policies: BTreeSet<_> = sessions
+        .iter()
+        .filter(|(namespace, id, source, _)| {
+            !lineages.complete(namespace, folder(namespace, Path::new(source)), id)
+        })
+        .map(|(.., policy)| policy)
+        .collect();
+    for policy in policies {
+        let list = store::stored_policy(connection, policy)?;
+        if !list.is_some_and(|list| list.covers(&ids)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn diagnostic_matches_exclusion(
@@ -1128,22 +1296,38 @@ fn remove_listed(
     exclusions: &Exclusions,
     known: &Exclusions,
     guards: &BTreeMap<String, MultiMatcher<'_>>,
-    rows: &BTreeSet<Row>,
+    listed: &Listed,
 ) -> Result<()> {
     let transaction = connection.transaction()?;
     schema::ensure_policies(&transaction)?;
+    schema::ensure_conversation_links(&transaction)?;
     store::record_policy(&transaction, known)?;
-    for row in rows {
+    for row in &listed.rows {
         store::delete_source(&transaction, &row.namespace, row.key.agent, &row.source)?;
     }
-    let removed_sources: BTreeSet<&str> = rows.iter().map(|row| row.source.as_str()).collect();
+    let links = listed.links.iter();
+    links::remove(
+        &transaction,
+        links.map(|row| [row.namespace.as_str(), row.source.as_str()]),
+    )?;
+    let removed_sources: BTreeSet<&str> =
+        listed.rows.iter().map(|row| row.source.as_str()).collect();
+    let conversations: BTreeSet<&str> = listed
+        .rows
+        .iter()
+        .chain(&listed.links)
+        .filter(|row| row.key.agent == Agent::Antigravity)
+        .map(|row| row.key.id.as_str())
+        .collect();
+    let names_one = |text: &str| conversations.iter().any(|id| text.contains(id));
     store::retain_diagnostics(&transaction, |namespace, diagnostic| {
         let guard = guard(guards, namespace)?;
         Ok(!diagnostic_matches_exclusion(diagnostic, exclusions, guard)
             && !diagnostic
                 .source
                 .as_deref()
-                .is_some_and(|source| removed_sources.contains(source)))
+                .is_some_and(|source| removed_sources.contains(source) || names_one(source))
+            && !names_one(&diagnostic.message))
     })?;
     store::prune_policies(&transaction)?;
     transaction.commit()?;
@@ -1258,7 +1442,7 @@ fn check_directory(directory: &Path, exclusions: &Exclusions, wait: Duration) ->
     let Ok(found) = listed(&connection, exclusions, &guards) else {
         return ForgetCheck::not_checked(ForgetCheckReason::IndexUnavailable);
     };
-    let sessions: BTreeSet<_> = found.rows.into_iter().map(|row| row.key).collect();
+    let sessions: BTreeSet<_> = found.into_keys().collect();
     if !sessions.is_empty() {
         return ForgetCheck::holds(sessions.len() as u64);
     }
@@ -1268,10 +1452,13 @@ fn check_directory(directory: &Path, exclusions: &Exclusions, wait: Duration) ->
     let Ok(known) = recorded(directory, seq) else {
         return ForgetCheck::not_checked(ForgetCheckReason::IndexUnavailable);
     };
-    if known.covers(exclusions) {
-        ForgetCheck::clear()
-    } else {
-        ForgetCheck::not_checked(ForgetCheckReason::NotCleared)
+    if !known.covers(exclusions) {
+        return ForgetCheck::not_checked(ForgetCheckReason::NotCleared);
+    }
+    match unjudged(&connection, exclusions, &guards) {
+        Ok(false) => ForgetCheck::clear(),
+        Ok(true) => ForgetCheck::not_checked(ForgetCheckReason::NotCleared),
+        Err(_) => ForgetCheck::not_checked(ForgetCheckReason::IndexUnavailable),
     }
 }
 
@@ -1354,6 +1541,68 @@ mod tests {
                 .all(|name| free(&ctx.index_dir, name, Duration::ZERO));
             self.0.borrow_mut().push((agents.clone(), free));
         }
+    }
+
+    #[test]
+    fn links_that_clearing_would_remove_again_are_not_storable() {
+        let dir = tempfile::tempdir().unwrap();
+        let listed = "antigravity:top".parse().unwrap();
+        let ctx =
+            context(dir.path()).with_exclusions(Exclusions::new([listed].into(), []).unwrap());
+        let conversations = ctx.roots.antigravity_data.join("conversations");
+        fs::create_dir_all(&conversations).unwrap();
+        let mut index = IndexSession::open(&ctx).unwrap();
+        let agents = BTreeSet::from([Agent::Antigravity]);
+        index.refresh(&agents, &RefreshOptions::FULL).unwrap();
+        let folder = conversations.to_str().unwrap();
+        // Only the index says that `mid` descends from the listed conversation.
+        let other = Connection::open(ctx.index_dir.join(super::super::DATABASE)).unwrap();
+        let namespace = index.namespace_for(Agent::Antigravity);
+        other
+            .execute_batch(&format!(
+                r#"INSERT INTO sources VALUES('{namespace}','antigravity','{folder}/mid.db','mid','[]','','','fresh',0,'[]',1,NULL);
+                INSERT INTO sessions VALUES('{namespace}','antigravity','mid','{folder}/mid.db','{{"parent":{{"agent":"antigravity","id":"top"}}}}');"#
+            ))
+            .unwrap();
+
+        let storable = |parent: &str| {
+            let row = links::tests::row(folder, "leaf", Some(parent), None);
+            storable(&other, &index, row.links.into_iter().collect())
+                .unwrap()
+                .len()
+        };
+
+        assert_eq!((storable("mid"), storable("other")), (0, 1));
+    }
+
+    #[test]
+    fn a_session_below_a_listed_ancestor_is_not_reused() {
+        let dir = tempfile::tempdir().unwrap();
+        let listed = "antigravity:top".parse().unwrap();
+        let ctx =
+            context(dir.path()).with_exclusions(Exclusions::new([listed].into(), []).unwrap());
+        fs::create_dir_all(ctx.roots.antigravity_data.join("conversations")).unwrap();
+        let mut index = IndexSession::open(&ctx).unwrap();
+        let agents = BTreeSet::from([Agent::Antigravity]);
+        index.refresh(&agents, &RefreshOptions::FULL).unwrap();
+        let other = Connection::open(ctx.index_dir.join(super::super::DATABASE)).unwrap();
+        for (id, parent) in [("mid", "top"), ("leaf", "mid"), ("loose", "else")] {
+            other
+                .execute_batch(&format!(
+                    r#"INSERT INTO sources VALUES('{0}','antigravity','{id}.pb','{id}','[]','{{"signature":""}}','{1}','fresh',0,'[]',1,NULL);
+                    INSERT INTO sessions VALUES('{0}','antigravity','{id}','{id}.pb','{{"parent":{{"agent":"antigravity","id":"{parent}"}}}}');"#,
+                    index.namespace_for(Agent::Antigravity),
+                    crate::index::policy_hash(&ctx.exclusions).unwrap()
+                ))
+                .unwrap();
+        }
+
+        let cached = store::cache(&other, &index, Agent::Antigravity).unwrap();
+
+        assert_eq!(
+            cached.discovery.by_source.keys().collect::<Vec<_>>(),
+            ["loose.pb"]
+        );
     }
 
     #[test]

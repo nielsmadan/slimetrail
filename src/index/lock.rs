@@ -15,9 +15,9 @@ use std::{
 };
 
 #[derive(Debug, Clone)]
-struct StoredNamespace {
-    id: String,
-    roots_json: String,
+pub(super) struct StoredNamespace {
+    pub(super) id: String,
+    pub(super) roots_json: String,
 }
 
 #[derive(Debug, Clone)]
@@ -28,9 +28,12 @@ pub(super) struct Namespaces {
 
 impl Namespaces {
     pub(super) fn for_agent(&self, agent: Agent) -> &str {
+        &self.stored(agent).id
+    }
+
+    pub(super) fn stored(&self, agent: Agent) -> &StoredNamespace {
         self.by_agent
             .get(&agent)
-            .map(|entry| entry.id.as_str())
             .expect("every Agent::ALL variant has a namespace")
     }
 
