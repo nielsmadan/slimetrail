@@ -66,6 +66,8 @@ CREATE TABLE throughput(agent TEXT NOT NULL, coverage TEXT NOT NULL, bytes INTEG
 const POLICIES: &str =
     "CREATE TABLE IF NOT EXISTS policies(policy TEXT PRIMARY KEY, exclusions TEXT NOT NULL);";
 
+const PENDING_DROPS: &str = "CREATE TABLE IF NOT EXISTS pending_drops(id INTEGER PRIMARY KEY CHECK(id=1), refresh_seq INTEGER NOT NULL, record TEXT NOT NULL, exclusions TEXT NOT NULL);";
+
 // Links read before the indexed text say nothing about it. The triggers also serve builds that do not
 // know the table.
 const CONVERSATION_LINKS: &str = "
@@ -97,6 +99,7 @@ pub(super) const DOCUMENTS_DELETE: &str = "CREATE TRIGGER documents_delete AFTER
 fn create(connection: &Connection) -> Result<()> {
     connection.execute_batch(SCHEMA)?;
     ensure_policies(connection)?;
+    ensure_pending_drops(connection)?;
     ensure_conversation_links(connection)?;
     mark_secure_written(connection, 0)?;
     connection.execute_batch(SECURE_WRITES_GUARD)?;
@@ -188,6 +191,7 @@ pub(super) fn open(
         VERSION => {
             check_layout(&transaction)?;
             ensure_policies(&transaction)?;
+            ensure_pending_drops(&transaction)?;
             ensure_conversation_links(&transaction)?;
         }
         _ => {
@@ -241,6 +245,57 @@ pub(super) fn refresh_seq(connection: &Connection) -> Result<i64> {
 
 pub(super) fn ensure_policies(connection: &Connection) -> Result<()> {
     connection.execute_batch(POLICIES)?;
+    Ok(())
+}
+
+fn ensure_pending_drops(connection: &Connection) -> Result<()> {
+    connection.execute_batch(PENDING_DROPS)?;
+    Ok(())
+}
+
+/// Entries that drops took out of the record, as JSON, and the text of the record beside them.
+pub(super) struct PendingDrops {
+    pub(super) record: String,
+    pub(super) exclusions: String,
+}
+
+/// What was saved last, if no refresh began since.
+pub(super) fn pending_drops(connection: &Connection) -> Result<Option<PendingDrops>> {
+    if !has_table(connection, "pending_drops")? {
+        return Ok(None);
+    }
+    Ok(connection
+        .query_row(
+            "SELECT p.record,p.exclusions FROM pending_drops p
+             JOIN settings s ON s.id=1 AND s.refresh_seq=p.refresh_seq",
+            [],
+            |row| {
+                Ok(PendingDrops {
+                    record: row.get(0)?,
+                    exclusions: row.get(1)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
+pub(super) fn save_pending_drops(
+    connection: &Connection,
+    seq: i64,
+    drops: &PendingDrops,
+) -> Result<()> {
+    connection.execute(
+        "INSERT INTO pending_drops(id,refresh_seq,record,exclusions) VALUES(1,?1,?2,?3)
+         ON CONFLICT(id) DO UPDATE SET refresh_seq=excluded.refresh_seq,record=excluded.record,exclusions=excluded.exclusions",
+        (seq, &drops.record, &drops.exclusions),
+    )?;
+    Ok(())
+}
+
+pub(super) fn remove_pending_drops(connection: &Connection) -> Result<()> {
+    if has_table(connection, "pending_drops")? {
+        connection.execute("DELETE FROM pending_drops", [])?;
+    }
     Ok(())
 }
 

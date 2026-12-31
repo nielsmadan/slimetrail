@@ -55,13 +55,14 @@ treat missing data from a partial result as proof that something does not exist.
 
 | Code | When | Effect |
 | --- | --- | --- |
-| `index_required` | `sessions` or `timeline` left an agent out because its pending work did not fit the 20 s limit for scripts. The message gives pending sessions, log bytes, estimated time and index size, and says to run `slimetrail index`. | One per agent, with `source: null`. An agent indexed before answers from that build; one never indexed contributes nothing. |
-| `refresh_in_progress` | `sessions` or `timeline` could not start its refresh within 5 s because another process was refreshing the same index. | Answers from the last completed index; sessions the other process is indexing may be missing or stale. `agent` and `source` are null. |
+| `index_required` | `sessions` or `timeline` left an agent out because its pending work did not fit the time limit. The message gives pending sessions, log bytes, estimated time and index size, and says to run `slimetrail index`. | One per agent, with `source: null`. An agent indexed before answers from that build; one never indexed contributes nothing. |
+| `refresh_in_progress` | `sessions` or `timeline` could not start its refresh within 5 s because another process was refreshing the same index, unless your list waits only for a [deleted session to be cleared](excluding.md#when-a-session-disappears-from-its-store). | Answers from the last completed index; sessions the other process is indexing may be missing or stale. `agent` and `source` are null. |
 | `coverage_rebuild_pending` | A coverage change was interrupted. `sessions` and `timeline` report it with exit 1 until `slimetrail index` completes the rebuild; retrying does not clear it. | Search scans the stores instead and reports it as informational. |
 | `unsupported_legacy_store` | The selected OpenCode store uses the 1.x format. | Start OpenCode 2 to migrate the store. |
 | `migration_pending` | The OpenCode move to the 2.x schema is unfinished. | OpenCode 2.x rows remain available; start OpenCode 2 to complete migration. |
 | `unsupported_transcript` | Available records cannot establish complete transcript coverage, including opaque Antigravity CLI histories and unverifiable export supplements. | Returns available text with exit 1. |
 | `source_unavailable`, `metadata_unavailable` | A store, file or metadata source could not be read consistently. | Names the agent and source when known. A damaged Antigravity database can yield entries from exports or an empty conversation. |
+| `incomplete_inventory` | The sessions of a store could not all be listed, or indexed sessions whose files cannot be seen were left out while a deleted session is [being cleared](excluding.md#when-a-session-disappears-from-its-store). | Other known sessions are kept. |
 | `duplicate_identity` | Two live sources in the same agent share one session ID, for example across configured `[stores]` folders. | Keeps results incomplete (exit 1) rather than crashing or silently dropping a session. |
 | `malformed_records`, `malformed_metadata` | The reader found invalid records or metadata. | Returns usable data. A malformed native Antigravity step can leave a conversation with zero entries. |
 
@@ -100,6 +101,7 @@ incomplete result. All have `agent: null` and `source: null`.
 | `coverage_mismatch` | The configured coverage (compact when unset) differs from the index's. Asks you to run `slimetrail index`; queries never rebuild for it. |
 | `siblings_scope` | An empty `search`, `sessions` or `timeline` result in `siblings` scope without `--app` or `--session`. Names the parent directory and suggests `--scope all`. `sessions` and `timeline` omit it when their index may be missing sessions. |
 | `sessions_excluded` | Sessions or files on the [exclusion list](excluding.md) were left out, or entries of the list matched nothing in the stores this run looked at. The message says which, and names up to 20 such entries of each kind. |
+| `index_clearing` | Only with an exclusion list. Text of sessions that disappeared from their store is still being cleared from the index files in the background. The answer holds none of it. `slimetrail forget --check` with the same list says `"clear"` once it is gone. See [when a session disappears](excluding.md#when-a-session-disappears-from-its-store). |
 | `coverage_rebuild_pending` | On search only: the stores were scanned directly because a coverage rebuild is unfinished. |
 
 Coverage defaults to `compact`. slimetrail 0.1.0 searched all entry text, so the same search can now

@@ -21,7 +21,8 @@ pub use slugline::sources;
 mod testing;
 mod timeline;
 pub use api::{
-    entries, forget, forget_check, read, refresh, search, search_each, sessions, tail, timeline,
+    entries, forget, forget_check, read, refresh, search, search_each, sessions, tail, tail_with,
+    timeline,
 };
 pub(crate) use index::{CachedSource, DiscoveryCache, SourceState};
 #[cfg(test)]

@@ -1,11 +1,11 @@
 use super::{
-    IndexSession, Refreshed, Writer,
+    IndexSession, Refreshed, Rows, Writer,
     estimate::{self, Gate, Work},
-    links, schema, scrub,
+    hooks, links, schema, scrub,
     store::{self, SourceStatus},
 };
 use crate::{
-    Agent, AgentEstimate, AppendState, CachedSource, Coverage, Diagnostic, Discovery,
+    Agent, AgentEstimate, AppendState, BuildPolicy, CachedSource, Coverage, Diagnostic, Discovery,
     DiscoveryCache, Envelope, Error, IndexStats, JobEstimate, Observer, ParsedSession, Progress,
     RawSession, Rebuild, RefreshEvent, RefreshMode, RefreshOptions, Result, SessionKey,
     SourceState,
@@ -337,7 +337,7 @@ pub(super) fn full(
         writer.pending = None;
     }
     let result = write(index, &mut writer, agents, readers, options, started)?;
-    index.publish(writer, false, options.observer)?;
+    index.publish(writer, false, options.observer, scrub::Drops::Clear)?;
     Ok(result)
 }
 
@@ -609,6 +609,66 @@ impl<'a> Tracker<'a> {
     }
 }
 
+pub(super) struct Admitted {
+    planned: Vec<Planned>,
+    pub(super) over_limit: Vec<Planned>,
+    pub(super) diagnostics: Vec<Diagnostic>,
+    /// Nothing may be built, and no agent has an earlier state to answer from.
+    pub(super) unavailable: bool,
+}
+
+/// Lets agents keep their last state.
+pub(super) fn defer(index: &mut IndexSession, plans: &[Planned]) -> BTreeSet<Agent> {
+    for plan in plans {
+        plan.defer(index);
+    }
+    plans.iter().map(|plan| plan.estimate.agent).collect()
+}
+
+/// Applies the build limit.
+pub(super) fn admit(
+    index: &IndexSession,
+    connection: &Connection,
+    planned: Vec<Planned>,
+    (coverage, coverage_locked): (Coverage, bool),
+    build: BuildPolicy,
+) -> Result<Admitted> {
+    let estimates: Vec<_> = planned.iter().map(|p| p.estimate.clone()).collect();
+    let decision = estimate::gate(&estimates, coverage, build, &mut |agent| {
+        store::has_published(connection, index.namespace_for(agent), agent)
+    })?;
+    let (admitted, required) = match decision {
+        Gate::Build(admitted) => (admitted, None),
+        Gate::Abort(agents) => {
+            return Err(Error::IndexRequired(Box::new(JobEstimate {
+                agents,
+                coverage,
+                coverage_locked,
+            })));
+        }
+        Gate::Skip(pending) => (BTreeSet::new(), Some(pending)),
+    };
+    let (planned, over_limit): (Vec<_>, Vec<_>) = planned
+        .into_iter()
+        .partition(|p| admitted.contains(&p.estimate.agent));
+    let unavailable = required.is_some();
+    let required = required.unwrap_or_else(|| {
+        over_limit
+            .iter()
+            .map(|plan| plan.estimate.clone())
+            .collect()
+    });
+    Ok(Admitted {
+        planned,
+        over_limit,
+        diagnostics: required
+            .iter()
+            .map(|estimate| estimate::required(estimate, coverage))
+            .collect(),
+        unavailable,
+    })
+}
+
 pub(super) fn write(
     index: &mut IndexSession,
     writer: &mut Writer,
@@ -620,6 +680,7 @@ pub(super) fn write(
     let coverage = writer.coverage;
     let seq = store::begin_run(&mut writer.connection)?;
     writer.cleared.advance(seq)?;
+    writer.cleared.save_drops(&writer.connection)?;
     // Sequence zero prevents a query without exclusions from reusing this refresh.
     let seq = if index.context.exclusions.is_empty() {
         seq
@@ -627,43 +688,26 @@ pub(super) fn write(
         0
     };
     let planned = plan(index, &writer.connection, agents, readers, options.mode)?;
-    let estimates: Vec<_> = planned.iter().map(|p| p.estimate.clone()).collect();
-    let decision = estimate::gate(&estimates, coverage, options.build, &mut |agent| {
-        store::has_published(&writer.connection, index.namespace_for(agent), agent)
-    })?;
-    let admitted = match decision {
-        Gate::Build(admitted) => admitted,
-        Gate::Abort(pending) => {
-            return Err(Error::IndexRequired(Box::new(JobEstimate {
-                agents: pending,
-                coverage,
-                coverage_locked: writer.locked,
-            })));
-        }
-        Gate::Skip(pending) => {
-            for plan in &planned {
-                plan.defer(index);
-            }
-            let diagnostics = pending
-                .iter()
-                .map(|e| estimate::required(e, coverage))
-                .collect();
-            return Ok(Refreshed {
-                status: super::skipped(diagnostics, started),
-                available: false,
-            });
-        }
-    };
-    let (planned, gated): (Vec<_>, Vec<_>) = planned
-        .into_iter()
-        .partition(|p| admitted.contains(&p.estimate.agent));
-    for plan in &gated {
-        plan.defer(index);
+    let Admitted {
+        planned,
+        over_limit,
+        mut diagnostics,
+        unavailable,
+    } = admit(
+        index,
+        &writer.connection,
+        planned,
+        (coverage, writer.locked),
+        options.build,
+    )?;
+    defer(index, &over_limit);
+    drop(over_limit);
+    if unavailable {
+        return Ok(Refreshed {
+            status: super::skipped(diagnostics, started),
+            rows: Rows::Unavailable,
+        });
     }
-    let mut diagnostics: Vec<_> = gated
-        .into_iter()
-        .map(|plan| estimate::required(&plan.estimate, coverage))
-        .collect();
     let planned: Vec<_> = planned
         .into_iter()
         .enumerate()
@@ -701,7 +745,7 @@ pub(super) fn write(
     }
     tracker.finish();
     stats.elapsed_ms = started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
-    Ok(Refreshed::available(Envelope {
+    Ok(Refreshed::indexed(Envelope {
         version: 1,
         incomplete: !diagnostics.is_empty(),
         diagnostics,
@@ -1045,7 +1089,7 @@ fn ingest_agent(
         };
         if matcher.is_none() {
             drop(matcher);
-            known = writer.cleared.known();
+            known = writer.cleared.tracked();
             matcher = Some(MultiMatcher::new(
                 &known,
                 &index.matcher_roots,
@@ -1079,6 +1123,7 @@ fn ingest_agent(
             &mut matcher,
             (work, settled.attempt),
         )?;
+        writer.cleared.save_drops(&writer.connection)?;
         tracker.advance(work.parsed());
     }
     Ok(run)
@@ -1099,7 +1144,7 @@ fn drop_unread(
     }
     let judged = store::judged_under(connection, namespace, raw)?;
     cleared.admit_unjudged(matcher, judged.as_ref())?;
-    if !scrub::path_present(Path::new(&raw.source)) {
+    if !scrub::may_exist(Path::new(&raw.source)) {
         let gone = store::DroppedRow {
             key: raw.key.clone(),
             dependencies: raw.dependencies.clone(),
@@ -1122,7 +1167,7 @@ fn remove_vanished_links(
     cleared: &mut scrub::Cleared,
 ) -> Result<()> {
     let namespace = index.namespace_for(Agent::Antigravity);
-    let vanished = links::vanished(connection, namespace, scrub::path_present)?;
+    let vanished = links::vanished(connection, namespace, scrub::may_exist)?;
     let dropped: Vec<_> = vanished
         .iter()
         .map(|(database, key)| store::DroppedRow {
@@ -1191,6 +1236,7 @@ fn publish_agent(
                     &dropped,
                     &run.seen,
                 )?;
+                hooks::reached("withdrawn");
                 store::remove_unlisted(&transaction, namespace, agent, generation)?
             }
         } else {
@@ -1219,6 +1265,9 @@ fn publish_agent(
         store::observe(&transaction, agent, coverage, parsed, spent)?;
     }
     transaction.commit()?;
+    hooks::reached("dropped");
+    writer.cleared.save_drops(&writer.connection)?;
+    hooks::reached("saved");
     Ok((
         run.diagnostics,
         IndexStats {
@@ -1396,7 +1445,7 @@ mod tests {
         readers: Vec<Box<dyn Source>>,
     ) -> Result<Envelope<IndexStats>> {
         Ok(index
-            .refresh_from(agents, &RefreshOptions::QUERY, readers)?
+            .refresh_from(agents, &RefreshOptions::QUERY, readers, scrub::Drops::Clear)?
             .status)
     }
 
@@ -2215,6 +2264,48 @@ mod tests {
         assert_eq!(result.data.unwrap().reparsed, 2);
         assert_eq!(*held.lock().unwrap(), [0, 1]);
         assert_eq!(keys(&index), ["claude:stable", "devin:stable"]);
+    }
+
+    #[test]
+    fn agents_above_the_limit_release_their_snapshots() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path());
+        write(
+            &ctx.roots.claude_projects.join("project/source.jsonl"),
+            "claude text",
+        );
+        let store = devin_store(&ctx);
+        store
+            .execute_batch(
+                "INSERT INTO sessions VALUES('stable','/fixture','Devin title',1,2,NULL,0);
+                 INSERT INTO sessions VALUES('other','/fixture','Devin title',1,2,NULL,0);",
+            )
+            .unwrap();
+        let mut index = IndexSession::open(&ctx).unwrap();
+        let held = Arc::new(Mutex::new(Vec::new()));
+        let probe = |agent| -> Box<dyn Source> {
+            Box::new(StagingProbe {
+                reader: staged(&index, agent),
+                staging: index.staging.path.clone(),
+                held: Arc::clone(&held),
+            })
+        };
+        let readers = vec![probe(Agent::Claude), probe(Agent::Devin)];
+        let agents = BTreeSet::from([Agent::Claude, Agent::Devin]);
+        let options = RefreshOptions {
+            build: BuildPolicy::Limit {
+                max_ms: 4,
+                admission: crate::Admission::PerAgent,
+            },
+            ..RefreshOptions::QUERY
+        };
+        let result = index
+            .refresh_from(&agents, &options, readers, scrub::Drops::Clear)
+            .unwrap()
+            .status;
+        assert_eq!(codes(&result), ["index_required"]);
+        assert_eq!(keys(&index), ["claude:stable"]);
+        assert_eq!(*held.lock().unwrap(), [0]);
     }
 
     fn two_sessions(ctx: &Context) -> IndexSession {

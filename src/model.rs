@@ -62,6 +62,13 @@ pub trait Observer {
     /// Asks for a refresh of `agents` in the background. No agents means that only the index has to
     /// be cleared of excluded sessions. The caller holds no lock on the index during the call.
     fn search_needs_refresh(&self, _ctx: &Context, _agents: &BTreeSet<Agent>) {}
+    /// Starts the clearing of dropped sessions in another process, and returns whether one has taken it
+    /// on. The caller then answers at once, else it clears the index itself. It holds no lock on the
+    /// index during the call. [`request_clearing`](crate::index::search_refresh::request_clearing)
+    /// gives the lease with which the process calls [`run`](crate::index::search_refresh::run).
+    fn start_clearing(&self, _ctx: &Context) -> bool {
+        false
+    }
     fn cold_search_match(&self, _key: &SessionKey, _snippet: Option<&str>) {}
     fn observe(&self, event: RefreshEvent);
 }

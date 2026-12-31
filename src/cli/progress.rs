@@ -11,7 +11,10 @@ use std::{
 
 const REDRAW: Duration = Duration::from_millis(250);
 
-pub(super) type LaunchWorker<'a> = dyn Fn(&Context, &BTreeSet<Agent>) + 'a;
+pub(super) struct Worker<'a> {
+    pub(super) refresh: &'a dyn Fn(&Context, &BTreeSet<Agent>),
+    pub(super) clear: &'a dyn Fn(&Context) -> bool,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Notices {
@@ -24,7 +27,7 @@ pub(super) struct Stderr<'a> {
     notices: Notices,
     progress: bool,
     preview_snippet: bool,
-    launch_worker: &'a LaunchWorker<'a>,
+    worker: &'a Worker<'a>,
     started: Cell<Option<Instant>>,
     shown: Cell<Option<Instant>>,
 }
@@ -34,13 +37,13 @@ impl<'a> Stderr<'a> {
         notices: Notices,
         progress: bool,
         preview_snippet: bool,
-        launch_worker: &'a LaunchWorker<'a>,
+        worker: &'a Worker<'a>,
     ) -> Self {
         Self {
             notices,
             progress,
             preview_snippet,
-            launch_worker,
+            worker,
             started: Cell::new(None),
             shown: Cell::new(None),
         }
@@ -49,7 +52,11 @@ impl<'a> Stderr<'a> {
 
 impl Observer for Stderr<'_> {
     fn search_needs_refresh(&self, ctx: &Context, agents: &BTreeSet<Agent>) {
-        (self.launch_worker)(ctx, agents);
+        (self.worker.refresh)(ctx, agents);
+    }
+
+    fn start_clearing(&self, ctx: &Context) -> bool {
+        (self.worker.clear)(ctx)
     }
 
     fn cold_search_match(&self, key: &SessionKey, snippet: Option<&str>) {
@@ -166,7 +173,11 @@ mod tests {
         for (show_snippet, expected) in
             [(true, format!("{label}\n  needle")), (false, label.into())]
         {
-            let observer = Stderr::new(Notices::None, true, show_snippet, &|_, _| {});
+            let worker = Worker {
+                refresh: &|_, _| {},
+                clear: &|_| false,
+            };
+            let observer = Stderr::new(Notices::None, true, show_snippet, &worker);
             assert_eq!(observer.preview(&key, Some("needle")), expected);
         }
     }

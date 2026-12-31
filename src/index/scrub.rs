@@ -5,8 +5,8 @@ use super::{
 };
 use crate::{
     Agent, Context, Diagnostic, Error, Exclusions, ForgetCheck, ForgetCheckReason, ForgetOptions,
-    ForgetStats, Observer, RefreshEvent, Result, Roots, SessionKey,
-    exclude::{Matches, MultiMatcher},
+    ForgetStats, Observer, RefreshEvent, RefreshMode, RefreshOptions, Result, Roots, SessionKey,
+    exclude::MultiMatcher,
     roots::{AgentRoots, ResolvedStores},
     sources::ConversationLinks,
 };
@@ -32,35 +32,80 @@ struct Record {
     exclusions: Exclusions,
 }
 
-fn recorded(directory: &Path, seq: i64) -> Result<Exclusions> {
+/// The text of the record, empty without one.
+fn stored_record(directory: &Path) -> Result<String> {
     let path = directory.join(RECORD);
     if !lock::check_file(&path)? {
-        return Ok(Exclusions::default());
+        return Ok(String::new());
     }
     match fs::read(&path) {
-        Ok(bytes) => Ok(serde_json::from_slice::<Record>(&bytes)
-            .ok()
-            .filter(|record| record.refresh_seq == seq)
-            .map(|record| record.exclusions)
-            .unwrap_or_default()),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(Exclusions::default()),
+        Ok(bytes) => Ok(String::from_utf8(bytes).unwrap_or_default()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(String::new()),
         Err(e) => Err(lock::io(&path, e)),
     }
+}
+
+fn entries_of(record: &str, seq: i64) -> Exclusions {
+    serde_json::from_str::<Record>(record)
+        .ok()
+        .filter(|record| record.refresh_seq == seq)
+        .map(|record| record.exclusions)
+        .unwrap_or_default()
+}
+
+fn recorded(directory: &Path, seq: i64) -> Result<Exclusions> {
+    Ok(entries_of(&stored_record(directory)?, seq))
+}
+
+/// The entries that only a drop took out of the record: no row matches them, but text of the dropped
+/// session can remain. They count only beside the record they were saved with, which every build
+/// rewrites or removes before it changes what the index holds.
+fn dropped(connection: &Connection, record: &str) -> Result<Exclusions> {
+    Ok(schema::pending_drops(connection)?
+        .filter(|drops| !record.is_empty() && drops.record == record)
+        .and_then(|drops| serde_json::from_str(&drops.exclusions).ok())
+        .unwrap_or_default())
+}
+
+/// What the record and the database say together. The connection needs a transaction, or a lock that
+/// keeps writers out. The record counts only if it fits what the transaction sees.
+struct Proof {
+    seq: i64,
+    known: Exclusions,
+    dropped: Exclusions,
+}
+
+fn proof(connection: &Connection, directory: &Path) -> Result<Proof> {
+    let seq = schema::refresh_seq(connection)?;
+    let record = stored_record(directory)?;
+    Ok(Proof {
+        seq,
+        known: entries_of(&record, seq),
+        dropped: dropped(connection, &record)?,
+    })
 }
 
 fn record(directory: &Path, exclusions: &Exclusions, refresh_seq: i64) -> Result<()> {
     if exclusions.is_empty() {
         return unrecord(directory);
     }
-    let path = directory.join(RECORD);
-    let mut file =
-        tempfile::NamedTempFile::new_in(directory).map_err(|e| lock::io(directory, e))?;
-    file.write_all(&serde_json::to_vec(&Record {
+    write_record(directory, &record_text(exclusions, refresh_seq)?)
+}
+
+fn record_text(exclusions: &Exclusions, refresh_seq: i64) -> Result<String> {
+    Ok(serde_json::to_string(&Record {
         refresh_seq,
         exclusions: exclusions.clone(),
     })?)
-    .and_then(|()| file.as_file().sync_all())
-    .map_err(|e| lock::io(&path, e))?;
+}
+
+fn write_record(directory: &Path, text: &str) -> Result<()> {
+    let path = directory.join(RECORD);
+    let mut file =
+        tempfile::NamedTempFile::new_in(directory).map_err(|e| lock::io(directory, e))?;
+    file.write_all(text.as_bytes())
+        .and_then(|()| file.as_file().sync_all())
+        .map_err(|e| lock::io(&path, e))?;
     file.persist(&path).map_err(|e| lock::io(&path, e.error))?;
     sync(directory)
 }
@@ -127,11 +172,19 @@ fn codex_twin(source: &str) -> Option<PathBuf> {
     Some(path.with_file_name(twin))
 }
 
-pub(super) fn path_present(path: &Path) -> bool {
+pub(super) fn may_exist(path: &Path) -> bool {
     !matches!(
         fs::symlink_metadata(path),
         Err(error) if error.kind() == ErrorKind::NotFound
     )
+}
+
+/// Whether the file or database that a session was read from is still where it was. In doubt it is not.
+pub(super) fn is_visible(cwd: &Path, source: &str) -> bool {
+    let file = source
+        .split_once("#session=")
+        .map_or(source, |(database, _)| database);
+    fs::symlink_metadata(cwd.join(file)).is_ok()
 }
 
 fn source_still_exists(row: &store::DroppedRow, cwd: &Path, seen: &BTreeSet<String>) -> bool {
@@ -144,12 +197,12 @@ fn source_still_exists(row: &store::DroppedRow, cwd: &Path, seen: &BTreeSet<Stri
     if row.key.agent == Agent::Antigravity && source.contains("#session=") {
         return true;
     }
-    if path_present(&cwd.join(source)) {
+    if may_exist(&cwd.join(source)) {
         return true;
     }
     row.key.agent == Agent::Codex
         && codex_twin(source).is_some_and(|twin| {
-            !seen.contains(&*twin.to_string_lossy()) && path_present(&cwd.join(&twin))
+            !seen.contains(&*twin.to_string_lossy()) && may_exist(&cwd.join(&twin))
         })
 }
 
@@ -189,26 +242,36 @@ fn retain_after_drop(
     Ok(remaining)
 }
 
-/// Keeps the record true while a writer adds sessions.
+/// Keeps the record and the pending drops true while a writer adds sessions.
 pub(super) struct Cleared {
     directory: PathBuf,
     known: Exclusions,
+    dropped: Exclusions,
     seq: i64,
+    unsaved: bool,
+    /// No record is on disk until the pending drops that lost an entry are saved.
+    withheld: bool,
 }
 
 impl Cleared {
     pub(super) fn open(ctx: &Context, connection: &Connection) -> Result<Self> {
         let directory = ctx.index_dir.clone();
-        let seq = schema::refresh_seq(connection)?;
-        let known = recorded(&directory, seq)?;
-        if known.is_empty() {
+        let Proof {
+            seq,
+            known,
+            dropped,
+        } = proof(connection, &directory)?;
+        if known.is_empty() && dropped.is_empty() {
             unrecord(&directory)?;
         }
         schema::guard_secure_writes(connection, !known.is_empty())?;
         Ok(Self {
             directory,
             known,
+            dropped,
             seq,
+            unsaved: true,
+            withheld: false,
         })
     }
 
@@ -217,12 +280,44 @@ impl Cleared {
         self.record()
     }
 
-    pub(super) fn tracks_drops(&self, ctx: &Context) -> bool {
-        !self.known.is_empty() || !ctx.exclusions.is_empty()
+    /// Saves the pending drops beside the current record. Expects that no transaction is open: until
+    /// this commits, they do not count, and commands with a list wait.
+    pub(super) fn save_drops(&mut self, connection: &Connection) -> Result<()> {
+        debug_assert!(connection.is_autocommit());
+        if !self.unsaved {
+            return Ok(());
+        }
+        if self.dropped.is_empty() {
+            schema::remove_pending_drops(connection)?;
+        } else {
+            let drops = schema::PendingDrops {
+                record: record_text(&self.known, self.seq)?,
+                exclusions: serde_json::to_string(&self.dropped)?,
+            };
+            schema::save_pending_drops(connection, self.seq, &drops)?;
+        }
+        if std::mem::take(&mut self.withheld) {
+            self.record()?;
+        }
+        self.unsaved = false;
+        Ok(())
     }
 
-    pub(super) fn known(&self) -> Exclusions {
-        self.known.clone()
+    pub(super) fn tracks_drops(&self, ctx: &Context) -> bool {
+        self.tracks_entries() || !ctx.exclusions.is_empty()
+    }
+
+    pub(super) const fn known(&self) -> &Exclusions {
+        &self.known
+    }
+
+    fn tracks_entries(&self) -> bool {
+        !(self.known.is_empty() && self.dropped.is_empty())
+    }
+
+    /// The entries that a session must not match when it is added.
+    pub(super) fn tracked(&self) -> Exclusions {
+        self.known.clone().union(self.dropped.clone())
     }
 
     pub(super) fn admit(
@@ -261,7 +356,7 @@ impl Cleared {
         matcher: &mut Option<MultiMatcher<'_>>,
         judged: Option<&Exclusions>,
     ) -> Result<()> {
-        let ids = antigravity_ids(&self.known)?;
+        let ids = antigravity_ids(&self.tracked())?;
         let open = judged.map_or_else(|| ids.clone(), |list| ids.without(list));
         self.take_out(matcher, &open)
     }
@@ -273,19 +368,19 @@ impl Cleared {
         matcher: &mut Option<MultiMatcher<'_>>,
         find: impl Fn(&MultiMatcher<'_>) -> Exclusions,
     ) -> Result<()> {
-        if self.known.is_empty() {
+        if !self.tracks_entries() {
             return Ok(());
         }
-        let matching = match matcher {
-            Some(matcher) => find(matcher),
-            None => find(&MultiMatcher::new(&self.known, matcher_roots, &ctx.cwd)),
-        };
+        let matching = matcher.as_ref().map_or_else(
+            || find(&MultiMatcher::new(&self.tracked(), matcher_roots, &ctx.cwd)),
+            &find,
+        );
         self.take_out(matcher, &matching)
     }
 
     /// Expects `storable` rows, which name nothing on the active list.
     pub(super) fn admit_links(&mut self, index: &IndexSession, rows: &[links::Row]) -> Result<()> {
-        let others = self.known.without(&index.context.exclusions);
+        let others = self.tracked().without(&index.context.exclusions);
         if rows.is_empty() || others.is_empty() {
             return Ok(());
         }
@@ -310,8 +405,11 @@ impl Cleared {
             return Ok(());
         }
         *matcher = None;
-        let updated = self.known.without(matching);
-        self.keep(&updated)
+        let dropped = self.dropped.without(matching);
+        self.withheld |= dropped != self.dropped;
+        self.dropped = dropped;
+        self.known = self.known.without(matching);
+        self.record()
     }
 
     pub(super) fn record_drops(
@@ -348,19 +446,21 @@ impl Cleared {
                 if let Some(matcher) = matcher {
                     *matcher = None;
                 }
-                self.keep(&remaining)?;
+                let taken = self.known.without(&remaining);
+                self.dropped = std::mem::take(&mut self.dropped).union(taken);
+                self.known = remaining;
+                self.record()?;
             }
         }
         Ok(())
     }
 
-    fn keep(&mut self, exclusions: &Exclusions) -> Result<()> {
-        self.known.clone_from(exclusions);
-        self.record()
-    }
-
-    fn record(&self) -> Result<()> {
-        record(&self.directory, &self.known, self.seq)
+    fn record(&mut self) -> Result<()> {
+        self.unsaved = true;
+        if self.withheld || !self.tracks_entries() {
+            return unrecord(&self.directory);
+        }
+        write_record(&self.directory, &record_text(&self.known, self.seq)?)
     }
 }
 
@@ -402,62 +502,166 @@ fn query_limit() -> Duration {
     hooks::number("SLIMETRAIL_TEST_QUERY_LIMIT_MS").map_or(QUERY_LIMIT, Duration::from_millis)
 }
 
+/// What a command does when only drops are left to clear.
+#[derive(Clone, Copy)]
+pub(super) enum Drops<'a> {
+    Clear,
+    /// Asks the observer to have another process clear them.
+    HandOver(&'a dyn Observer),
+}
+
+impl<'a> Drops<'a> {
+    /// A full refresh clears them itself.
+    pub(super) fn of(refresh: &RefreshOptions<'a>) -> Self {
+        match (refresh.mode, refresh.observer) {
+            (RefreshMode::Query, Some(observer)) => Self::HandOver(observer),
+            _ => Self::Clear,
+        }
+    }
+
+    /// Nobody asks again once the time for the clearing is over.
+    pub(super) fn within(self, limits: Limits) -> Self {
+        if limits.work.is_some_and(|left| left.is_zero()) {
+            Self::Clear
+        } else {
+            self
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Ensured {
+    /// The entries that matched something in the index.
+    pub(super) matching: Exclusions,
+    /// Another process clears what only drops left behind.
+    pub(super) in_background: bool,
+}
+
 pub(super) fn ensure(
     ctx: &Context,
     resolved: &ResolvedStores,
     directory: &Path,
     limits: Limits,
     observer: Option<&dyn Observer>,
-) -> Result<Matches> {
-    let mut cleared = Matches::default();
+    mut drops: Drops<'_>,
+) -> Result<Ensured> {
+    let mut ensured = Ensured::default();
     if ctx.exclusions.is_empty() {
-        return Ok(cleared);
+        return Ok(ensured);
     }
     sweep_scratch(ctx, resolved)?;
     let started = Instant::now();
     let lease = lock::Lease::shared(directory, limits.lock_wait()).map_err(busy)?;
-    let found = Clearing {
-        started,
-        waiting: started,
-        ..Clearing::new(ctx, directory, &lease, limits, observer)
+    let mut waiting = started;
+    loop {
+        let found = Clearing {
+            started,
+            waiting,
+            leaves_drops: matches!(drops, Drops::HandOver(_)),
+            ..Clearing::new(ctx, directory, &lease, limits, observer)
+        }
+        .run()?;
+        ensured.matching = ensured.matching.union(found.matching);
+        let (true, Drops::HandOver(observer)) = (found.left_drops, drops) else {
+            return Ok(ensured);
+        };
+        match hand_over(
+            ctx,
+            directory,
+            &lease,
+            limits.after(started.elapsed()),
+            observer,
+        )? {
+            HandedOver::Clearing => {
+                ensured.in_background = true;
+                return Ok(ensured);
+            }
+            HandedOver::Hidden => drops = drops.within(limits.after(started.elapsed())),
+            HandedOver::Declined => drops = Drops::Clear,
+        }
+        waiting = Instant::now();
     }
-    .run()?;
-    cleared.add_entries(&found.matching);
-    Ok(cleared)
 }
 
-/// Clears the index again for a session that holds `lease` and has no open connection.
+pub(super) enum HandedOver {
+    /// Another process clears, and only drops are left.
+    Clearing,
+    /// Another process clears, but somebody wrote meanwhile. The caller looks again what is left.
+    Hidden,
+    /// Nobody else clears.
+    Declined,
+}
+
+/// Asks for another process to clear what only drops left behind. Expects that the caller has no open
+/// connection, and gives the lease up for the call.
+pub(super) fn hand_over(
+    ctx: &Context,
+    directory: &Path,
+    lease: &lock::Lease,
+    limits: Limits,
+    observer: &dyn Observer,
+) -> Result<HandedOver> {
+    let started = Instant::now();
+    lease.release(directory)?;
+    let taken_on = observer.start_clearing(&for_worker(ctx, directory));
+    lease
+        .resume(directory, limits.after(started.elapsed()).lock_wait())
+        .map_err(busy)?;
+    Ok(if !taken_on {
+        HandedOver::Declined
+    } else if standing(&ctx.exclusions, directory)? == Standing::OnlyDrops {
+        HandedOver::Clearing
+    } else {
+        HandedOver::Hidden
+    })
+}
+
+fn for_worker(ctx: &Context, directory: &Path) -> Context {
+    let mut ctx = ctx.clone();
+    ctx.roots = ctx.reader_roots();
+    ctx.index_dir = directory.into();
+    ctx
+}
+
+/// Clears the index again for a session that holds `lease` and has no open connection. Returns whether
+/// it left drops for another process to clear.
 pub(super) fn again(
     ctx: &Context,
     lease: &lock::Lease,
     staging: &lock::Staging,
     limits: Limits,
     observer: Option<&dyn Observer>,
-) -> Result<()> {
-    Clearing {
+    drops: Drops<'_>,
+) -> Result<bool> {
+    let found = Clearing {
         purpose: Purpose::Drop {
             own_staging: &staging.path,
         },
+        leaves_drops: matches!(drops, Drops::HandOver(_)),
         ..Clearing::new(ctx, &ctx.index_dir, lease, limits, observer)
     }
-    .run()
-    .map(|_| ())
+    .run()?;
+    Ok(found.left_drops)
 }
 
+/// Returns whether another process clears what only drops left behind.
 pub(super) fn ensure_existing(
     ctx: &Context,
     resolved: &ResolvedStores,
     limits: Limits,
-) -> Result<()> {
+    drops: Drops<'_>,
+) -> Result<bool> {
     if ctx.exclusions.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     if !exists(&ctx.cwd.join(&ctx.index_dir))? {
-        return sweep_scratch(ctx, resolved);
+        sweep_scratch(ctx, resolved)?;
+        return Ok(false);
     }
     let directory = lock::validate(ctx, resolved)?;
-    ensure(ctx, resolved, &directory, limits, None)?;
-    lock::sweep_existing(&directory.join(STAGING))
+    let ensured = ensure(ctx, resolved, &directory, limits, None, drops)?;
+    lock::sweep_existing(&directory.join(STAGING))?;
+    Ok(ensured.in_background)
 }
 
 pub(crate) fn forget(
@@ -511,22 +715,59 @@ fn exists(path: &Path) -> Result<bool> {
     }
 }
 
-fn clean(exclusions: &Exclusions, directory: &Path) -> Result<bool> {
+/// What the files prove about a list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Standing {
+    Clear,
+    /// No row matches the list, and what is left to clear comes from drops alone.
+    OnlyDrops,
+    /// Everything else, also if in doubt.
+    Unclear,
+}
+
+pub(super) fn standing(exclusions: &Exclusions, directory: &Path) -> Result<Standing> {
     schema::preflight(directory)?;
     if !schema::others(directory)?.is_empty()
         || schema::outdated(&directory.join(schema::DATABASE))?
     {
-        return Ok(false);
+        return Ok(Standing::Unclear);
     }
     let Some(connection) = schema::existing(directory)? else {
-        return Ok(!schema::leftover(directory)? && recorded(directory, 0)?.covers(exclusions));
+        let clear = !schema::leftover(directory)? && recorded(directory, 0)?.covers(exclusions);
+        return Ok(if clear {
+            Standing::Clear
+        } else {
+            Standing::Unclear
+        });
     };
-    let seq = schema::refresh_seq(&connection)?;
-    if !recorded(directory, seq)?.covers(exclusions) {
-        return Ok(false);
-    }
+    connection.execute_batch("BEGIN")?;
+    let Proof { known, dropped, .. } = proof(&connection, directory)?;
+    let standing = if known.covers(exclusions) {
+        Standing::Clear
+    } else if known.union(dropped).covers(exclusions) && schema::is_secure_written(&connection)? {
+        Standing::OnlyDrops
+    } else {
+        return Ok(Standing::Unclear);
+    };
     let guards = guards(&connection, exclusions)?;
-    Ok(listed(&connection, exclusions, &guards)?.is_empty())
+    Ok(if listed(&connection, exclusions, &guards)?.is_empty() {
+        standing
+    } else {
+        Standing::Unclear
+    })
+}
+
+/// Like [`standing`], but cheap while no drops are pending.
+pub(super) fn only_drops(exclusions: &Exclusions, directory: &Path) -> Result<bool> {
+    let Some(connection) = schema::existing(directory)? else {
+        return Ok(false);
+    };
+    connection.execute_batch("BEGIN")?;
+    let Proof { known, dropped, .. } = proof(&connection, directory)?;
+    drop(connection);
+    Ok(!dropped.is_empty()
+        && !known.covers(exclusions)
+        && standing(exclusions, directory)? == Standing::OnlyDrops)
 }
 
 fn busy(error: Error) -> Error {
@@ -566,6 +807,7 @@ struct Found {
     sessions: BTreeSet<SessionKey>,
     matching: Exclusions,
     indexes_removed: u64,
+    left_drops: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -584,6 +826,8 @@ struct Clearing<'a> {
     observer: Option<&'a dyn Observer>,
     limits: Limits,
     purpose: Purpose<'a>,
+    /// Stops where only drops are left to clear, which another process can do.
+    leaves_drops: bool,
     started: Instant,
     waiting: Instant,
     /// Kept from the end of the merge to the last step, so that no other process deletes rows there.
@@ -616,6 +860,7 @@ impl<'a> Clearing<'a> {
             observer,
             limits,
             purpose: Purpose::List,
+            leaves_drops: false,
             started: now,
             waiting: now,
             writer: None,
@@ -642,8 +887,15 @@ impl<'a> Clearing<'a> {
 
     fn clear(&mut self) -> Result<()> {
         loop {
-            if self.purpose != Purpose::Forget && clean(&self.ctx.exclusions, self.directory)? {
-                return Ok(());
+            if self.purpose != Purpose::Forget {
+                match standing(&self.ctx.exclusions, self.directory)? {
+                    Standing::Clear => return Ok(()),
+                    Standing::OnlyDrops if self.leaves_drops => {
+                        self.found.left_drops = true;
+                        return Ok(());
+                    }
+                    Standing::OnlyDrops | Standing::Unclear => {}
+                }
             }
             let step = self.alone()?;
             if self.size >= large()
@@ -719,9 +971,7 @@ impl<'a> Clearing<'a> {
         if self.limits.work.is_none() {
             return Ok(());
         }
-        let mut ctx = self.ctx.clone();
-        ctx.roots = ctx.reader_roots();
-        ctx.index_dir = self.directory.into();
+        let ctx = for_worker(self.ctx, self.directory);
         self.writer = None;
         self.lease.release(self.directory)?;
         observer.search_needs_refresh(&ctx, &BTreeSet::new());
@@ -748,7 +998,7 @@ impl<'a> Clearing<'a> {
             Purpose::List | Purpose::Forget => None,
         };
         lock::clear(&staging, own_staging)?;
-        search_refresh::restrict(directory, &ctx.exclusions)?;
+        search_refresh::restrict(directory, &ctx.exclusions).map_err(busy)?;
         self.found.indexes_removed += remove_other_indexes(directory)?;
         let Some(mut connection) = schema::editable(directory)? else {
             self.found.indexes_removed += u64::from(schema::leftover(directory)?);
@@ -757,8 +1007,11 @@ impl<'a> Clearing<'a> {
             record(directory, &ctx.exclusions, 0)?;
             return Ok(Step::Done);
         };
-        let seq = schema::refresh_seq(&connection)?;
-        let mut known = recorded(directory, seq)?;
+        let Proof {
+            seq,
+            mut known,
+            mut dropped,
+        } = proof(&connection, directory)?;
         schema::guard_secure_writes(&connection, !known.is_empty())?;
         let guards = guards(&connection, &ctx.exclusions)?;
         let listed = listed(&connection, &ctx.exclusions, &guards)?;
@@ -778,6 +1031,7 @@ impl<'a> Clearing<'a> {
         remove_listed(&mut connection, &ctx.exclusions, &known, &guards, &listed)?;
         if !listed.is_empty() {
             self.withdrawn = Some((seq, std::mem::take(&mut known)));
+            dropped = Exclusions::default();
         }
         self.found.matching =
             std::mem::take(&mut self.found.matching).union(listed.matching.clone());
@@ -788,8 +1042,9 @@ impl<'a> Clearing<'a> {
             return Ok(Step::Merge);
         }
         let copy = self.purpose == Purpose::Forget || !schema::is_secure_written(&connection)?;
-        let only_dropped =
-            matches!(self.purpose, Purpose::Drop { .. }) && self.found.sessions.is_empty();
+        let known = known.union(dropped);
+        let only_dropped = self.found.sessions.is_empty()
+            && (matches!(self.purpose, Purpose::Drop { .. }) || known.covers(&ctx.exclusions));
         if (copy || !only_dropped)
             && self.checked.as_ref() != Some(&postings::structure(&connection)?)
         {
@@ -805,6 +1060,10 @@ impl<'a> Clearing<'a> {
         sync(directory)?;
         hooks::reached("cleaned");
         record(directory, &known.union(ctx.exclusions.clone()), seq)?;
+        // The new record already ends the pending drops. The next refresh empties a table left here.
+        let _ = schema::editable(directory)
+            .and_then(|left| left.map_or(Ok(()), |left| schema::remove_pending_drops(&left)));
+        search_refresh::reset_workers(directory);
         Ok(Step::Done)
     }
 
@@ -822,24 +1081,46 @@ impl<'a> Clearing<'a> {
         })
     }
 
+    /// Another process can prove meanwhile that only drops are left. A refresh does so a moment after
+    /// it took them out of the record.
+    fn may_leave(&self) -> Result<bool> {
+        Ok(self.leaves_drops && only_drops(&self.ctx.exclusions, self.directory)?)
+    }
+
     /// Waits without the lease, so that a third process can still use the index alone for a moment.
+    /// Without a writer afterwards, the caller looks again what is left to do.
     fn lock_writer(&mut self) -> Result<()> {
         if self.writer.is_some() {
             return Ok(());
         }
         self.lease.release(self.directory)?;
+        let started = Instant::now();
         let wait = self.time_left().unwrap_or(self.limits.wait);
-        let (observer, done) = (self.observer, &mut self.done);
-        let writer = lock::writer(self.directory, wait, || {
-            if let Some(observer) = observer
-                && done.insert(Once::ReportWaiting)
-            {
-                observer.observe(RefreshEvent::Waiting);
+        let writer = loop {
+            let left = wait.saturating_sub(started.elapsed());
+            let turn = if self.leaves_drops { RETRY } else { left };
+            let (observer, done) = (self.observer, &mut self.done);
+            let writer = lock::writer(self.directory, left.min(turn), || {
+                if let Some(observer) = observer
+                    && done.insert(Once::ReportWaiting)
+                {
+                    observer.observe(RefreshEvent::Waiting);
+                }
+            })?;
+            if writer.is_some() || left <= turn {
+                break writer;
             }
-        });
+            if self.lease.resume(self.directory, Duration::ZERO).is_ok() {
+                if standing(&self.ctx.exclusions, self.directory)? != Standing::Unclear {
+                    self.waiting = Instant::now();
+                    return Ok(());
+                }
+                self.lease.release(self.directory)?;
+            }
+        };
         self.waiting = Instant::now();
         let resumed = self.resume();
-        self.writer = Some(writer?.ok_or_else(|| self.gave_up())?);
+        self.writer = Some(writer.ok_or_else(|| self.gave_up())?);
         resumed
     }
 
@@ -848,6 +1129,10 @@ impl<'a> Clearing<'a> {
     fn merge(&mut self) -> Result<()> {
         loop {
             self.lock_writer()?;
+            if self.writer.is_none() || self.may_leave()? {
+                self.writer = None;
+                return Ok(());
+            }
             let quiet = {
                 let Some(connection) = schema::editable(self.directory)? else {
                     return Ok(());
@@ -1484,8 +1769,8 @@ fn staging_state(staging: &Path) -> Option<ForgetCheckReason> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{RefreshOptions, testing::context};
-    use std::cell::RefCell;
+    use crate::{Admission, BuildPolicy, RefreshOptions, testing::context};
+    use std::cell::{Cell, RefCell};
 
     const WAIT: Duration = Duration::from_millis(500);
 
@@ -1626,26 +1911,601 @@ mod tests {
         assert!(!free(&ctx.index_dir, lock::LIFECYCLE, Duration::ZERO));
     }
 
+    /// Runs `clears` when it is asked for a clearing, and `waits` when a refresh waits for the writer.
+    struct Prompted<'a> {
+        clears: &'a dyn Fn() -> bool,
+        waits: &'a dyn Fn(),
+    }
+
+    impl Observer for Prompted<'_> {
+        fn observe(&self, event: RefreshEvent) {
+            if event == RefreshEvent::Waiting {
+                (self.waits)();
+            }
+        }
+        fn start_clearing(&self, ctx: &Context) -> bool {
+            assert!(free(&ctx.index_dir, lock::LIFECYCLE, Duration::ZERO));
+            (self.clears)()
+        }
+    }
+
+    /// At `event`, another process proves that only drops are left.
+    struct Proven<'a> {
+        ctx: &'a Context,
+        event: RefreshEvent,
+    }
+
+    impl Observer for Proven<'_> {
+        fn observe(&self, event: RefreshEvent) {
+            if event == self.event {
+                leave_drops(self.ctx);
+            }
+        }
+        fn start_clearing(&self, _: &Context) -> bool {
+            true
+        }
+    }
+
+    fn options(observer: &dyn Observer) -> RefreshOptions<'_> {
+        RefreshOptions {
+            observer: Some(observer),
+            ..RefreshOptions::QUERY
+        }
+    }
+
+    fn leave_drops(ctx: &Context) {
+        let connection = schema::editable(&ctx.index_dir).unwrap().unwrap();
+        let seq = schema::refresh_seq(&connection).unwrap();
+        let record = record_text(&Exclusions::default(), seq).unwrap();
+        write_record(&ctx.index_dir, &record).unwrap();
+        let drops = schema::PendingDrops {
+            record,
+            exclusions: serde_json::to_string(&ctx.exclusions).unwrap(),
+        };
+        schema::save_pending_drops(&connection, seq, &drops).unwrap();
+    }
+
     #[test]
-    fn a_process_that_waits_to_merge_leaves_the_index_to_others() {
+    fn a_session_opened_while_another_process_clears_only_drops_is_clearing() {
         let home = tempfile::tempdir().unwrap();
         let ctx = indexed(home.path());
+        leave_drops(&ctx);
+        let observer = Prompted {
+            clears: &|| true,
+            waits: &|| (),
+        };
+        let index = IndexSession::open_for(&ctx, &options(&observer)).unwrap();
+        assert!(index.clearing);
+        assert_eq!(
+            standing(&ctx.exclusions, &ctx.index_dir).unwrap(),
+            Standing::OnlyDrops
+        );
+    }
+
+    /// What happens while a query asks for another process, and what that answers.
+    type During<'a> = (&'a str, &'a dyn Fn(&Context) -> bool);
+
+    #[test]
+    fn a_session_is_clearing_only_if_the_proof_outlasts_the_hand_over() {
+        let clear = |ctx: &Context| crate::refresh(ctx, &BTreeSet::new(), &RefreshOptions::FULL);
+        let cases: [During<'_>; 3] = [
+            ("declined", &|_| false),
+            ("proof lost", &|ctx| unrecord(&ctx.index_dir).is_ok()),
+            ("finished meanwhile", &|ctx| clear(ctx).is_ok()),
+        ];
+        for (name, during) in cases {
+            let home = tempfile::tempdir().unwrap();
+            let ctx = indexed(home.path());
+            leave_drops(&ctx);
+            let observer = Prompted {
+                clears: &|| during(&ctx),
+                waits: &|| (),
+            };
+            let index = IndexSession::open_for(&ctx, &options(&observer)).unwrap();
+            assert!(!index.clearing, "{name}");
+            let standing = standing(&ctx.exclusions, &ctx.index_dir).unwrap();
+            assert_eq!(standing, Standing::Clear, "{name}");
+            let connection = schema::existing(&ctx.index_dir).unwrap().unwrap();
+            let pending = schema::pending_drops(&connection).unwrap();
+            assert!(pending.is_none(), "{name}");
+        }
+    }
+
+    /// Somebody who writes during the first hand-over hides the proof until the query clears itself.
+    struct Hidden<'a> {
+        ctx: &'a Context,
+        asked: Cell<u32>,
+        writer: RefCell<Option<File>>,
+    }
+
+    impl Observer for Hidden<'_> {
+        fn observe(&self, event: RefreshEvent) {
+            if matches!(event, RefreshEvent::Clearing | RefreshEvent::Waiting) {
+                leave_drops(self.ctx);
+            }
+        }
+        fn start_clearing(&self, _: &Context) -> bool {
+            self.writer.take();
+            self.asked.set(self.asked.get() + 1);
+            if self.asked.get() == 1 {
+                leave_deleted_row(self.ctx);
+                unrecord(&self.ctx.index_dir).unwrap();
+            }
+            true
+        }
+    }
+
+    #[test]
+    fn a_proof_hidden_during_the_hand_over_is_found_again() {
+        for case in ["opening", "publishing", "waiting"] {
+            let home = tempfile::tempdir().unwrap();
+            let ctx = indexed(home.path());
+            drop(IndexSession::open(&ctx).unwrap());
+            let observer = Hidden {
+                ctx: &ctx,
+                asked: Cell::new(0),
+                writer: RefCell::new(None),
+            };
+            let options = options(&observer);
+            if case == "opening" {
+                leave_drops(&ctx);
+            }
+            let mut index = IndexSession::open_for(&ctx, &options).unwrap();
+            match case {
+                "publishing" => leave_drops(&ctx),
+                "waiting" => {
+                    let path = ctx.index_dir.join(lock::WRITER);
+                    observer
+                        .writer
+                        .replace(lock::exclusive(&path, WAIT).unwrap());
+                }
+                _ => {}
+            }
+            let agents = BTreeSet::from([Agent::Claude]);
+            index.refresh_gated(&agents, &options).unwrap();
+            assert!(index.clearing, "{case}");
+            assert_eq!(observer.asked.get(), 2, "{case}");
+        }
+    }
+
+    /// Hides the proof in every hand-over and brings it back when the query clears.
+    struct Hiding<'a> {
+        ctx: &'a Context,
+        asked: Cell<u32>,
+    }
+
+    impl Observer for Hiding<'_> {
+        fn observe(&self, event: RefreshEvent) {
+            if matches!(event, RefreshEvent::Clearing | RefreshEvent::Waiting) {
+                leave_drops(self.ctx);
+            }
+        }
+        fn start_clearing(&self, _: &Context) -> bool {
+            self.asked.set(self.asked.get() + 1);
+            assert!(self.asked.get() < 500, "asks without an end");
+            // FTS5 merges by itself once it has enough deleted rows, and then nothing is left to clear.
+            let connection = schema::editable(&self.ctx.index_dir).unwrap().unwrap();
+            if !merge_left(&connection).unwrap() {
+                leave_deleted_row(self.ctx);
+            }
+            unrecord(&self.ctx.index_dir).unwrap();
+            true
+        }
+    }
+
+    #[test]
+    fn a_query_stops_asking_once_its_time_is_over() {
+        let home = tempfile::tempdir().unwrap();
+        let ctx = indexed(home.path());
+        leave_drops(&ctx);
+        let observer = Hiding {
+            ctx: &ctx,
+            asked: Cell::new(0),
+        };
+        let resolved = ResolvedStores::resolve(&ctx).unwrap();
+        let limits = Limits {
+            work: Some(WAIT),
+            ..Limits::waiting(WAIT)
+        };
+        let drops = Drops::HandOver(&observer);
+        let done = ensure(
+            &ctx,
+            &resolved,
+            &ctx.index_dir,
+            limits,
+            Some(&observer),
+            drops,
+        );
+        assert!(matches!(done, Err(Error::ExclusionsUnfinished)));
+        assert!(observer.asked.get() > 0);
+    }
+
+    #[test]
+    fn a_busy_index_that_nobody_clears_makes_the_query_wait_for_the_writer() {
+        let cases: [During<'_>; 2] = [
+            ("declined", &|_| false),
+            ("proof lost", &|ctx| unrecord(&ctx.index_dir).is_ok()),
+        ];
+        for (name, during) in cases {
+            let home = tempfile::tempdir().unwrap();
+            let ctx = indexed(home.path());
+            let writer = std::cell::RefCell::new(None);
+            let observer = Prompted {
+                clears: &|| {
+                    let held: Option<File> = writer.take();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(2 * RETRY);
+                        drop(held);
+                    });
+                    during(&ctx)
+                },
+                waits: &|| leave_drops(&ctx),
+            };
+            let options = options(&observer);
+            let mut index = IndexSession::open_for(&ctx, &options).unwrap();
+            writer.replace(lock::exclusive(&ctx.index_dir.join(lock::WRITER), WAIT).unwrap());
+            let refreshed = index
+                .refresh_gated(&BTreeSet::from([Agent::Claude]), &options)
+                .unwrap();
+            assert!(!index.clearing, "{name}");
+            assert_eq!(refreshed.rows, crate::index::Rows::Indexed, "{name}");
+            let standing = standing(&ctx.exclusions, &ctx.index_dir).unwrap();
+            assert_eq!(standing, Standing::Clear, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_query_whose_wait_is_over_answers_beside_drops_only_if_somebody_clears_them() {
+        for taken_on in [true, false] {
+            let home = tempfile::tempdir().unwrap();
+            let ctx = indexed(home.path());
+            let observer = Prompted {
+                clears: &|| taken_on,
+                waits: &|| (),
+            };
+            let options = RefreshOptions {
+                wait: Duration::ZERO,
+                ..options(&observer)
+            };
+            let mut index = IndexSession::open_for(&ctx, &options).unwrap();
+            leave_drops(&ctx);
+            let _writer = lock::exclusive(&ctx.index_dir.join(lock::WRITER), WAIT).unwrap();
+            let agents = BTreeSet::from([Agent::Claude]);
+            let refreshed = index.refresh_gated(&agents, &options).unwrap();
+            assert_eq!(index.clearing, taken_on);
+            let busy = refreshed.status.diagnostics;
+            assert_eq!(
+                busy.iter().any(|d| d.code == "refresh_in_progress"),
+                !taken_on
+            );
+        }
+    }
+
+    #[test]
+    fn a_full_refresh_waits_for_a_writer_beside_drops() {
+        let home = tempfile::tempdir().unwrap();
+        let ctx = indexed(home.path());
+        let mut index = IndexSession::open(&ctx).unwrap();
+        let writer = lock::exclusive(&ctx.index_dir.join(lock::WRITER), WAIT).unwrap();
+        let observer = Prompted {
+            clears: &|| panic!("nobody else is asked"),
+            waits: &|| leave_drops(&ctx),
+        };
+        let options = RefreshOptions {
+            observer: Some(&observer),
+            ..RefreshOptions::FULL
+        };
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                std::thread::sleep(Duration::from_millis(800));
+                drop(writer);
+            });
+            index
+                .refresh(&BTreeSet::from([Agent::Claude]), &options)
+                .unwrap();
+        });
+        assert_eq!(
+            standing(&ctx.exclusions, &ctx.index_dir).unwrap(),
+            Standing::Clear
+        );
+    }
+
+    #[test]
+    fn a_query_beside_a_clearing_never_asks_for_a_build() {
+        let home = tempfile::tempdir().unwrap();
+        let ctx = indexed(home.path());
+        leave_drops(&ctx);
+        let project = home.path().join(".claude/projects/app");
+        fs::create_dir_all(&project).unwrap();
+        let line = r#"{"type":"user","sessionId":"new","uuid":"u1","cwd":"/app","timestamp":"2026-08-10T10:00:00Z","message":{"role":"user","content":"words"}}"#;
+        fs::write(project.join("new.jsonl"), format!("{line}\n")).unwrap();
+        let observer = Prompted {
+            clears: &|| true,
+            waits: &|| (),
+        };
+        let options = RefreshOptions {
+            build: BuildPolicy::Limit {
+                max_ms: 0,
+                admission: Admission::AllOrNothing,
+            },
+            ..options(&observer)
+        };
+        let mut index = IndexSession::open_for(&ctx, &options).unwrap();
+        let agents = BTreeSet::from([Agent::Claude]);
+        let refreshed = index.refresh_gated(&agents, &options).unwrap();
+        assert_eq!(refreshed.status.diagnostics[0].code, "index_required");
+        let rows = crate::index::Rows::Live { over_limit: agents };
+        assert_eq!(refreshed.rows, rows);
+    }
+
+    #[test]
+    fn a_query_that_clears_stops_once_only_drops_are_left() {
+        // The query is told at the first of these whether it waits for a writer or merges.
+        for (event, busy) in [
+            (RefreshEvent::Waiting, true),
+            (RefreshEvent::Clearing, false),
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let ctx = indexed(home.path());
+            leave_deleted_row(&ctx);
+            let _writer = busy.then(|| {
+                lock::exclusive(&ctx.index_dir.join(lock::WRITER), WAIT)
+                    .unwrap()
+                    .unwrap()
+            });
+            let observer = Proven { ctx: &ctx, event };
+            let started = Instant::now();
+            let index = IndexSession::open_for(&ctx, &options(&observer)).unwrap();
+            assert!(started.elapsed() < Duration::from_secs(5), "{event:?}");
+            assert!(index.clearing, "{event:?}");
+            let connection = schema::existing(&ctx.index_dir).unwrap().unwrap();
+            assert!(merge_left(&connection).unwrap(), "{event:?}");
+        }
+    }
+
+    #[test]
+    fn a_query_that_waits_to_clear_goes_on_once_the_index_is_clear() {
+        let home = tempfile::tempdir().unwrap();
+        let ctx = indexed(home.path());
+        leave_deleted_row(&ctx);
+        let _writer = lock::exclusive(&ctx.index_dir.join(lock::WRITER), WAIT).unwrap();
+        let observer = Prompted {
+            clears: &|| panic!("nothing is left to clear"),
+            waits: &|| record(&ctx.index_dir, &ctx.exclusions, seq(&ctx)).unwrap(),
+        };
+        let started = Instant::now();
+        let index = IndexSession::open_for(&ctx, &options(&observer)).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(!index.clearing);
+    }
+
+    fn seq(ctx: &Context) -> i64 {
+        schema::refresh_seq(&schema::existing(&ctx.index_dir).unwrap().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_query_stops_waiting_for_a_writer_once_only_drops_are_left() {
+        let home = tempfile::tempdir().unwrap();
+        let ctx = indexed(home.path());
+        let observer = Prompted {
+            clears: &|| true,
+            waits: &|| leave_drops(&ctx),
+        };
+        let options = options(&observer);
+        let mut index = IndexSession::open_for(&ctx, &options).unwrap();
+        assert!(!index.clearing);
+        let _writer = lock::exclusive(&ctx.index_dir.join(lock::WRITER), WAIT).unwrap();
+        let started = Instant::now();
+        let refreshed = index
+            .refresh_gated(&BTreeSet::from([Agent::Claude]), &options)
+            .unwrap();
+        assert!(started.elapsed() < options.wait);
+        assert!(index.clearing);
+        assert!(matches!(refreshed.rows, crate::index::Rows::Live { .. }));
+    }
+
+    #[test]
+    fn a_session_opened_for_a_full_refresh_clears_drops_itself() {
+        let home = tempfile::tempdir().unwrap();
+        let ctx = indexed(home.path());
+        leave_drops(&ctx);
+        let observer = Prompted {
+            clears: &|| panic!("nobody else is asked"),
+            waits: &|| (),
+        };
+        let options = RefreshOptions {
+            observer: Some(&observer),
+            ..RefreshOptions::FULL
+        };
+        IndexSession::open_for(&ctx, &options).unwrap();
+        let standing = standing(&ctx.exclusions, &ctx.index_dir).unwrap();
+        assert_eq!(standing, Standing::Clear);
+    }
+
+    #[test]
+    fn a_public_refresh_clears_drops_itself() {
+        let home = tempfile::tempdir().unwrap();
+        let ctx = indexed(home.path());
+        leave_drops(&ctx);
+        let observer = Prompted {
+            clears: &|| panic!("nobody else is asked"),
+            waits: &|| (),
+        };
+        let agents = BTreeSet::from([Agent::Claude]);
+        crate::refresh(&ctx, &agents, &options(&observer)).unwrap();
+        assert_eq!(
+            standing(&ctx.exclusions, &ctx.index_dir).unwrap(),
+            Standing::Clear
+        );
+    }
+
+    #[test]
+    fn a_row_counts_as_present_only_if_its_file_can_be_seen() {
+        let home = tempfile::tempdir().unwrap();
+        fs::write(home.path().join("file"), "").unwrap();
+        let cases = [
+            ("file", true),
+            ("file#session=one", true),
+            ("gone", false),
+            ("gone#session=one", false),
+            ("file/below", false),
+        ];
+        let found = cases.map(|(source, _)| (source, is_visible(home.path(), source)));
+        assert_eq!(found, cases);
+    }
+
+    type Change = fn(&Connection, &Path, i64);
+
+    #[test]
+    fn only_a_complete_proof_of_drops_lets_a_command_answer() {
+        const NOTHING: Change = |_, _, _| {};
+        let cases: [(&str, Change, &str, Standing); 10] = [
+            ("proof", NOTHING, "claude:listed", Standing::OnlyDrops),
+            ("new entry", NOTHING, "claude:new", Standing::Unclear),
+            (
+                "record gone",
+                |_, directory, _| unrecord(directory).unwrap(),
+                "claude:listed",
+                Standing::Unclear,
+            ),
+            (
+                "another record",
+                |_, directory, seq| record(directory, &exclusions("claude:other"), seq).unwrap(),
+                "claude:listed",
+                Standing::Unclear,
+            ),
+            (
+                "refresh by a build that knows no drops",
+                |connection, directory, seq| {
+                    connection
+                        .execute("UPDATE settings SET refresh_seq=refresh_seq+1", [])
+                        .unwrap();
+                    schema::mark_secure_written(connection, seq + 1).unwrap();
+                    record(directory, &Exclusions::default(), seq + 1).unwrap();
+                },
+                "claude:listed",
+                Standing::Unclear,
+            ),
+            (
+                "write by a build that keeps no record",
+                |connection, _, seq| {
+                    connection
+                        .execute("UPDATE settings SET refresh_seq=refresh_seq+1", [])
+                        .unwrap();
+                    schema::mark_secure_written(connection, seq + 1).unwrap();
+                },
+                "claude:listed",
+                Standing::Unclear,
+            ),
+            (
+                "index of a build that knows no drops",
+                |connection, _, _| {
+                    connection.execute("DROP TABLE pending_drops", []).unwrap();
+                },
+                "claude:listed",
+                Standing::Unclear,
+            ),
+            (
+                "row for an entry that was dropped, kept under this list",
+                |connection, _, _| {
+                    connection
+                        .execute_batch(
+                            "PRAGMA foreign_keys=OFF;
+                            INSERT INTO sources SELECT (SELECT namespace FROM meta LIMIT 1),'claude','f.jsonl','listed','[]','','','fresh',0,'[]',1,NULL;
+                            INSERT INTO sessions SELECT (SELECT namespace FROM meta LIMIT 1),'claude','listed','f.jsonl','{}';",
+                        )
+                        .unwrap();
+                    let list = crate::index::policy_hash(&exclusions("claude:listed")).unwrap();
+                    connection
+                        .execute("UPDATE sources SET policy=?1", [list])
+                        .unwrap();
+                },
+                "claude:listed",
+                Standing::Unclear,
+            ),
+            (
+                "write without secure_delete",
+                |connection, _, _| {
+                    connection.execute("DELETE FROM secure_writes", []).unwrap();
+                },
+                "claude:listed",
+                Standing::Unclear,
+            ),
+            (
+                "cleared since",
+                |_, directory, seq| record(directory, &exclusions("claude:listed"), seq).unwrap(),
+                "claude:listed",
+                Standing::Clear,
+            ),
+        ];
+        let outcomes = cases.map(|(name, change, id, _)| {
+            let dir = tempfile::tempdir().unwrap();
+            let ctx = indexed(dir.path());
+            leave_drops(&ctx);
+            let connection = schema::editable(&ctx.index_dir).unwrap().unwrap();
+            let seq = schema::refresh_seq(&connection).unwrap();
+            change(&connection, &ctx.index_dir, seq);
+            (name, standing(&exclusions(id), &ctx.index_dir).unwrap())
+        });
+        assert_eq!(
+            outcomes,
+            cases.map(|(name, _, _, expected)| (name, expected))
+        );
+    }
+
+    #[test]
+    fn a_process_that_waits_to_merge_leaves_the_index_to_others() {
+        for leaves_drops in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            let ctx = indexed(home.path());
+            let writer = lock::exclusive(&ctx.index_dir.join(lock::WRITER), WAIT).unwrap();
+            let (sender, events) = std::sync::mpsc::channel();
+            std::thread::scope(|scope| {
+                let (ctx, limits) = (&ctx, Limits::waiting(lock::WAIT));
+                let waits = scope.spawn(move || {
+                    let observer = Events(sender);
+                    let lease = lock::Lease::shared(&ctx.index_dir, WAIT).unwrap();
+                    Clearing {
+                        leaves_drops,
+                        ..Clearing::new(ctx, &ctx.index_dir, &lease, limits, Some(&observer))
+                    }
+                    .run()
+                    .map(|_| ())
+                });
+                assert!(matches!(events.recv().unwrap(), RefreshEvent::Clearing));
+                assert!(matches!(events.recv().unwrap(), RefreshEvent::Waiting));
+                std::thread::sleep(2 * RETRY);
+                assert!(
+                    free(&ctx.index_dir, lock::LIFECYCLE, 4 * WAIT),
+                    "{leaves_drops}"
+                );
+                drop(writer);
+                waits.join().unwrap().unwrap();
+            });
+        }
+    }
+
+    #[test]
+    fn a_refresh_that_waits_for_a_writer_leaves_the_index_to_others() {
+        let home = tempfile::tempdir().unwrap();
+        let ctx = indexed(home.path());
+        drop(IndexSession::open(&ctx).unwrap());
         let writer = lock::exclusive(&ctx.index_dir.join(lock::WRITER), WAIT).unwrap();
         let (sender, events) = std::sync::mpsc::channel();
         std::thread::scope(|scope| {
-            let (ctx, limits) = (&ctx, Limits::waiting(lock::WAIT));
+            let ctx = &ctx;
             let waits = scope.spawn(move || {
                 let observer = Events(sender);
-                let lease = lock::Lease::shared(&ctx.index_dir, WAIT).unwrap();
-                Clearing::new(ctx, &ctx.index_dir, &lease, limits, Some(&observer))
-                    .run()
-                    .map(|_| ())
+                let options = options(&observer);
+                let mut index = IndexSession::open_for(ctx, &options).unwrap();
+                let agents = BTreeSet::from([Agent::Claude]);
+                index.refresh_gated(&agents, &options).unwrap().rows
             });
-            assert!(matches!(events.recv().unwrap(), RefreshEvent::Clearing));
             assert!(matches!(events.recv().unwrap(), RefreshEvent::Waiting));
-            assert!(free(&ctx.index_dir, lock::LIFECYCLE, Duration::ZERO));
+            std::thread::sleep(2 * RETRY);
+            assert!(free(&ctx.index_dir, lock::LIFECYCLE, 4 * WAIT));
             drop(writer);
-            waits.join().unwrap().unwrap();
+            assert_eq!(waits.join().unwrap(), crate::index::Rows::Indexed);
         });
     }
 
@@ -1702,7 +2562,7 @@ mod tests {
         let ctx = indexed(home.path());
         let _busy = lock::Lease::shared(&ctx.index_dir, WAIT).unwrap();
         let lease = lock::Lease::shared(&ctx.index_dir, WAIT).unwrap();
-        let limits = Limits::waiting(HAND_BACK + WAIT);
+        let limits = Limits::waiting(HAND_BACK + 4 * WAIT);
         let mut clearing = Clearing::new(&ctx, &ctx.index_dir, &lease, limits, None);
         clearing.lock_writer().unwrap();
         clearing.waiting = Instant::now().checked_sub(HAND_BACK).unwrap();
@@ -1776,7 +2636,7 @@ mod tests {
             work: Some(WAIT),
         };
         let started = Instant::now();
-        let done = ensure(&ctx, &resolved, &ctx.index_dir, limits, None);
+        let done = ensure(&ctx, &resolved, &ctx.index_dir, limits, None, Drops::Clear);
         assert!(matches!(done, Err(Error::ExclusionsBusy)));
         assert!(started.elapsed() < limits.wait / 2);
     }
@@ -1792,6 +2652,9 @@ mod tests {
         clearing.check_postings().unwrap();
         assert_eq!(clearing.checked, None);
         clearing.run().unwrap();
-        assert!(clean(&ctx.exclusions, &ctx.index_dir).unwrap());
+        assert_eq!(
+            standing(&ctx.exclusions, &ctx.index_dir).unwrap(),
+            Standing::Clear
+        );
     }
 }

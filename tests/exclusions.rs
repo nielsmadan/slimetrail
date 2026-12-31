@@ -3356,7 +3356,6 @@ fn path_entry_drop_with_busy_wal_stays_uncleared_until_recovered_then_cleans_in_
     )
     .unwrap_err();
     assert!(matches!(error, Error::ExclusionsBusy), "{error}");
-    assert!(!ctx.index_dir.join("exclusions.json").exists());
     assert_eq!(
         forget_check(&listing, Duration::from_millis(50))
             .unwrap()
@@ -3422,7 +3421,10 @@ fn path_entry_drop_fails_when_fts_docsize_holds_an_orphaned_row() {
     )
     .unwrap_err();
     assert!(matches!(error, Error::ExclusionsRemain), "{error}");
-    assert!(!ctx.index_dir.join("exclusions.json").exists());
+    assert_eq!(
+        forget_check(&listing, WAIT).unwrap().data,
+        Some(ForgetCheck::not_checked(ForgetCheckReason::NotCleared))
+    );
 }
 
 #[test]

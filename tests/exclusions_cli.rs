@@ -710,7 +710,11 @@ mod unfinished {
 
     /// The checksums in the 136-byte header of a WAL index can equal a short marker by chance.
     fn contents(path: &Path) -> Vec<u8> {
-        let bytes = fs::read(path).unwrap();
+        // A running worker can replace a file between the listing and this.
+        let bytes = match fs::read(path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            bytes => bytes.unwrap(),
+        };
         let header = if path.to_string_lossy().ends_with("-shm") {
             136
         } else {
@@ -826,7 +830,7 @@ mod unfinished {
                     assert!(killed(&fixture, &run, stage), "{stage}");
                     assert!(!cleared(&fixture, &list), "{stage}");
                     assert!(!recorded(&fixture, "elsewhere"), "{stage}");
-                    fixture.sessions(&["--exclude-file", &list]);
+                    fixture.json(&["index", "--exclude-file", &list], 0);
                     assert!(cleared(&fixture, &list), "{stage}");
                     assert_eq!(holding(&fixture, DELETED), [] as [PathBuf; 0], "{stage}");
                 });
@@ -895,7 +899,10 @@ mod unfinished {
             attempts += 1;
             assert!(attempts < 500);
         }
-        assert!(cleared(&fixture, &narrow) && cleared(&fixture, &wide));
+        for list in [&narrow, &wide] {
+            let check = fixture.json(&["forget", "--check", "--exclude-file", list], 0);
+            assert_eq!(check["data"], json!({"status": "clear", "sessions": 0}));
+        }
         for needle in [LISTED, DELETED] {
             assert_eq!(holding(&fixture, needle), [] as [PathBuf; 0]);
         }
@@ -1019,5 +1026,472 @@ mod unfinished {
             let kept = fs::metadata(&database).unwrap().ino() == before;
             assert_eq!(kept, known);
         }
+    }
+
+    const CLEARING: &str = "index_clearing";
+    const COMMANDS: [&[&str]; 11] = [
+        &["search", "dropped"],
+        &["search", "dropped", "--count"],
+        &["search", "drop+ed", "--regex"],
+        &["search", "dropped", "--sort", "recent"],
+        &["search", "\u{3B7C}"],
+        &["search", "words", "--not", "dropped"],
+        &["sessions"],
+        &["timeline", "--since", "2026-08-01", "--until", "2026-08-31"],
+        &["read", "claude:open-0002"],
+        &["entries", "claude:open-0002"],
+        &["tail", "claude:open-0002"],
+    ];
+
+    fn notes_clearing(answer: &Value) -> bool {
+        codes(answer).contains(&CLEARING)
+    }
+
+    /// The worker that the query starts cannot finish before the query has answered.
+    fn beside_a_held_worker(fixture: &Fixture, query: &[&str]) -> Value {
+        let gate = fixture.write("gate", "");
+        let hold = format!("merged:{}", gate.to_str().unwrap());
+        let answer = fixture.json_with_env(query, &[("SLIMETRAIL_TEST_HOLD_AT", &hold)], 0);
+        fs::remove_file(gate).unwrap();
+        answer
+    }
+
+    fn wait_for(path: &Path) {
+        let started = Instant::now();
+        while !path.exists() {
+            assert!(started.elapsed() < Duration::from_secs(20));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    struct Held {
+        fixture: Fixture,
+        list: String,
+        folder: PathBuf,
+        gate: PathBuf,
+    }
+
+    impl Held {
+        /// A refresh has dropped a session, and the worker stands still at `stage` of the clearing.
+        fn at(stage: &str, moved: bool) -> Self {
+            let (fixture, dropped) = filled();
+            let folder = fixture.at(".claude/projects/quarantine");
+            fs::create_dir(&folder).unwrap();
+            let list = fixture.list("list.json", &[], &[folder.to_str().unwrap()]);
+            fixture.json(&["index", "--exclude-file", &list], 0);
+            if moved {
+                fs::rename(dropped, folder.join("moved.jsonl")).unwrap();
+            } else {
+                fs::remove_file(dropped).unwrap();
+            }
+            let gate = fixture.write("gate", "");
+            let held = Self {
+                fixture,
+                list,
+                folder,
+                gate,
+            };
+            let noticed = held.query_with(&["sessions"], &[held.hold(stage)], 0);
+            assert!(notes_clearing(&noticed));
+            assert_eq!(noticed["data"]["count"], 14);
+            wait_for(&held.fixture.at("gate.held"));
+            held
+        }
+
+        fn hold(&self, stage: &str) -> (String, String) {
+            let gate = self.gate.to_str().unwrap();
+            ("SLIMETRAIL_TEST_HOLD_AT".into(), format!("{stage}:{gate}"))
+        }
+
+        fn query_with(&self, args: &[&str], env: &[(String, String)], code: i32) -> Value {
+            let args = [args, &["--exclude-file", &self.list]].concat();
+            let env: Vec<_> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+            let env = [env.as_slice(), &[SMALL_PARTS]].concat();
+            self.fixture.json_with_env(&args, &env, code)
+        }
+
+        fn query(&self, args: &[&str], code: i32) -> Value {
+            self.query_with(args, &[], code)
+        }
+
+        fn status(&self) -> Value {
+            let check = ["forget", "--check", "--exclude-file", &self.list];
+            self.fixture.json(&check, 0)["data"]["status"].clone()
+        }
+
+        fn finish(&self) {
+            fs::remove_file(&self.gate).unwrap();
+            self.fixture.wait_for_worker();
+            assert_eq!(self.status(), "clear");
+            assert_eq!(holding(&self.fixture, DELETED), [] as [PathBuf; 0]);
+        }
+    }
+
+    #[test]
+    fn no_command_shows_remains_of_a_dropped_session_while_it_is_cleared() {
+        std::thread::scope(|scope| {
+            for (stage, moved) in [
+                ("merging", false),
+                ("merging", true),
+                ("merged", false),
+                ("merged", true),
+            ] {
+                scope.spawn(move || {
+                    let held = Held::at(stage, moved);
+                    if stage != "merged" {
+                        assert_ne!(holding(&held.fixture, DELETED), [] as [PathBuf; 0]);
+                    }
+                    for command in COMMANDS {
+                        let answer = held.query(command, 0);
+                        assert!(notes_clearing(&answer), "{stage} {command:?}");
+                        assert_eq!(answer["incomplete"], false, "{stage} {command:?}");
+                        let data = answer["data"].to_string();
+                        for remains in ["gone-0003", "dropped \u{3B7C}"] {
+                            assert!(!data.contains(remains), "{stage} {command:?}: {data}");
+                        }
+                    }
+                    let found =
+                        |word: &str| held.query(&["search", word], 0)["data"]["count"].clone();
+                    assert_eq!((found("dropped"), found("harmless")), (json!(0), json!(1)));
+                    for command in ["read", "entries", "tail"] {
+                        let refused = held.query(&[command, "claude:gone-0003"], 2);
+                        let message = refused["diagnostics"][0]["message"].as_str().unwrap();
+                        assert!(
+                            message.starts_with("invalid argument: session not found"),
+                            "{message}"
+                        );
+                    }
+                    assert_eq!(held.status(), "not_checked");
+                    held.finish();
+                    assert!(!notes_clearing(&held.query(&["sessions"], 0)));
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn answers_while_a_drop_is_cleared_are_those_given_afterwards() {
+        let held = Held::at("merging", false);
+        fs::remove_dir_all(held.fixture.at(".claude/projects/app-more-3")).unwrap();
+        let grown = held
+            .fixture
+            .at(&format!(".claude/projects/app-{SHOWN}/{SHOWN}.jsonl"));
+        let later = json!({"type":"user","sessionId":SHOWN,"uuid":"u2","cwd":"/fixture/project","timestamp":"2026-08-10T10:02:00Z","message":{"role":"user","content":"more"}});
+        let text = fs::read_to_string(&grown).unwrap();
+        fs::write(&grown, format!("{text}{later}\n")).unwrap();
+        held.fixture.session("late-0004", "late words");
+        let queries: [&[&str]; 3] = [
+            &["sessions"],
+            &["timeline", "--since", "2026-08-01", "--until", "2026-08-31"],
+            &["search", "words", "--sort", "recent"],
+        ];
+        let answers = || queries.map(|query| held.query(query, 0)["data"].clone());
+        let meanwhile = answers();
+        held.finish();
+        let indexed = held.fixture.indexed();
+        assert!(indexed.contains(&"late-0004".into()));
+        assert!(!indexed.contains(&"more-3".into()));
+        assert_eq!(meanwhile, answers());
+    }
+
+    #[test]
+    fn a_file_that_moves_away_while_a_drop_is_cleared_is_withheld() {
+        use std::os::unix::fs::PermissionsExt;
+        let held = Held::at("merging", false);
+        let fixture = &held.fixture;
+        let closed = fixture.at(".claude/projects/app-more-1");
+        fs::rename(
+            fixture.at(&format!(".claude/projects/app-{SHOWN}/{SHOWN}.jsonl")),
+            held.folder.join("later.jsonl"),
+        )
+        .unwrap();
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).unwrap();
+        let search = held.query(&["search", "harmless"], 1);
+        let sessions = held.query(&["sessions"], 1);
+        let read = held.query(&["read", "claude:open-0002"], 1);
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(search["data"]["count"], 0);
+        assert_eq!(sessions["data"]["count"], 12);
+        assert!(codes(&sessions).contains(&"incomplete_inventory"));
+        assert_eq!(read["data"], Value::Null);
+        held.finish();
+    }
+
+    #[test]
+    fn a_store_that_is_gone_while_a_drop_is_cleared_answers_as_afterwards() {
+        let held = Held::at("merging", false);
+        let store = held.fixture.at(".claude/projects");
+        let away = held.fixture.at("away");
+        fs::rename(&store, &away).unwrap();
+        let meanwhile = held.query(&["sessions"], 0);
+        assert_eq!(meanwhile["data"]["count"], 0);
+        held.finish();
+        assert_eq!(meanwhile["data"], held.query(&["sessions"], 0)["data"]);
+    }
+
+    #[test]
+    fn agents_above_the_build_limit_keep_their_last_state_while_a_drop_is_cleared() {
+        let held = Held::at("merging", false);
+        held.fixture.session("late-0004", "late words");
+        let limited = held.query_with(
+            &["sessions"],
+            &[("SLIMETRAIL_TEST_BUILD_LIMIT_MS".into(), "0".into())],
+            1,
+        );
+        assert_eq!(limited["data"]["count"], 14);
+        assert!(codes(&limited).contains(&"index_required"));
+        assert_eq!(held.query(&["sessions"], 0)["data"]["count"], 15);
+        held.finish();
+    }
+
+    #[test]
+    fn a_file_that_moves_away_is_withheld_for_agents_above_the_build_limit() {
+        let held = Held::at("merging", false);
+        fs::rename(
+            held.fixture
+                .at(&format!(".claude/projects/app-{SHOWN}/{SHOWN}.jsonl")),
+            held.folder.join("later.jsonl"),
+        )
+        .unwrap();
+        held.fixture.session("late-0004", "late words");
+        let limited = held.query_with(
+            &["sessions"],
+            &[("SLIMETRAIL_TEST_BUILD_LIMIT_MS".into(), "0".into())],
+            1,
+        );
+        assert_eq!(limited["data"]["count"], 13);
+        assert!(!limited["data"].to_string().contains(SHOWN));
+        assert!(codes(&limited).contains(&"incomplete_inventory"));
+        held.finish();
+    }
+
+    #[test]
+    fn a_new_entry_waits_for_a_drop_that_is_being_cleared() {
+        let limit = [("SLIMETRAIL_TEST_QUERY_LIMIT_MS", "300")];
+        for (name, sessions) in [
+            ("matches", "claude:held-0001"),
+            ("matches-nothing", "claude:other-0009"),
+        ] {
+            let held = Held::at("merging", false);
+            let grown =
+                held.fixture
+                    .list("grown.json", &[sessions], &[held.folder.to_str().unwrap()]);
+            for command in COMMANDS {
+                let args = [command, &["--exclude-file", &grown]].concat();
+                let failed = held.fixture.json_with_env(&args, &limit, 2);
+                assert_eq!(codes(&failed), ["fatal"], "{name} {command:?}");
+            }
+            fs::remove_file(&held.gate).unwrap();
+            let query = ["sessions", "--exclude-file", &grown];
+            assert!(!notes_clearing(&held.fixture.json(&query, 0)), "{name}");
+            assert!(recorded(&held.fixture, &sessions[7..]), "{name}");
+            held.fixture.wait_for_worker();
+            // The worker read beside the last write, which then leaves its log to the next one.
+            held.fixture.json(&query, 0);
+            assert!(cleared(&held.fixture, &grown), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_listed_session_indexed_while_a_query_opens_makes_it_wait() {
+        let held = Held::at("merging", false);
+        let listed = held.fixture.session("listed-0009", "leakedword \u{2E0E}");
+        fs::rename(listed, held.folder.join("listed.jsonl")).unwrap();
+        let gate = held.fixture.write("open", "");
+        let stage = format!("ensured:{}", gate.to_str().unwrap());
+        let mut query = held
+            .fixture
+            .command(&["sessions", "--exclude-file", &held.list])
+            .env("SLIMETRAIL_TEST_HOLD_AT", stage)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        wait_for(&held.fixture.at("open.held"));
+        held.finish();
+        held.fixture.json(&["index"], 0);
+        assert_eq!(held.status(), "holds");
+        fs::remove_file(gate).unwrap();
+        assert!(query.wait().unwrap().success());
+        assert_eq!(held.status(), "clear");
+    }
+
+    #[test]
+    fn a_worker_killed_at_any_stage_is_replaced_by_the_next_query() {
+        std::thread::scope(|scope| {
+            for stage in ["removed", "merging", "merging:5", "merged", "cleaned"] {
+                scope.spawn(move || {
+                    let (fixture, dropped) = filled();
+                    let list = fixture.list(
+                        "list.json",
+                        &[],
+                        &[fixture.at("elsewhere").to_str().unwrap()],
+                    );
+                    let query = ["search", "dropped", "--exclude-file", &list];
+                    fixture.json(&["index", "--exclude-file", &list], 0);
+                    fs::remove_file(dropped).unwrap();
+                    let kill = [("SLIMETRAIL_TEST_KILL_AT", stage), SMALL_PARTS];
+                    let sessions = ["sessions", "--exclude-file", &list];
+                    let noticed = fixture.json_with_env(&sessions, &kill, 0);
+                    assert!(notes_clearing(&noticed), "{stage}");
+                    fixture.wait_for_worker();
+                    assert!(!cleared(&fixture, &list), "{stage}");
+                    let next = beside_a_held_worker(&fixture, &query);
+                    assert!(notes_clearing(&next), "{stage}");
+                    assert_eq!(next["data"]["count"], 0, "{stage}");
+                    fixture.wait_for_worker();
+                    assert!(cleared(&fixture, &list), "{stage}");
+                    assert_eq!(holding(&fixture, DELETED), [] as [PathBuf; 0], "{stage}");
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn a_query_that_gets_no_worker_clears_the_index_itself() {
+        let (fixture, dropped) = filled();
+        let list = fixture.list(
+            "list.json",
+            &[],
+            &[fixture.at("elsewhere").to_str().unwrap()],
+        );
+        fixture.json(&["index", "--exclude-file", &list], 0);
+        fs::remove_file(dropped).unwrap();
+        let queue = fixture.write("index/search-refresh-queue.lock", "");
+        fs::set_permissions(&queue, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+        let busy = File::open(queue).unwrap();
+        busy.lock().unwrap();
+        let answer = fixture.json(&["sessions", "--exclude-file", &list], 0);
+        assert!(!notes_clearing(&answer));
+        assert!(cleared(&fixture, &list));
+    }
+
+    #[test]
+    fn a_query_shows_the_error_that_stopped_the_worker() {
+        let (fixture, dropped) = filled();
+        let list = fixture.list(
+            "list.json",
+            &[],
+            &[fixture.at("elsewhere").to_str().unwrap()],
+        );
+        let query = ["sessions", "--exclude-file", &list];
+        fixture.json(&["index", "--exclude-file", &list], 0);
+        Connection::open(fixture.at("index").join(DATABASE))
+            .unwrap()
+            .execute(
+                "INSERT INTO search_fts(rowid,folded) VALUES(999999,'ab')",
+                [],
+            )
+            .unwrap();
+        fs::remove_file(dropped).unwrap();
+        assert!(notes_clearing(&fixture.json(&query, 0)));
+        fixture.wait_for_worker();
+        let failed = fixture.json(&query, 2);
+        assert_eq!(
+            failed["diagnostics"][0]["message"],
+            "text of deleted sessions could not be removed from the index; delete the index directory and run `slimetrail index`"
+        );
+    }
+
+    #[test]
+    fn a_drop_killed_before_it_is_proven_makes_the_next_query_wait() {
+        for stage in ["withdrawn", "dropped"] {
+            let (fixture, dropped) = filled();
+            let folder = fixture.at("elsewhere");
+            let list = fixture.list("list.json", &[], &[folder.to_str().unwrap()]);
+            let query = ["sessions", "--exclude-file", &list];
+            fixture.json(&["index", "--exclude-file", &list], 0);
+            fs::remove_file(dropped).unwrap();
+            assert!(killed(&fixture, &query, stage), "{stage}");
+            assert!(!cleared(&fixture, &list), "{stage}");
+            // Before the commit the row is still there, so only then is there something to merge.
+            if stage == "dropped" {
+                let limit = [("SLIMETRAIL_TEST_QUERY_LIMIT_MS", "0")];
+                let failed = fixture.json_with_env(&query, &limit, 2);
+                let message = failed["diagnostics"][0]["message"].as_str().unwrap();
+                assert!(message.contains("not yet fully cleared"), "{message}");
+            }
+            fixture.json(&query, 0);
+            fixture.wait_for_worker();
+            assert!(cleared(&fixture, &list), "{stage}");
+            assert_eq!(holding(&fixture, DELETED), [] as [PathBuf; 0], "{stage}");
+        }
+    }
+
+    #[test]
+    fn workers_that_always_die_leave_the_clearing_to_a_query() {
+        let (fixture, dropped) = filled();
+        let folder = fixture.at("elsewhere");
+        let list = fixture.list("list.json", &[], &[folder.to_str().unwrap()]);
+        let query = ["sessions", "--exclude-file", &list];
+        fixture.json(&["index", "--exclude-file", &list], 0);
+        fs::remove_file(dropped).unwrap();
+        let dies = [("SLIMETRAIL_TEST_KILL_AT", "removed")];
+        for _ in 0..3 {
+            assert!(notes_clearing(&fixture.json_with_env(&query, &dies, 0)));
+            fixture.wait_for_worker();
+            assert!(!cleared(&fixture, &list));
+        }
+        assert!(killed(&fixture, &query, "removed"));
+        assert!(!notes_clearing(&fixture.json(&query, 0)));
+        assert!(cleared(&fixture, &list));
+        fs::remove_dir_all(fixture.at(".claude/projects/app-more-3")).unwrap();
+        assert!(notes_clearing(&beside_a_held_worker(&fixture, &query)));
+        fixture.wait_for_worker();
+    }
+
+    #[test]
+    fn a_query_killed_before_it_asks_for_a_worker_leaves_a_proof() {
+        let (fixture, dropped) = filled();
+        let folder = fixture.at("elsewhere");
+        let list = fixture.list("list.json", &[], &[folder.to_str().unwrap()]);
+        let query = ["sessions", "--exclude-file", &list];
+        fixture.json(&["index", "--exclude-file", &list], 0);
+        fs::remove_file(dropped).unwrap();
+        assert!(killed(&fixture, &query, "saved"));
+        assert!(!cleared(&fixture, &list));
+        let next = beside_a_held_worker(&fixture, &query);
+        assert!(notes_clearing(&next));
+        fixture.wait_for_worker();
+        assert!(cleared(&fixture, &list));
+    }
+
+    #[test]
+    fn a_refresh_without_the_list_keeps_the_proof_of_a_drop() {
+        let (fixture, dropped) = filled();
+        let folder = fixture.at("elsewhere");
+        let list = fixture.list("list.json", &[], &[folder.to_str().unwrap()]);
+        let query = ["sessions", "--exclude-file", &list];
+        fixture.json(&["index", "--exclude-file", &list], 0);
+        fs::remove_file(dropped).unwrap();
+        let dies = [("SLIMETRAIL_TEST_KILL_AT", "removed")];
+        fixture.json_with_env(&query, &dies, 0);
+        fixture.wait_for_worker();
+        fixture.session("late-0004", "late words");
+        fixture.json(&["index"], 0);
+        let answer = beside_a_held_worker(&fixture, &query);
+        assert!(notes_clearing(&answer));
+        fixture.wait_for_worker();
+        assert!(cleared(&fixture, &list));
+    }
+
+    #[test]
+    fn a_listed_session_indexed_meanwhile_ends_the_leave_to_answer() {
+        let (fixture, dropped) = filled();
+        let hidden = fixture.at(&format!(".claude/projects/app-{HIDDEN}"));
+        let list = fixture.list("list.json", &[], &[hidden.to_str().unwrap()]);
+        let query = ["sessions", "--exclude-file", &list];
+        fixture.json(&["index", "--exclude-file", &list], 0);
+        fs::remove_file(dropped).unwrap();
+        let kill = [("SLIMETRAIL_TEST_KILL_AT", "merging"), SMALL_PARTS];
+        assert!(notes_clearing(&fixture.json_with_env(&query, &kill, 0)));
+        fixture.wait_for_worker();
+        fixture.json(&["index"], 0);
+        assert!(fixture.indexed().contains(&HIDDEN.into()));
+        fs::remove_dir_all(&hidden).unwrap();
+        fixture.json(&["index"], 0);
+        let answer = fixture.json(&query, 0);
+        assert!(!notes_clearing(&answer), "{answer}");
+        assert!(cleared(&fixture, &list));
+        assert_eq!(holding(&fixture, LISTED), [] as [PathBuf; 0]);
     }
 }

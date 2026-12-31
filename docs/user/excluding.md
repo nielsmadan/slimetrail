@@ -142,8 +142,8 @@ next run goes on. Before the new file replaces the
 old one, slimetrail checks that it holds no text without a session, and fails with exit 2 if it does.
 An empty list changes nothing.
 
-Every other command clears the index too before it answers, if that has not been done for the listed
-sessions yet. It waits up to 60 s for other processes, then fails with exit 2. `tail` does so only
+Every other command clears the index too before it answers, if that has not been done for the current
+list yet. It waits up to 60 s for other processes, then fails with exit 2. `tail` does so only
 when an index exists.
 
 On a large index this can take minutes. A query spends up to 240 s on it. If that is not enough, it
@@ -153,12 +153,39 @@ before that and can say what is left. To finish without that limit, run `slimetr
 same list.
 
 When a query cannot finish, a background process does. On an index of 1 GiB or more, the query starts
-it before the long part, so the work goes on even if the query is stopped. `tail` starts none.
+it before the long part, so the work goes on even if the query is stopped. `tail` starts it only for a
+[session that disappeared](#when-a-session-disappears-from-its-store).
 
 Commands without a list, and commands whose list was cleared before, can use the index meanwhile. Once
-clearing has removed a session from the index, every command with a list waits for it or helps. A query
+clearing has removed a listed session from the index, every command with a list waits for it or helps. A query
 that was already waiting to update the index can still answer, without the listed sessions and with
 exit 1.
+
+### When a session disappears from its store
+
+When you delete or move a session's file, its text goes from the index as well. If your list has not
+changed, queries do not wait for that. They answer at once with an informational
+[`index_clearing`](json.md#informational-diagnostics) note, and a background process clears the index,
+whatever its size. The deleted session is not part of any result, count or excerpt.
+
+- **A successful query is no proof that the text is gone from the files.** Use `forget --check` for
+  that. It says `"clear"` only when the clearing is done.
+- Until then `sessions` and `timeline` read new entries from the transcripts, as `search` does.
+- If part of a store cannot be read meanwhile, or an agent is over the build limit, indexed sessions
+  whose files cannot be seen are left out, and the answer is incomplete. Once the clearing is done, they
+  show again.
+- A query can wait some seconds when the clearing needs the index to itself. If other commands use the
+  index without any pause, the clearing waits for its last step until there is one.
+- If the background process cannot start, the same query clears the index before it answers. The next
+  query does so if that process failed, or if three in a row did not finish. It shows any error.
+- `slimetrail index` and `forget` always clear the index before they report success.
+- An older release that uses the same index clears it before it answers. After it wrote to the index, the
+  next deletion makes one query of this release wait too.
+
+Every query still waits if you added an entry that was not cleared yet, or if a run without the list
+indexed a listed session again.
+
+### Moved files
 
 **The exception is a file that moved to a listed path after it was indexed, when its session ID
 is not listed.** The index still has its text under the old path, which the list does not match, so
@@ -169,6 +196,8 @@ of the store cannot be read, or when `sessions` or `timeline`
 [skip that agent](index.md#refreshes-before-answering). To remove it at once, list the ID too and
 run `slimetrail forget`.
 
+### Disk space
+
 Allow about as much free space as the index uses for a full rewrite. `forget` rewrites the index
 every time. Other commands clear the text in place, by merging full-text segments and removing free
 pages and the write-ahead log. They rewrite the file once if an older release wrote to it last.
@@ -176,7 +205,9 @@ Commands do this after entries are added to the list, when a run without the lis
 session, and when a refresh drops a session that a list entry could match, which any path entry could.
 Deleting an unlisted file-backed session when the list contains only session IDs needs no clearing.
 
-After adding to the list, run `forget` or `slimetrail index` first so that the next search does not wait
+### After adding to the list
+
+Run `forget` or `slimetrail index` first so that the next search does not wait
 for it. `forget` also names entries that match nothing. `index` lets other commands use the index for
 most of the time.
 
@@ -248,6 +279,8 @@ for all three statuses and `2` for invalid arguments (such as a missing or malfo
   `sessions_excluded` note. The sessions are left out all the same.
 - The index stores serialized prior exclusion lists in an internal `policies` table only while
   indexed rows still reference them; entries are pruned once those rows are refreshed or forgotten.
+  While a deleted session is being cleared, an internal `pending_drops` table holds the entries that are
+  not cleared again yet.
 - slimetrail 0.4.0 and older ignore the list.
 - slimetrail 0.7.0 and older can leave deleted search postings of an Antigravity descendant whose
   database became unreadable, and `forget --check` cannot see them. Run `slimetrail forget` with the

@@ -1,10 +1,11 @@
 use crate::{
     Agent, Archived, Context, Diagnostic, Entry, Envelope, Error, Filter, ForgetCheck,
-    ForgetOptions, ForgetStats, IndexStats, ReadOptions, ReadPage, RefreshOptions, Result, Scope,
-    SearchHit, SearchHitWithSnippets, SearchOptions, SearchResult, SearchResultWithSnippets,
-    Session, SessionKey, TailOptions, TailResult, TimelineOptions, TimelineResult,
+    ForgetOptions, ForgetStats, IndexStats, Observer, ReadOptions, ReadPage, RefreshOptions,
+    Result, Scope, SearchHit, SearchHitWithSnippets, SearchOptions, SearchResult,
+    SearchResultWithSnippets, Session, SessionKey, TailOptions, TailResult, TimelineOptions,
+    TimelineResult,
     index::{
-        COVERAGE_REBUILD_PENDING, IndexSession, REFRESH_IN_PROGRESS, Refreshed,
+        COVERAGE_REBUILD_PENDING, IndexSession, Live, REFRESH_IN_PROGRESS, Refreshed, Rows,
         estimate::INDEX_REQUIRED,
     },
 };
@@ -25,7 +26,7 @@ pub fn refresh(
     agents: &BTreeSet<Agent>,
     options: &RefreshOptions<'_>,
 ) -> Result<Envelope<IndexStats>> {
-    IndexSession::open_for(ctx, options)?.refresh(&selected(agents), options)
+    IndexSession::open_to_refresh(ctx, options)?.refresh(&selected(agents), options)
 }
 
 pub fn forget(ctx: &Context, options: &ForgetOptions<'_>) -> Result<Envelope<ForgetStats>> {
@@ -51,23 +52,60 @@ pub fn sessions(
     filter: &Filter,
     refresh: &RefreshOptions<'_>,
 ) -> Result<Envelope<Vec<Session>>> {
-    let (index, refreshed) = prepared(ctx, &filter.agents, refresh)?;
-    if !refreshed.available {
+    let (mut index, refreshed) = prepared(ctx, &filter.agents, refresh)?;
+    if refreshed.rows == Rows::Unavailable {
         let empty = with_data(refreshed.status, Some(Vec::new()));
         return Ok(index.noting_exclusions(empty));
     }
-    let status = refreshed.status;
+    let mut status = refreshed.status;
     let mut sessions = Vec::new();
-    index.visit_sessions(&mut |session| {
+    let mut add = |session| {
         if accepts(ctx, filter, &session) {
             sessions.push(session);
         }
         Ok(())
-    })?;
+    };
+    let (live, dirty_agents) = live_sessions(
+        &mut index,
+        &filter.agents,
+        &refreshed.rows,
+        &mut status,
+        |(): &mut (), _| (),
+    )?;
+    match live {
+        Some(live) => live.into_iter().try_for_each(|(session, _)| add(session))?,
+        None => index.visit_sessions(&mut add)?,
+    }
     let hint = siblings_hint(ctx, filter, &status.diagnostics, sessions.is_empty());
     let mut envelope = with_data(status, Some(sessions));
     envelope.diagnostics.extend(hint);
-    Ok(index.noting_exclusions(envelope))
+    let envelope = index.noting_exclusions(envelope);
+    index.finish_search(&dirty_agents, refresh.observer);
+    Ok(envelope)
+}
+
+fn note_omissions(status: &mut Envelope<IndexStats>, diagnostics: Vec<Diagnostic>) {
+    status.incomplete |= !diagnostics.is_empty();
+    status.diagnostics.extend(diagnostics);
+}
+
+type LiveRows<T> = Option<Vec<(Session, Option<Live<T>>)>>;
+
+/// The sessions as the sources have them, if the refresh left the index as it was, and the agents that
+/// differ from it.
+fn live_sessions<T: Default>(
+    index: &mut IndexSession,
+    agents: &BTreeSet<Agent>,
+    rows: &Rows,
+    status: &mut Envelope<IndexStats>,
+    collect: impl Fn(&mut T, Entry),
+) -> Result<(LiveRows<T>, BTreeSet<Agent>)> {
+    let Rows::Live { over_limit } = rows else {
+        return Ok((None, BTreeSet::new()));
+    };
+    let live = index.live_sessions(&selected(agents), over_limit, collect)?;
+    note_omissions(status, live.diagnostics);
+    Ok((Some(live.sessions), live.dirty_agents))
 }
 
 pub fn entries(
@@ -89,10 +127,14 @@ fn entries_in(
     if refresh.mode == crate::RefreshMode::Query {
         return IndexSession::open_for(ctx, refresh)?.exact_entries(key, bounds, emit);
     }
-    let (index, refreshed) = prepared(ctx, &BTreeSet::from([key.agent]), refresh)?;
+    let (mut index, refreshed) = prepared(ctx, &BTreeSet::from([key.agent]), refresh)?;
     crate::exclude::check(&ctx.exclusions, key)?;
-    if !refreshed.available {
-        return Ok(index.noting_exclusions(with_data(refreshed.status, None)));
+    match refreshed.rows {
+        Rows::Unavailable => {
+            return Ok(index.noting_exclusions(with_data(refreshed.status, None)));
+        }
+        Rows::Live { .. } => return index.exact_entries(key, bounds, emit),
+        Rows::Indexed => {}
     }
     let status = refreshed.status;
     let session = lookup(&index, key, status.incomplete)?;
@@ -113,7 +155,18 @@ pub fn tail(
     key: &SessionKey,
     options: &TailOptions,
 ) -> Result<Envelope<TailResult>> {
-    crate::index::tail(ctx, key, options)
+    tail_with(ctx, key, options, None)
+}
+
+/// Like [`tail`]. If the observer has dropped sessions cleared from the index in the background, it
+/// answers without waiting for that.
+pub fn tail_with(
+    ctx: &Context,
+    key: &SessionKey,
+    options: &TailOptions,
+    observer: Option<&dyn Observer>,
+) -> Result<Envelope<TailResult>> {
+    crate::index::tail(ctx, key, options, observer)
 }
 
 /// Query mode reads live changes and ignores the refresh build and writer-wait limits. Full mode refreshes synchronously.
@@ -258,8 +311,8 @@ pub fn timeline(
     let zone = jiff::tz::TimeZone::get(&ctx.time_zone)?;
     jiff::Timestamp::from_millisecond(options.since)?;
     jiff::Timestamp::from_millisecond(options.until)?;
-    let (index, refreshed) = prepared(ctx, &options.filter.agents, refresh)?;
-    if !refreshed.available {
+    let (mut index, refreshed) = prepared(ctx, &options.filter.agents, refresh)?;
+    if refreshed.rows == Rows::Unavailable {
         let empty = TimelineResult {
             sessions: Vec::new(),
             daily_active_ms: BTreeMap::new(),
@@ -267,17 +320,25 @@ pub fn timeline(
         return Ok(index.noting_exclusions(with_data(refreshed.status, Some(empty))));
     }
     let mut status = refreshed.status;
-    let (result, diagnostics) = crate::timeline::run(ctx, &index, options, &zone)?;
+    let (live, dirty_agents) = live_sessions(
+        &mut index,
+        &options.filter.agents,
+        &refreshed.rows,
+        &mut status,
+        |events: &mut Vec<_>, entry| events.push(entry.into()),
+    )?;
+    let (result, diagnostics) = crate::timeline::run(ctx, &index, live, options, &zone)?;
     let hint = siblings_hint(
         ctx,
         &options.filter,
         &status.diagnostics,
         result.sessions.is_empty(),
     );
-    status.incomplete |= !diagnostics.is_empty();
-    status.diagnostics.extend(diagnostics);
+    note_omissions(&mut status, diagnostics);
     status.diagnostics.extend(hint);
-    Ok(index.noting_exclusions(with_data(status, Some(result))))
+    let envelope = index.noting_exclusions(with_data(status, Some(result)));
+    index.finish_search(&dirty_agents, refresh.observer);
+    Ok(envelope)
 }
 
 fn prepared(
@@ -287,7 +348,7 @@ fn prepared(
 ) -> Result<(IndexSession, Refreshed)> {
     let mut index = IndexSession::open_for(ctx, refresh)?;
     let refreshed = index.refresh_gated(&selected(agents), refresh)?;
-    if refreshed.available {
+    if refreshed.rows != Rows::Unavailable {
         index.pin()?;
     }
     Ok((index, refreshed))

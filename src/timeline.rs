@@ -1,13 +1,19 @@
 use crate::{
     Agent, Context, Diagnostic, Error, Result, Session, Span, TimelineOptions, TimelineResult,
-    TimelineSession, Timestamp, api::accepts, index::IndexSession,
+    TimelineSession, Timestamp,
+    api::accepts,
+    index::{Event, IndexSession, Live},
 };
 use jiff::{Timestamp as Instant, tz::TimeZone};
 use std::{collections::BTreeMap, path::Path};
 
+/// A session, with the events that are newer than the index.
+type Changed = (Session, Option<Live<Vec<Event>>>);
+
 pub(crate) fn run(
     ctx: &Context,
     index: &IndexSession,
+    live: Option<Vec<Changed>>,
     options: &TimelineOptions,
     zone: &TimeZone,
 ) -> Result<(TimelineResult, Vec<Diagnostic>)> {
@@ -16,7 +22,7 @@ pub(crate) fn run(
     filter.days = None;
     let mut omissions = BTreeMap::<(Agent, String), u64>::new();
     let matcher = index.matcher()?;
-    index.visit_sessions(&mut |session| {
+    let mut add = |session: Session, changed: Option<Live<Vec<Event>>>| {
         if !accepts(ctx, &filter, &session)
             || session
                 .source_updated_at
@@ -26,26 +32,33 @@ pub(crate) fn run(
             return Ok(());
         }
         let mut events = Vec::new();
-        index.visit_events(
-            &session.key,
-            options.since,
-            options.until,
-            matcher.as_ref(),
-            &mut |entry| {
-                match entry.timestamp {
-                    Some(time) if options.since <= time && time < options.until => {
-                        events.push((time, entry.human_prompt));
-                    }
-                    None => {
-                        *omissions
-                            .entry((session.key.agent, session.source.clone()))
-                            .or_default() += 1;
-                    }
-                    _ => {}
+        let mut note = |entry: Event| {
+            match entry.timestamp {
+                Some(time) if options.since <= time && time < options.until => {
+                    events.push((time, entry.human_prompt));
                 }
-                Ok(())
-            },
-        )?;
+                None => {
+                    *omissions
+                        .entry((session.key.agent, session.source.clone()))
+                        .or_default() += 1;
+                }
+                _ => {}
+            }
+            Ok(())
+        };
+        let (indexed, tail) =
+            changed.map_or((None, Vec::new()), |live| (Some(live.prefix), live.tail));
+        if indexed != Some(0) {
+            index.visit_events(
+                &session.key,
+                indexed,
+                options.since,
+                options.until,
+                matcher.as_ref(),
+                &mut note,
+            )?;
+        }
+        tail.into_iter().try_for_each(&mut note)?;
         let spans = activity_spans(events, options.idle_ms);
         if !spans.is_empty() {
             let active_ms = spans.iter().map(|span| span.end.abs_diff(span.start)).sum();
@@ -56,7 +69,13 @@ pub(crate) fn run(
             });
         }
         Ok(())
-    })?;
+    };
+    match live {
+        Some(live) => live
+            .into_iter()
+            .try_for_each(|(session, changed)| add(session, changed))?,
+        None => index.visit_sessions(&mut |session| add(session, None))?,
+    }
     sessions.sort_by(|a, b| {
         a.spans[0]
             .start
