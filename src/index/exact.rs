@@ -103,14 +103,10 @@ impl IndexSession {
         } = found;
         let allow_cross_policy = initial_complete && complete && retries_used == 0;
         if let Some(session) = indexed.as_ref()
-            && match raw.as_ref() {
-                Some(raw) => cached.reusable(raw, allow_cross_policy),
-                None => {
-                    same_policy
-                        || (cached.discovery.by_source.contains_key(&session.source)
-                            && cached.allows_cross_policy(&session.source, allow_cross_policy))
-                }
-            }
+            && raw.as_ref().map_or_else(
+                || same_policy || cached.serves_unseen(&session.source, allow_cross_policy),
+                |raw| cached.reusable(raw, allow_cross_policy),
+            )
         {
             refresh::extend_diagnostics(
                 &mut diagnostics,
@@ -753,7 +749,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn exhausted_enumeration_retries_do_not_reuse_disqualified_cross_policy_row() {
+    fn exhausted_enumeration_retries_do_not_serve_an_antigravity_row_of_another_list() {
         let dir = tempfile::tempdir().unwrap();
         let (ctx_with_id, summaries) = antigravity_store(dir.path());
         let plain = ctx_with_id.with_exclusions(crate::Exclusions::default());
@@ -772,11 +768,6 @@ pub(super) mod tests {
                 .incomplete
         );
         drop(initial);
-
-        Connection::open(plain.index_dir.join(super::super::DATABASE))
-            .unwrap()
-            .execute("UPDATE sources SET status='partial' WHERE id='child'", [])
-            .unwrap();
 
         let other_path = dir.path().join("other-excluded");
         let path_list =
@@ -802,5 +793,55 @@ pub(super) mod tests {
         assert!(exhausted.incomplete);
         assert!(exhausted.data.is_none());
         assert_eq!(emitted, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_source_that_is_not_found_is_served_only_if_its_earlier_list_is_covered() {
+        let entry = |id: &str| format!("claude:{id}").parse::<SessionKey>().unwrap();
+        let list = |ids: &[&str]| {
+            crate::Exclusions::new(ids.iter().map(|id| entry(id)).collect(), []).unwrap()
+        };
+        for (earlier, current, served) in [
+            (list(&["held-1"]), list(&["held-1", "held-2"]), true),
+            (list(&["held-1"]), list(&["held-2"]), false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let ctx = context(dir.path());
+            let file = ctx.roots.claude_projects.join("app/open.jsonl");
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            let line = r#"{"type":"user","sessionId":"open","uuid":"u1","message":{"role":"user","content":"words"}}"#;
+            fs::write(&file, format!("{line}\n")).unwrap();
+            let before = ctx.clone().with_exclusions(earlier);
+            IndexSession::open(&before)
+                .unwrap()
+                .refresh(
+                    &BTreeSet::from([Agent::Claude]),
+                    &crate::RefreshOptions::FULL,
+                )
+                .unwrap();
+
+            let ctx = ctx.with_exclusions(current);
+            let mut session = IndexSession::open(&ctx).unwrap();
+            session.pin().unwrap();
+            let hook = AntigravityRetryHook {
+                reader: source_for(&ctx.discovery(), Agent::Claude).unwrap(),
+                summaries: PathBuf::new(),
+                enum_faults_left: Mutex::new(RETRY_DELAYS.len() + 1),
+                faults_left: Mutex::new(0),
+                link_parent: None,
+                targets: Mutex::new(Vec::new()),
+            };
+            let mut emitted = Vec::new();
+            let found = session
+                .exact_entries_with(&hook, &entry("open"), None, &mut |entry| {
+                    emitted.push(entry.text);
+                    Ok(())
+                })
+                .unwrap();
+
+            assert!(found.incomplete);
+            let expected: &[&str] = if served { &["words"] } else { &[] };
+            assert_eq!(emitted, expected, "{:?}", ctx.exclusions.entries());
+        }
     }
 }

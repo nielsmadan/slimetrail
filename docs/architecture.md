@@ -151,9 +151,10 @@ transcript. The coverage a build uses is decided in one place: the index's store
 agent has a published generation, any source is stored or a coverage rebuild is pending, and
 otherwise the caller's coverage, so the first build's coverage choice applies.
 
-`src/index/cache.rs` supplies Slugline with a `DiscoveryLookup` for the current namespace and
-exclusion policy. Reuse requires the same source, key, dependencies and fingerprint, with no
-pending recheck or attached snapshot. A stable partial parse can be reused. Slimetrail replays
+`src/index/cache.rs` supplies Slugline with a `DiscoveryLookup` for the current namespace. Reuse
+requires the same source, key, dependencies and fingerprint, with no pending recheck or attached
+snapshot. A row last read under another exclusion list has to meet [further
+conditions](#reuse-under-another-list). A stable partial parse can be reused. Slimetrail replays
 its diagnostics and the result stays incomplete. Full refreshes also verify database content
 hashes and revisit [spot-checked prefixes](#append-mode).
 
@@ -187,25 +188,19 @@ omissions separately from coverage diagnostics. `src/exclude.rs` tracks which st
 examined and which list entries matched. The API adds the informational `sessions_excluded` note
 after computing completeness.
 
-Each `sources.policy` value is the SHA-256 digest of the serialized effective list, including
-path aliases. The `policies(policy, exclusions)` table stores the serialized `Exclusions` preimage
-for each referenced non-empty policy (empty exclusions are recognized by digest without a row) and
-is pruned via `NOT EXISTS` once no `sources` row across any namespace references a policy. When a
-row's `sources.policy` differs from the active digest, `store::cache` admits it for reuse or append
-resume only when the row is `fresh` with empty `diagnostics`, its stored policy hash matches the
-verified preimage, the active list strictly covers the prior list including symlink aliases
-(`Exclusions::covers`, and the union hashing like the active list), no key/dependency/descendant or stored Antigravity
-parent matches the active list, and—for Antigravity—live discovery is complete with no diagnostics
-or duplicate identities. On refresh, `store::keep_reused` advances both `generation` and
-`sources.policy` for reused rows. Removals, symlink retargeting, partial rows, unknown policy
-hashes, and hash mismatches force a fresh read. The policy hash covers the listed IDs, paths and
-aliases and leaves out the file identities Slugline records for listed paths. The matcher also checks admitted sources and stored
-keys, dependencies, and Antigravity parents before reads, including rows added by a concurrent
-process. For Antigravity session refs, scrub and indexed reads apply Slugline's rule to what the
-index knows (`src/index/lineage.rs`), separately for each namespace and store folder: a conversation
-is hidden if its parent or root is listed by ID, or if its parent is hidden. The parent stored with a
-session comes from the shared summaries and overrides the one in the conversation's database. A link
-to an unindexed parent still counts.
+Each `sources.policy` value is the SHA-256 digest of the serialized effective list, including path
+aliases. The `policies(policy, exclusions)` table stores the serialized `Exclusions` preimage for
+each referenced non-empty policy (empty exclusions are recognized by digest without a row) and is
+pruned via `NOT EXISTS` once no `sources` row across any namespace references a policy. The policy
+hash covers the listed IDs, paths and aliases and leaves out the file identities Slugline records
+for listed paths. On refresh, `store::keep_reused` advances both `generation` and `sources.policy`
+for reused rows, so the value names the list a row was last read or kept under. The matcher also
+checks admitted sources and stored keys, dependencies, and Antigravity parents before reads,
+including rows added by a concurrent process. For Antigravity session refs, scrub and indexed reads
+apply Slugline's rule to what the index knows (`src/index/lineage.rs`), separately for each
+namespace and store folder: a conversation is hidden if its parent or root is listed by ID, or if
+its parent is hidden. The parent stored with a session comes from the shared summaries and overrides
+the one in the conversation's database. A link to an unindexed parent still counts.
 
 With a list, Antigravity discovery needs the parent links in every conversation database. The
 `conversation_links` table keeps what Slugline read, one row per namespace and database, so that an
@@ -294,6 +289,43 @@ take part in it. Refreshes with
 exclusions publish sequence 0. A query with a list runs its own refresh. See
 [ADR 0008](decisions/0008-scrub-excluded-sessions-by-rewriting-the-index.md).
 
+### Reuse under another list
+
+`store::cache` also admits rows whose `sources.policy` names another list, longer or shorter, if
+that list is empty or its preimage in `policies` matches the hash. Most effects of a list on stored
+content show in what reuse compares anyway:
+
+| Agent | What a list changes in a session that stays visible | Where it shows |
+|---|---|---|
+| Claude, Droid, OpenCode, Pi | nothing | |
+| Codex | the title from a listed title index | dependencies, title mark |
+| Cursor | which chat metadata counts | dependencies |
+| Devin | the messages of a parent or sibling of a listed subagent | fingerprint |
+| Antigravity | title, folder and parent from listed summaries, history or cache files | dependencies, title mark, except for archived copies |
+
+The dependencies of an archived Antigravity copy name only the copy, so there the parent does not
+show. `AntigravityRow` in `src/index/store.rs` handles this and two more effects without a trace:
+
+- **A parent from the conversation's own database** is left out when an entry hides it. A session ID
+  can do that too, also one of another agent, if the parent's file name contains it. A row without a
+  parent is read again when entries are gone, unless `conversation_links` says that the database names
+  no parent.
+- **Withheld text.** With a list, a conversation whose ancestry cannot be established is stored as
+  partial and without text. It is read again whenever the list changes.
+- **The parent of an archived copy** comes from the shared summaries, and only while a list is set. A
+  copy with a parent is read again without a list or when the list hides the summaries, one without a
+  parent when entries are gone and others remain.
+
+There is one exception to the rule that a reused row equals a new read. When a list is first set,
+archived copies without a parent are kept, because the first list would otherwise read all of them
+again. Their parent is missing until the copy is read again.
+
+A row is also read again when one of its diagnostics names a listed file or a listed entry matches its
+key, dependencies or stored Antigravity parent. While a list is set, an Antigravity row of another list
+needs a complete inventory without diagnostics or duplicate identities. If discovery does not return
+the source of an exact read, there is nothing to compare the row with, so it is served only if the
+active list has every entry of the earlier one. Append checkpoints of any known list can be resumed.
+
 ## Reading without the index
 
 `slimetrail tail` uses `src/index/tail.rs` to read directly from the store. It checks an existing
@@ -376,9 +408,11 @@ titles and parent links. It adds `entries.origin`, `sources.policy`, and the add
 and `secure_writes` tables since v8. `policies` is created lazily with `CREATE TABLE IF NOT EXISTS`
 in `schema::open` and `scrub::remove_listed` (seeded from `exclusions.json` when upgrading an existing v10
 index) and checked via `sqlite_schema` on read-only opens, avoiding a `VERSION` or `LAYOUT` bump
-while remaining safe with earlier v10 binaries: older binaries ignore `policies` and match
-`sources.policy` strictly, while newer binaries verify every `policies` preimage against its
-SHA-256 hash and fall back to a fresh read whenever a policy is absent or unrecognized. Likewise,
+while remaining safe with earlier v10 binaries: the oldest binaries ignore `policies` and match
+`sources.policy` strictly, later ones also accept a list that the active one covers, and this version
+accepts any list whose preimage matches its SHA-256 hash. A reused row is stamped with the
+active list and holds what a read under it would store, so every version can rely on the value. [One
+exception](#reuse-under-another-list) concerns the parent of archived copies. Likewise,
 `secure_writes` records the `refresh_seq` of the last write performed under `secure_delete=ON`
 without breaking older v10 binaries (with a `secure_writes_rebuild` trigger clearing it on any
 `settings.coverage_pending` update, covering older-binary coverage rebuilds that exit before

@@ -51,12 +51,13 @@ Preserve these invariants:
 - Pass the same roots and exclusions to each reader and its `Source::inventory` call. Use
   `Inventory.matches` for omission reporting and Slugline's `ExclusionMatcher` for index checks
   ([ADR 0008](docs/decisions/0008-scrub-excluded-sessions-by-rewriting-the-index.md)).
-- Keep reuse and append checkpoints scoped to the effective exclusion list, allowing cross-policy
-  reuse only for unaffected fresh rows whose verified prior list is strictly covered by the active
-  list. Recheck stored keys, dependencies and Antigravity parents before serving indexed data.
-  Follow stored Antigravity parents and roots (`sessions` and `conversation_links`) within each
-  namespace and store folder when checking or clearing indexed sessions. Pass new links through
-  `scrub::storable` before saving them.
+- Reuse a row read under another exclusion list only if that list is known and a read under the
+  active one would store the same. When a reader lets a list change stored content in a new way,
+  make it show in the dependencies or fingerprint, or handle it in `store::cache`. Recheck stored
+  keys, dependencies and Antigravity parents before serving indexed data. Follow stored Antigravity
+  parents and roots (`sessions` and `conversation_links`) within each namespace and store folder
+  when checking or clearing indexed sessions. Pass new links through `scrub::storable` before saving
+  them.
 - Keep the index private (0700 directory, 0600 files) and disposable. Bump the index version
   when a reader, schema or folded-text change affects stored data, or when Slugline changes the
   version of its conversation links.

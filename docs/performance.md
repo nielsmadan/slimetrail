@@ -127,6 +127,25 @@ new segment, up to roughly 2–3 × the full-text index, and a copy needs room f
 `PRAGMA secure_delete=ON` zeroes freed pages: building a synthetic 550 MiB index took ~16.6 s with it
 and ~14.1 s without. Deleting an unlisted file-backed session under an ID-only list needs no clearing.
 
+## Changing exclusion lists
+
+After a change of the list, a run reads the sessions that come back and those whose stored content
+the change could affect ([rules](architecture.md#reuse-under-another-list)). Before, every session
+was read again as soon as an entry was gone.
+
+Single runs on a synthetic 1 GB index of 400 Claude sessions, on a busy machine (2026-12-31):
+
+| Change of the list | Before | | After | |
+|---|---:|---:|---:|---:|
+| 20 sessions → none | 1,139 s | 400 read | 17 s | 20 read |
+| 20 sessions → 5 of them | 726 s | 395 read | 9 s | 15 read |
+| two lists of 5 sessions taking turns, first turn | 794 s | 395 read | 89 s | 5 read |
+| the same, later turns | 927 s | 395 read | 5–20 s | 5 read |
+
+The load of the machine varied between the runs, so the numbers of sessions compare better than the
+times. The turns include [clearing](#clearing-excluded-sessions) the sessions that the other list had
+left visible.
+
 ## Build estimates
 
 Before a synchronous query refreshes, it estimates each selected agent's pending work, and a size

@@ -1,4 +1,6 @@
-use crate::{Agent, Diagnostic, Error, Result, Roots, SessionKey, paths::source_identity};
+use crate::{
+    Agent, Diagnostic, Error, Result, Roots, SessionKey, paths::source_identity, sources::sqlite,
+};
 pub use slugline::Exclusions;
 use std::{
     collections::BTreeSet,
@@ -58,6 +60,18 @@ impl<'a> MultiMatcher<'a> {
             .fold(Exclusions::default(), |acc, (_, matcher)| {
                 acc.union(matcher.matching(key, &[]))
             })
+    }
+
+    /// Whether Slugline leaves out the summaries that all conversations of a folder share. It does so
+    /// too if the folder for its database copies is listed.
+    pub(crate) fn hides_antigravity_summaries(&self, staging: &Path) -> bool {
+        self.matchers.iter().any(|(store, matcher)| {
+            let mut paths = sqlite::dependencies(&store.join("conversation_summaries.db"));
+            paths.push(staging.to_path_buf());
+            paths
+                .iter()
+                .any(|path| !matcher.matching_path(path).is_empty())
+        })
     }
 
     pub(crate) fn matching_path(&self, path: &Path) -> Exclusions {

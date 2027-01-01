@@ -27,7 +27,7 @@ Devin and OpenCode child sessions are searchable with their parent refs and auto
 The database exclusion list names both child refs. The parents remain visible and searchable.
 The archive case returns a standalone archived transcript and the live version of a duplicated ref.
 
-When entries are only added to the exclusion list, unaffected fresh rows stay reusable. In
+When the exclusion list changes, unaffected rows stay reusable. In
 `excluded.json`, the two remaining Claude transcripts are reused. In `database-excluded.json`, the
 OpenCode parent is reused while the Devin parent is reparsed because its excluded subagent changes
 its restricted node fingerprint.

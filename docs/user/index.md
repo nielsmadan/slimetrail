@@ -33,12 +33,8 @@ Antigravity conversation; once they are stored, later searches need not open its
 that update is interrupted or another process is busy, the next search reads the same changes from
 the stores again, so nothing is missed.
 
-Reuse and append checkpoints are scoped to the effective [exclusion list](excluding.md). Adding
-entries to the list keeps unaffected fresh sessions reusable without rereading them; partial
-sessions, sessions with diagnostics, sessions affected by a newly excluded dependency or
-Antigravity parent, and any removal or symlink retargeting force a fresh read. An unchanged partial
-session indexed under the same list can still be reused with its diagnostics. The result still
-exits 1.
+Indexed sessions stay usable [when the exclusion list changes](excluding.md#use-the-list). An
+unchanged partial session is reused with its diagnostics. The result still exits 1.
 
 A search on a fresh machine therefore works without building anything first. It checks recently
 modified transcripts first, but a broad query over a large unindexed history can take a while.

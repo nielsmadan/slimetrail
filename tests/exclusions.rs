@@ -13,7 +13,7 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
-use support::{RefreshSpy, forge_record, holding};
+use support::{Placed, RefreshSpy, claude, forge_record, holding, lines, place, write};
 
 const HIDDEN: &str = "held-0001";
 const SHOWN: &str = "open-0002";
@@ -21,136 +21,6 @@ const SHOWN: &str = "open-0002";
 const MARKER: &str = "leakedword \u{2E0E}";
 const RARE: &[u8] = "\u{2E0E}".as_bytes();
 const WAIT: Duration = Duration::from_secs(5);
-
-fn write(path: &Path, text: &str) {
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, text).unwrap();
-}
-
-fn lines(records: &[Value]) -> String {
-    records
-        .iter()
-        .map(|record| record.to_string() + "\n")
-        .collect()
-}
-
-fn claude(ctx: &Context, id: &str, text: &str) -> PathBuf {
-    let path = ctx
-        .roots
-        .claude_projects
-        .join(format!("app-{id}/{id}.jsonl"));
-    let record = json!({"type":"user","sessionId":id,"uuid":"u1","cwd":"/fixture/project","timestamp":"2026-08-10T10:00:00Z","message":{"role":"user","content":text}});
-    write(&path, &lines(&[record]));
-    path
-}
-
-struct Placed {
-    files: Vec<PathBuf>,
-    folder: PathBuf,
-}
-
-fn in_folder(file: PathBuf) -> Placed {
-    let folder = file.parent().unwrap().to_owned();
-    Placed {
-        files: vec![file],
-        folder,
-    }
-}
-
-fn place(ctx: &Context, agent: Agent, id: &str, text: &str) -> Placed {
-    let named = |root: &Path| root.join(format!("app-{id}/{id}.jsonl"));
-    let stamp = "2026-08-10T10:00:00Z";
-    match agent {
-        Agent::Claude => in_folder(claude(ctx, id, text)),
-        Agent::Codex => {
-            let path = named(&ctx.roots.codex_sessions);
-            write(
-                &path,
-                &lines(&[
-                    json!({"type":"session_meta","timestamp":stamp,"payload":{"id":id,"cwd":"/fixture/project"}}),
-                    json!({"type":"response_item","timestamp":stamp,"payload":{"type":"message","role":"user","content":text}}),
-                ]),
-            );
-            in_folder(path)
-        }
-        Agent::Droid => {
-            let path = named(&ctx.roots.droid_sessions);
-            write(
-                &path,
-                &lines(&[
-                    json!({"type":"session_start","id":id,"title":"Droid title","cwd":"/fixture/project"}),
-                    json!({"type":"message","id":"m1","timestamp":stamp,"message":{"role":"user","content":[{"type":"text","text":text}]}}),
-                ]),
-            );
-            in_folder(path)
-        }
-        Agent::Pi => {
-            let path = named(&ctx.roots.pi_sessions);
-            write(
-                &path,
-                &lines(&[
-                    json!({"type":"session","id":id,"cwd":"/fixture/project","timestamp":stamp}),
-                    json!({"type":"message","id":"m1","timestamp":stamp,"message":{"role":"user","content":text}}),
-                ]),
-            );
-            in_folder(path)
-        }
-        Agent::Cursor => {
-            let folder = ctx.roots.cursor_projects.join(format!("app-{id}"));
-            let path = folder.join(format!("agent-transcripts/{id}/{id}.jsonl"));
-            write(
-                &path,
-                &lines(&[
-                    json!({"role":"user","message":{"content":[{"type":"text","text":text}]}}),
-                ]),
-            );
-            let meta = ctx.roots.cursor_chats.join(format!("hash/{id}/meta.json"));
-            write(&meta, &json!({"cwd":"/fixture/project","title":"Cursor title","createdAtMs":1_786_356_000_000_i64,"updatedAtMs":1_786_356_000_000_i64}).to_string());
-            Placed {
-                files: vec![path, meta],
-                folder,
-            }
-        }
-        Agent::Antigravity => {
-            let root = &ctx.roots.antigravity_data;
-            let store = if root.exists() {
-                Connection::open(root.join("conversation_summaries.db")).unwrap()
-            } else {
-                support::antigravity_summary(ctx)
-            };
-            support::antigravity_legacy(ctx, &store, id, text);
-            let folder = root.join("brain").join(id);
-            Placed {
-                files: vec![
-                    folder.join(".system_generated/logs/transcript_full.jsonl"),
-                    root.join(format!("conversations/{id}.pb")),
-                ],
-                folder,
-            }
-        }
-        Agent::Devin => {
-            let path = &ctx.roots.devin_sessions_db;
-            let store = if path.exists() {
-                Connection::open(path).unwrap()
-            } else {
-                support::devin_store(ctx)
-            };
-            support::devin_session(&store, id, text);
-            in_folder(path.clone())
-        }
-        Agent::Opencode => {
-            let path = &ctx.roots.opencode_db;
-            let store = if path.exists() {
-                Connection::open(path).unwrap()
-            } else {
-                support::opencode_store(ctx)
-            };
-            support::opencode_session(&store, id, text);
-            in_folder(path.clone())
-        }
-        _ => panic!("missing agent fixture"),
-    }
-}
 
 const fn shares_a_database(agent: Agent) -> bool {
     matches!(agent, Agent::Devin | Agent::Opencode)
@@ -2766,7 +2636,7 @@ fn adding_a_codex_title_file_rereads_codex_without_excluded_titles_while_reusing
 }
 
 #[test]
-fn adding_an_exclusion_rereads_partial_sessions_while_reusing_fresh_ones() {
+fn adding_an_exclusion_reuses_partial_and_fresh_sessions() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = support::context(dir.path());
     claude(&ctx, SHOWN, "harmless fresh");
@@ -2786,7 +2656,7 @@ fn adding_an_exclusion_rereads_partial_sessions_while_reusing_fresh_ones() {
     let refreshed = index_all(&grown);
     assert!(refreshed.incomplete);
     let stats = refreshed.data.unwrap();
-    assert_eq!((stats.reused, stats.reparsed), (1, 1));
+    assert_eq!((stats.reused, stats.reparsed), (2, 0));
 }
 
 #[test]
@@ -3132,39 +3002,33 @@ fn cross_policy_live_search_exact_entries_and_append_resume_reuse_unaffected_row
 }
 
 #[test]
-fn removing_an_exclusion_or_retargeting_a_symlink_forces_a_reread() {
+fn retargeting_a_listed_symlink_changes_what_is_left_out() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = support::context(dir.path());
+    let [first, second] = ["first-0001", "second-0002"]
+        .map(|id| claude(&ctx, id, "harmless").parent().unwrap().to_owned());
     claude(&ctx, SHOWN, "harmless");
-
-    let two = holding_ids(&ctx, &["held-1", "held-2"]);
-    assert_eq!(index_all(&two).data.unwrap().reparsed, 1);
-
-    let one = holding_ids(&ctx, &["held-1"]);
-    let removed = index_all(&one).data.unwrap();
-    assert_eq!((removed.reused, removed.reparsed), (0, 1));
-
-    let folder_a = dir.path().join("folder-a");
-    let folder_b = dir.path().join("folder-b");
-    fs::create_dir_all(&folder_a).unwrap();
-    fs::create_dir_all(&folder_b).unwrap();
     let alias = dir.path().join("alias");
-    std::os::unix::fs::symlink(&folder_a, &alias).unwrap();
-
-    let via_alias = ctx.clone().with_exclusions(list(&[], &[&alias]));
-    assert_eq!(index_all(&via_alias).data.unwrap().reparsed, 1);
-
-    let intact_alias_plus_id = ctx
-        .clone()
-        .with_exclusions(list(&["claude:extra-held".into()], &[&alias]));
-    let kept = index_all(&intact_alias_plus_id).data.unwrap();
-    assert_eq!((kept.reused, kept.reparsed), (1, 0));
+    std::os::unix::fs::symlink(&first, &alias).unwrap();
+    let through_alias = || {
+        let listing = ctx.clone().with_exclusions(list(&[], &[&alias]));
+        let stats = index_all(&listing).data.unwrap();
+        let mut found = hits(&listing, Agent::Claude, "harmless").data.unwrap();
+        found.sort();
+        (stats.reused, stats.reparsed, found)
+    };
+    assert_eq!(
+        through_alias(),
+        (0, 2, vec![SHOWN.into(), "second-0002".into()])
+    );
 
     fs::remove_file(&alias).unwrap();
-    std::os::unix::fs::symlink(&folder_b, &alias).unwrap();
-    let direct_target = ctx.with_exclusions(list(&["claude:extra-held".into()], &[&folder_a]));
-    let retargeted = index_all(&direct_target).data.unwrap();
-    assert_eq!((retargeted.reused, retargeted.reparsed), (0, 1));
+    std::os::unix::fs::symlink(&second, &alias).unwrap();
+
+    assert_eq!(
+        through_alias(),
+        (1, 1, vec!["first-0001".into(), SHOWN.into()])
+    );
 }
 
 #[test]

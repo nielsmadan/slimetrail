@@ -1,5 +1,5 @@
 use rusqlite::{Connection, params};
-use serde_json::json;
+use serde_json::{Value, json};
 use slimetrail::{
     Agent, CaseMode, Context, Coverage, Entry, EntryFilter, Filter, Observer, QuerySet,
     RefreshEvent, Roots, SearchMode, SearchOptions, Session, SessionKey, Sort, TitleOrigin,
@@ -242,6 +242,147 @@ pub(crate) fn devin_session(store: &Connection, id: &str, text: &str) {
             params![id, chat.to_string()],
         )
         .unwrap();
+}
+
+pub(crate) fn write(path: &Path, text: &str) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, text).unwrap();
+}
+
+pub(crate) fn lines(records: &[Value]) -> String {
+    records
+        .iter()
+        .map(|record| record.to_string() + "\n")
+        .collect()
+}
+
+pub(crate) fn claude(ctx: &Context, id: &str, text: &str) -> PathBuf {
+    let path = ctx
+        .roots
+        .claude_projects
+        .join(format!("app-{id}/{id}.jsonl"));
+    let record = json!({"type":"user","sessionId":id,"uuid":"u1","cwd":"/fixture/project","timestamp":"2026-08-10T10:00:00Z","message":{"role":"user","content":text}});
+    write(&path, &lines(&[record]));
+    path
+}
+
+pub(crate) fn set_mtime(path: &Path, time: std::time::SystemTime) {
+    let file = fs::File::options().write(true).open(path).unwrap();
+    file.set_modified(time).unwrap();
+}
+
+/// The database that all Antigravity conversations share, created if it is missing.
+pub(crate) fn summaries(ctx: &Context) -> Connection {
+    let path = ctx.roots.antigravity_data.join("conversation_summaries.db");
+    if path.exists() {
+        Connection::open(path).unwrap()
+    } else {
+        antigravity_summary(ctx)
+    }
+}
+
+pub(crate) struct Placed {
+    pub(crate) files: Vec<PathBuf>,
+    pub(crate) folder: PathBuf,
+}
+
+fn in_folder(file: PathBuf) -> Placed {
+    let folder = file.parent().unwrap().to_owned();
+    Placed {
+        files: vec![file],
+        folder,
+    }
+}
+
+pub(crate) fn place(ctx: &Context, agent: Agent, id: &str, text: &str) -> Placed {
+    let named = |root: &Path| root.join(format!("app-{id}/{id}.jsonl"));
+    let stamp = "2026-08-10T10:00:00Z";
+    match agent {
+        Agent::Claude => in_folder(claude(ctx, id, text)),
+        Agent::Codex => {
+            let path = named(&ctx.roots.codex_sessions);
+            write(
+                &path,
+                &lines(&[
+                    json!({"type":"session_meta","timestamp":stamp,"payload":{"id":id,"cwd":"/fixture/project"}}),
+                    json!({"type":"response_item","timestamp":stamp,"payload":{"type":"message","role":"user","content":text}}),
+                ]),
+            );
+            in_folder(path)
+        }
+        Agent::Droid => {
+            let path = named(&ctx.roots.droid_sessions);
+            write(
+                &path,
+                &lines(&[
+                    json!({"type":"session_start","id":id,"title":"Droid title","cwd":"/fixture/project"}),
+                    json!({"type":"message","id":"m1","timestamp":stamp,"message":{"role":"user","content":[{"type":"text","text":text}]}}),
+                ]),
+            );
+            in_folder(path)
+        }
+        Agent::Pi => {
+            let path = named(&ctx.roots.pi_sessions);
+            write(
+                &path,
+                &lines(&[
+                    json!({"type":"session","id":id,"cwd":"/fixture/project","timestamp":stamp}),
+                    json!({"type":"message","id":"m1","timestamp":stamp,"message":{"role":"user","content":text}}),
+                ]),
+            );
+            in_folder(path)
+        }
+        Agent::Cursor => {
+            let folder = ctx.roots.cursor_projects.join(format!("app-{id}"));
+            let path = folder.join(format!("agent-transcripts/{id}/{id}.jsonl"));
+            write(
+                &path,
+                &lines(&[
+                    json!({"role":"user","message":{"content":[{"type":"text","text":text}]}}),
+                ]),
+            );
+            let meta = ctx.roots.cursor_chats.join(format!("hash/{id}/meta.json"));
+            write(&meta, &json!({"cwd":"/fixture/project","title":"Cursor title","createdAtMs":1_786_356_000_000_i64,"updatedAtMs":1_786_356_000_000_i64}).to_string());
+            Placed {
+                files: vec![path, meta],
+                folder,
+            }
+        }
+        Agent::Antigravity => {
+            let root = &ctx.roots.antigravity_data;
+            let store = summaries(ctx);
+            antigravity_legacy(ctx, &store, id, text);
+            let folder = root.join("brain").join(id);
+            Placed {
+                files: vec![
+                    folder.join(".system_generated/logs/transcript_full.jsonl"),
+                    root.join(format!("conversations/{id}.pb")),
+                ],
+                folder,
+            }
+        }
+        Agent::Devin => {
+            let path = &ctx.roots.devin_sessions_db;
+            let store = if path.exists() {
+                Connection::open(path).unwrap()
+            } else {
+                devin_store(ctx)
+            };
+            devin_session(&store, id, text);
+            in_folder(path.clone())
+        }
+        Agent::Opencode => {
+            let path = &ctx.roots.opencode_db;
+            let store = if path.exists() {
+                Connection::open(path).unwrap()
+            } else {
+                opencode_store(ctx)
+            };
+            opencode_session(&store, id, text);
+            in_folder(path.clone())
+        }
+        _ => panic!("missing agent fixture"),
+    }
 }
 
 pub(crate) struct ContextBuilder {
