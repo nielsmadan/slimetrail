@@ -25,6 +25,19 @@ pub(crate) struct LiveSessions<T> {
     pub(crate) dirty_agents: BTreeSet<Agent>,
 }
 
+/// A session to read from its source.
+struct Pending {
+    raw: RawSession,
+    resume: Option<Resume>,
+    stored: Option<store::StoredResult>,
+}
+
+enum Scanned<T> {
+    Read(Box<ParsedSession>, Live<T>),
+    Unread,
+    Excluded,
+}
+
 impl IndexSession {
     pub(crate) fn search_inventory<T: Default>(
         &mut self,
@@ -74,25 +87,33 @@ impl IndexSession {
             let cold = !indexed_agents.contains(&reader.agent());
             let (mut snapshots, transcripts): (Vec<_>, Vec<_>) = changed
                 .into_iter()
-                .partition(|(raw, _)| raw.snapshot.is_some());
-            files.extend(transcripts.into_iter().map(|raw| (i, cold, raw)));
+                .partition(|pending| pending.raw.snapshot.is_some());
+            files.extend(transcripts.into_iter().map(|pending| (i, cold, pending)));
             if cold {
-                snapshots.sort_by_cached_key(|(raw, _)| recent_source(reader.as_ref(), raw));
+                snapshots
+                    .sort_by_cached_key(|pending| recent_source(reader.as_ref(), &pending.raw));
             }
-            for raw in snapshots {
-                inventory.scan(self, reader.as_ref(), raw, cold, &collect, &mut admit)?;
+            for pending in snapshots {
+                inventory.scan(self, reader.as_ref(), pending, cold, &collect, &mut admit)?;
             }
         }
         if files.iter().any(|(_, cold, _)| *cold) {
-            files.sort_by_cached_key(|(i, cold, raw)| {
+            files.sort_by_cached_key(|(i, cold, pending)| {
                 (
                     !cold,
-                    cold.then(|| recent_source(readers[*i].as_ref(), &raw.0)),
+                    cold.then(|| recent_source(readers[*i].as_ref(), &pending.raw)),
                 )
             });
         }
-        for (i, cold, raw) in files {
-            inventory.scan(self, readers[i].as_ref(), raw, cold, &collect, &mut admit)?;
+        for (i, cold, pending) in files {
+            inventory.scan(
+                self,
+                readers[i].as_ref(),
+                pending,
+                cold,
+                &collect,
+                &mut admit,
+            )?;
         }
         inventory.retries.clear();
         Ok(inventory)
@@ -155,33 +176,48 @@ impl<T: Default> Inventory<T> {
         &mut self,
         index: &IndexSession,
         reader: &dyn Source,
-        (raw, resume): (RawSession, Option<Resume>),
+        Pending {
+            raw,
+            resume,
+            mut stored,
+        }: Pending,
         cold: bool,
         collect: &impl Fn(&mut T, Entry),
         admit: &mut impl FnMut(Session, Live<T>, bool) -> Option<(Session, Live<T>)>,
     ) -> Result<()> {
-        let mut result = parse(reader, &raw, resume.as_ref(), collect)?;
-        if result.is_none()
-            && let (Some(live), _) = refresh::rediscover(
+        let mut result = parse(reader, &raw, resume.as_ref(), stored.is_some(), collect)?;
+        if matches!(result, Scanned::Excluded) {
+            stored = None;
+        }
+        let settled = matches!(result, Scanned::Read(..))
+            || stored.is_some() && refresh::keeps_unchecked(index);
+        if !settled {
+            let (live, _) = refresh::rediscover(
                 index,
                 reader,
                 &raw,
                 &mut self.diagnostics,
                 resume.is_some().then_some(&mut self.retries),
-            )
-            && live.key == raw.key
-        {
-            result = parse(reader, &live, None, collect)?;
+            );
+            stored = stored.filter(|_| refresh::keeps_stored(&raw, live.as_ref()));
+            if let Some(live) = live.filter(|live| live.key == raw.key) {
+                result = parse(reader, &live, None, stored.is_some(), collect)?;
+            }
         }
-        match result {
-            Some((parsed, live)) => {
+        match (result, stored) {
+            (Scanned::Read(parsed, live), _) => {
                 refresh::extend_diagnostics(&mut self.diagnostics, parsed.diagnostics);
                 if let Some((session, live)) = admit(parsed.session, live, cold) {
                     self.changes.insert(raw.key.clone(), live);
                     self.sessions.insert(raw.key, session);
                 }
             }
-            None => refresh::extend_diagnostics(
+            (Scanned::Unread, Some(mut stored)) => {
+                stored.diagnostics.push(refresh::earlier_result_used(&raw));
+                refresh::extend_diagnostics(&mut self.diagnostics, stored.diagnostics);
+                self.sessions.insert(raw.key, stored.session);
+            }
+            (Scanned::Unread | Scanned::Excluded, _) => refresh::extend_diagnostics(
                 &mut self.diagnostics,
                 [refresh::diagnostic(
                     raw.key.agent,
@@ -199,7 +235,7 @@ impl<T: Default> Inventory<T> {
         index: &IndexSession,
         reader: &dyn Source,
         rebuilding: bool,
-    ) -> Result<Vec<(RawSession, Option<Resume>)>> {
+    ) -> Result<Vec<Pending>> {
         let mut pending = Vec::new();
         let agent = reader.agent();
         let (cached, recheck) = if rebuilding {
@@ -251,7 +287,8 @@ impl<T: Default> Inventory<T> {
         let mut replaced_sources = BTreeSet::new();
         for raw in valid {
             let reusable = cached.reusable(&raw, complete);
-            if reusable {
+            let outdated = cached.is_outdated(&raw, complete);
+            if reusable || outdated {
                 self.take_keepable(index, &raw)?;
             }
             let indexed = self
@@ -261,12 +298,7 @@ impl<T: Default> Inventory<T> {
             if indexed && reusable {
                 refresh::extend_diagnostics(
                     &mut self.diagnostics,
-                    cached
-                        .diagnostics
-                        .get(&raw.source)
-                        .into_iter()
-                        .flatten()
-                        .cloned(),
+                    cached.diagnostics_of(&raw.source),
                 );
                 continue;
             }
@@ -276,18 +308,23 @@ impl<T: Default> Inventory<T> {
             if !indexed && !self.sessions.is_empty() {
                 replaced_sources.insert(raw.source.clone());
             }
-            self.sessions.remove(&raw.key);
-            let resume = if indexed {
-                cached
-                    .resume_state(&raw, &recheck, complete)
-                    .map(|state| Resume {
-                        state,
-                        check: PrefixCheck::Ends,
-                    })
-            } else {
-                None
-            };
-            pending.push((raw, resume));
+            let stored = self
+                .sessions
+                .remove(&raw.key)
+                .filter(|_| indexed)
+                .and_then(|session| cached.stored_result(&raw, session, complete));
+            let resume = indexed
+                .then(|| cached.resume_state(&raw, &recheck, complete))
+                .flatten()
+                .map(|state| Resume {
+                    state,
+                    check: PrefixCheck::Ends,
+                });
+            pending.push(Pending {
+                raw,
+                resume,
+                stored,
+            });
         }
         let gone = self.retain_current(index, agent, complete, &seen, &replaced_sources);
         if !rebuilding {
@@ -375,22 +412,68 @@ fn parse<T: Default>(
     reader: &dyn Source,
     raw: &RawSession,
     resume: Option<&Resume>,
+    hold: bool,
     collect: &impl Fn(&mut T, Entry),
-) -> Result<Option<(ParsedSession, Live<T>)>> {
+) -> Result<Scanned<T>> {
     let prefix = resume.map_or(0, |r| r.state.entries);
     let mut tail = T::default();
-    let result = refresh::parse_verified(reader, raw, resume, false, &mut |entry| {
+    let result = refresh::parse_checked(reader, raw, resume, false, &mut |entry| {
         collect(&mut tail, entry);
         Ok(())
     })?;
-    Ok(result.map(|verified| (verified.parsed, Live { prefix, tail })))
+    Ok(match result.holding(hold) {
+        refresh::ParseCheck::Verified(verified) => {
+            Scanned::Read(Box::new(verified.parsed), Live { prefix, tail })
+        }
+        refresh::ParseCheck::Inconsistent => Scanned::Unread,
+        refresh::ParseCheck::Excluded => Scanned::Excluded,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{RefreshOptions, sources::source_for, testing::context};
+    use crate::{
+        RefreshOptions,
+        sources::source_for,
+        testing::{FAULTY_READS, context, tells_of_kept_result},
+    };
     use std::fs;
+
+    #[test]
+    fn a_search_takes_an_outdated_result_if_its_session_cannot_be_read() {
+        for case in FAULTY_READS {
+            let (name, kept) = (case.name, case.kept);
+            let dir = tempfile::tempdir().unwrap();
+            let key: SessionKey = "antigravity:child".parse().unwrap();
+            let (mut index, reader) = case.prepare(dir.path());
+            index.refreshed = BTreeSet::from([Agent::Antigravity]);
+            let mut inventory = Inventory::<Vec<String>> {
+                sessions: BTreeMap::from([(key.clone(), index.session(&key).unwrap().unwrap())]),
+                changes: BTreeMap::new(),
+                diagnostics: Vec::new(),
+                dirty_agents: BTreeSet::new(),
+                retries: BTreeMap::new(),
+            };
+            let mut pending = inventory.reconcile(&index, &reader, false).unwrap();
+            inventory
+                .scan(
+                    &index,
+                    &reader,
+                    pending.pop().unwrap(),
+                    false,
+                    &|tail, entry| tail.push(entry.text),
+                    &mut |session, live, _| Some((session, live)),
+                )
+                .unwrap();
+
+            assert_eq!(inventory.sessions.contains_key(&key), kept, "{name}");
+            assert_eq!(tells_of_kept_result(&inventory.diagnostics), kept, "{name}");
+            assert!(inventory.changes.is_empty(), "{name}");
+            assert!(!inventory.diagnostics.is_empty(), "{name}");
+            assert_eq!(inventory.dirty_agents, BTreeSet::from([Agent::Antigravity]));
+        }
+    }
 
     #[test]
     fn retry_after_a_rejected_prefix_reports_each_inventory_diagnostic_once() {

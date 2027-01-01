@@ -34,7 +34,12 @@ that update is interrupted or another process is busy, the next search reads the
 the stores again, so nothing is missed.
 
 Indexed sessions stay usable [when the exclusion list changes](excluding.md#use-the-list). An
-unchanged partial session is reused with its diagnostics. The result still exits 1.
+unchanged partial session is reused with its diagnostics. The result still exits 1. After an update
+that can read more of such Antigravity sessions, they are read once more: by `slimetrail index`, by the
+background update after a search, or by `sessions` and `timeline` within [their time
+limit](#refreshes-before-answering). If one cannot be read at that moment, its earlier result is used
+and the next run tries again. With an exclusion list, a session that changed, moved or went missing
+meanwhile is left out until it can be read.
 
 A search on a fresh machine therefore works without building anything first. It checks recently
 modified transcripts first, but a broad query over a large unindexed history can take a while.

@@ -70,6 +70,17 @@ enum Outcome {
     Changed,
     Failed,
     Rejected,
+    Excluded {
+        changed: bool,
+    },
+}
+
+/// One read of a session. `hold` is for `ParseCheck::holding`.
+#[derive(Clone, Copy)]
+struct Reading<'a> {
+    raw: &'a RawSession,
+    resume: Option<&'a Resume>,
+    hold: bool,
 }
 
 pub(super) struct Verified {
@@ -81,6 +92,17 @@ pub(super) enum ParseCheck {
     Verified(Box<Verified>),
     Inconsistent,
     Excluded,
+}
+
+impl ParseCheck {
+    /// With `hold`, a result that asks for a recheck counts as failed, because the stored one is kept
+    /// instead.
+    pub(super) fn holding(self, hold: bool) -> Self {
+        match self {
+            Self::Verified(verified) if hold && verified.parsed.recheck => Self::Inconsistent,
+            check => check,
+        }
+    }
 }
 
 pub(super) fn parse_checked(
@@ -159,25 +181,15 @@ pub(super) fn parse_checked(
     Ok(ParseCheck::Verified(Box::new(Verified { parsed, state })))
 }
 
-pub(super) fn parse_verified(
-    reader: &dyn Source,
-    raw: &RawSession,
-    resume: Option<&Resume>,
-    persist: bool,
-    visit: &mut dyn FnMut(crate::Entry) -> Result<()>,
-) -> Result<Option<Verified>> {
-    match parse_checked(reader, raw, resume, persist, visit)? {
-        ParseCheck::Verified(verified) => Ok(Some(*verified)),
-        ParseCheck::Inconsistent | ParseCheck::Excluded => Ok(None),
-    }
-}
-
 fn ingest_once(
-    checkpoint: Option<&Resume>,
+    Reading {
+        raw,
+        resume: checkpoint,
+        hold,
+    }: Reading<'_>,
     index: &IndexSession,
     writer: &mut Writer,
     source: &dyn Source,
-    raw: &RawSession,
     generation: i64,
     matcher: &mut Option<MultiMatcher<'_>>,
 ) -> Result<Outcome> {
@@ -208,17 +220,26 @@ fn ingest_once(
         None
     };
     prepare_rows(&transaction, index, raw, resume, generation)?;
-    let Some(parsed) = parse_verified(source, raw, checkpoint, true, &mut |entry| {
+    let parsed = match parse_checked(source, raw, checkpoint, true, &mut |entry| {
         store::entry(&transaction, namespace, raw, &entry, coverage)
     })?
-    else {
-        return Ok(if source.drifted(raw) {
-            Outcome::Changed
-        } else if resume.is_some() {
-            Outcome::Rejected
-        } else {
-            Outcome::Failed
-        });
+    .holding(hold)
+    {
+        ParseCheck::Verified(verified) => *verified,
+        ParseCheck::Excluded => {
+            return Ok(Outcome::Excluded {
+                changed: source.drifted(raw),
+            });
+        }
+        ParseCheck::Inconsistent => {
+            return Ok(if source.drifted(raw) {
+                Outcome::Changed
+            } else if resume.is_some() {
+                Outcome::Rejected
+            } else {
+                Outcome::Failed
+            });
+        }
     };
     if let Some((text, judged)) = earlier
         && !parsed.parsed.complete
@@ -292,6 +313,7 @@ fn record(
         (true, false) => SourceStatus::Fresh,
         (false, false) => SourceStatus::Partial,
     };
+    let state = state.or_else(|| store::partial_state(raw.key.agent, status));
     store::source(
         connection,
         index,
@@ -372,7 +394,12 @@ impl Ingested {
 
 enum Step {
     Reuse(Vec<Diagnostic>),
-    Parse(Work, Option<Box<Resume>>),
+    Parse {
+        work: Work,
+        resume: Option<Box<Resume>>,
+        /// The diagnostics of a stored result that stays if the session cannot be read now.
+        stored: Option<Vec<Diagnostic>>,
+    },
 }
 
 enum Inventory {
@@ -420,14 +447,44 @@ const fn spot_checked(cached: &CachedSource) -> bool {
     matches!(&cached.state, Some(SourceState::Append(state)) if state.spot_checked)
 }
 
+pub(super) fn unchanged(raw: &RawSession, cached: &CachedSource) -> bool {
+    cached.key == raw.key
+        && cached.dependencies == raw.dependencies
+        && cached.fingerprint == raw.fingerprint
+}
+
 pub(super) fn reusable(raw: &RawSession, previous: &DiscoveryCache) -> bool {
     raw.snapshot.is_none()
         && previous.by_source.get(&raw.source).is_some_and(|cached| {
-            cached.key == raw.key
-                && cached.dependencies == raw.dependencies
-                && cached.fingerprint == raw.fingerprint
-                && !(previous.verify && spot_checked(cached))
+            unchanged(raw, cached) && !(previous.verify && spot_checked(cached))
         })
+}
+
+fn same_version(a: &RawSession, b: &RawSession) -> bool {
+    a.key == b.key
+        && a.source == b.source
+        && a.dependencies == b.dependencies
+        && a.fingerprint == b.fingerprint
+}
+
+/// Whether a stored result can answer after a failed read without another look at its session.
+pub(super) fn keeps_unchecked(index: &IndexSession) -> bool {
+    index.context.exclusions.is_empty()
+}
+
+/// Whether a stored result can answer after a failed read, given what the next inventory returns. A
+/// session that changed or went missing could be hidden by now.
+pub(super) fn keeps_stored(raw: &RawSession, live: Option<&RawSession>) -> bool {
+    live.is_some_and(|live| same_version(raw, live))
+}
+
+pub(super) fn earlier_result_used(raw: &RawSession) -> Diagnostic {
+    diagnostic(
+        raw.key.agent,
+        Some(raw.source.clone()),
+        "source_unavailable",
+        "Source could not be read again; the earlier result is used",
+    )
 }
 
 pub(super) fn resume_state(
@@ -499,13 +556,7 @@ fn steps(
         .iter()
         .map(|raw| {
             if cached.reusable(raw, complete) {
-                Step::Reuse(
-                    cached
-                        .diagnostics
-                        .get(&raw.source)
-                        .cloned()
-                        .unwrap_or_default(),
-                )
+                Step::Reuse(cached.diagnostics_of(&raw.source))
             } else {
                 let resume = cached.resume_state(raw, recheck, complete).map(|state| {
                     Box::new(Resume {
@@ -513,10 +564,13 @@ fn steps(
                         check: prefix_check(mode),
                     })
                 });
-                Step::Parse(
-                    sizes.work(raw, source.transcript(raw), resume.as_deref(), &mut size),
+                Step::Parse {
+                    work: sizes.work(raw, source.transcript(raw), resume.as_deref(), &mut size),
                     resume,
-                )
+                    stored: cached
+                        .is_outdated(raw, complete)
+                        .then(|| cached.diagnostics_of(&raw.source)),
+                }
             }
         })
         .collect()
@@ -550,7 +604,7 @@ fn plan_agent(
         Inventory::Ready(_, steps) => steps
             .iter()
             .filter_map(|step| match step {
-                Step::Parse(work, _) => Some(*work),
+                Step::Parse { work, .. } => Some(*work),
                 Step::Reuse(_) => None,
             })
             .collect(),
@@ -882,7 +936,7 @@ impl AgentRun {
                 }
                 self.note(diagnostics);
             }
-            Outcome::Changed | Outcome::Failed | Outcome::Rejected => {
+            Outcome::Changed | Outcome::Failed | Outcome::Rejected | Outcome::Excluded { .. } => {
                 self.stats.failed += 1;
                 let failed = diagnostic(
                     raw.key.agent,
@@ -918,11 +972,10 @@ struct Attempt {
 }
 
 fn attempt(
-    resume: Option<&Resume>,
+    reading: Reading<'_>,
     index: &IndexSession,
     writer: &mut Writer,
     source: &dyn Source,
-    raw: &RawSession,
     generation: i64,
     matcher: &mut Option<MultiMatcher<'_>>,
 ) -> Result<Attempt> {
@@ -931,11 +984,11 @@ fn attempt(
         &index.context,
         &index.matcher_roots,
         matcher,
-        &raw.key,
-        &raw.dependencies,
+        &reading.raw.key,
+        &reading.raw.dependencies,
     )?;
-    let resumed = resume.is_some();
-    let outcome = ingest_once(resume, index, writer, source, raw, generation, matcher)?;
+    let resumed = reading.resume.is_some();
+    let outcome = ingest_once(reading, index, writer, source, generation, matcher)?;
     Ok(Attempt {
         outcome,
         resumed,
@@ -952,9 +1005,7 @@ pub(super) fn rediscover(
 ) -> (Option<RawSession>, bool) {
     if let Some(candidates) = retries.as_deref_mut() {
         if let Some(live) = candidates.remove(&raw.key)
-            && live.source == raw.source
-            && live.dependencies == raw.dependencies
-            && live.fingerprint == raw.fingerprint
+            && same_version(&live, raw)
             && !source.drifted(&live)
         {
             return (Some(live), true);
@@ -993,46 +1044,79 @@ struct Settled {
     raw: RawSession,
     attempt: Attempt,
     changed_from: Option<String>,
+    /// The diagnostics of the stored result that stays because the session could not be read.
+    kept: Option<Vec<Diagnostic>>,
 }
 
 fn settle(
     index: &IndexSession,
     writer: &mut Writer,
     source: &dyn Source,
-    (raw, resume): (RawSession, Option<&Resume>),
+    (raw, resume, stored): (RawSession, Option<&Resume>, Option<Vec<Diagnostic>>),
     generation: i64,
     run: &mut AgentRun,
     matcher: &mut Option<MultiMatcher<'_>>,
 ) -> Result<Settled> {
-    let first = attempt(resume, index, writer, source, &raw, generation, matcher)?;
+    let reading = Reading {
+        raw: &raw,
+        resume,
+        hold: stored.is_some(),
+    };
+    let first = attempt(reading, index, writer, source, generation, matcher)?;
     if matches!(first.outcome, Outcome::Stable { .. }) {
         return Ok(Settled {
             raw,
             attempt: first,
             changed_from: None,
+            kept: None,
         });
     }
-    let changed_from = matches!(first.outcome, Outcome::Changed).then(|| raw.source.clone());
+    let changed_from = matches!(
+        first.outcome,
+        Outcome::Changed | Outcome::Excluded { changed: true }
+    )
+    .then(|| raw.source.clone());
+    let stored = stored.filter(|_| !matches!(first.outcome, Outcome::Excluded { .. }));
+    if stored.is_some() && keeps_unchecked(index) {
+        return Ok(Settled {
+            raw,
+            attempt: first,
+            changed_from,
+            kept: stored,
+        });
+    }
     let retries = matches!(first.outcome, Outcome::Rejected).then_some(&mut run.retries);
     let (live, complete) = rediscover(index, source, &raw, &mut run.diagnostics, retries);
     run.enumeration_complete &= complete;
+    let stored = stored.filter(|_| keeps_stored(&raw, live.as_ref()));
     Ok(match live {
         Some(live) => {
             let changed_from = changed_from.or_else(|| {
                 (raw.key != live.key || raw.source != live.source).then(|| raw.source.clone())
             });
-            let retry = attempt(None, index, writer, source, &live, generation, matcher)?;
+            let reading = Reading {
+                raw: &live,
+                resume: None,
+                hold: stored.is_some(),
+            };
+            let retry = attempt(reading, index, writer, source, generation, matcher)?;
+            let unread = !matches!(
+                retry.outcome,
+                Outcome::Stable { .. } | Outcome::Excluded { .. }
+            );
             let micros = first.micros.saturating_add(retry.micros);
             Settled {
                 raw: live,
                 attempt: Attempt { micros, ..retry },
                 changed_from,
+                kept: stored.filter(|_| unread),
             }
         }
         None => Settled {
             raw,
             attempt: first,
             changed_from,
+            kept: None,
         },
     })
 }
@@ -1067,7 +1151,7 @@ fn ingest_agent(
     for (raw, step) in discovery.sessions.into_iter().zip(steps) {
         run.seen.insert(raw.source.clone());
         if raw.key.agent != agent || !identities.insert(raw.key.id.clone()) {
-            if let Step::Parse(work, _) = step {
+            if let Step::Parse { work, .. } = step {
                 tracker.advance(work.parsed());
             }
             run.enumeration_complete = false;
@@ -1080,12 +1164,16 @@ fn ingest_agent(
             ));
             continue;
         }
-        let (work, resume) = match step {
+        let (work, resume, stored) = match step {
             Step::Reuse(diagnostics) => {
                 run.reuse(raw.source, diagnostics);
                 continue;
             }
-            Step::Parse(work, resume) => (work, resume),
+            Step::Parse {
+                work,
+                resume,
+                stored,
+            } => (work, resume, stored),
         };
         if matcher.is_none() {
             drop(matcher);
@@ -1100,7 +1188,7 @@ fn ingest_agent(
             index,
             writer,
             source,
-            (raw, resume.as_deref()),
+            (raw, resume.as_deref(), stored),
             generation,
             &mut run,
             &mut matcher,
@@ -1115,14 +1203,19 @@ fn ingest_agent(
             ));
             run.seen.insert(settled.raw.source.clone());
         }
-        run.record(
-            writer,
-            index,
-            &settled.raw,
-            generation,
-            &mut matcher,
-            (work, settled.attempt),
-        )?;
+        if let Some(mut diagnostics) = settled.kept {
+            diagnostics.push(earlier_result_used(&settled.raw));
+            run.reuse(settled.raw.source, diagnostics);
+        } else {
+            run.record(
+                writer,
+                index,
+                &settled.raw,
+                generation,
+                &mut matcher,
+                (work, settled.attempt),
+            )?;
+        }
         writer.cleared.save_drops(&writer.connection)?;
         tracker.advance(work.parsed());
     }
@@ -1282,7 +1375,7 @@ mod tests {
     use super::*;
     use crate::{
         Context, Entry, SessionKey, sources,
-        testing::{context, context_at, devin_store},
+        testing::{FAULTY_READS, context, context_at, devin_store, tells_of_kept_result},
     };
     use std::{
         fs,
@@ -1290,6 +1383,48 @@ mod tests {
         sync::atomic::{AtomicUsize, Ordering::Relaxed},
         sync::{Arc, Mutex, atomic::AtomicBool},
     };
+
+    #[test]
+    fn an_outdated_result_stays_until_its_session_can_be_read() {
+        for case in FAULTY_READS {
+            let (name, kept) = (case.name, case.kept);
+            let dir = tempfile::tempdir().unwrap();
+            let key: SessionKey = "antigravity:child".parse().unwrap();
+            let (mut index, reader) = case.prepare(dir.path());
+            let readers: Vec<Box<dyn Source>> = vec![Box::new(reader)];
+            let agents = BTreeSet::from([Agent::Antigravity]);
+            let done = index
+                .refresh_from(
+                    &agents,
+                    &RefreshOptions::QUERY,
+                    readers,
+                    scrub::Drops::Clear,
+                )
+                .unwrap()
+                .status;
+
+            assert!(done.incomplete, "{name}");
+            assert_eq!(index.session(&key).unwrap().is_some(), kept, "{name}");
+            if !kept {
+                continue;
+            }
+            let stats = done.data.unwrap();
+            assert_eq!((stats.reused, stats.reparsed), (1, 0), "{name}");
+            assert!(tells_of_kept_result(&done.diagnostics), "{name}");
+            let mut texts = Vec::new();
+            index
+                .visit_entries(&key, &mut |entry| {
+                    texts.push(entry.text);
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(texts, ["native prompt"], "{name}");
+
+            let again = index.refresh(&agents, &RefreshOptions::QUERY).unwrap();
+            assert!(!again.incomplete, "{name}");
+            assert_eq!(again.data.unwrap().reparsed, 1, "{name}");
+        }
+    }
 
     struct ChangingSource {
         reader: Box<dyn Source>,
@@ -1587,7 +1722,7 @@ mod tests {
     #[test]
     fn old_text_that_was_not_judged_is_cleared_after_a_failed_read() {
         let dir = tempfile::tempdir().unwrap();
-        let (ctx, _) = crate::index::exact::tests::antigravity_store(dir.path());
+        let (ctx, _) = crate::testing::antigravity_store(dir.path());
         let path = ctx.roots.antigravity_data.join("conversations/child.db");
         let agents = BTreeSet::from([Agent::Antigravity]);
         let plain = ctx.clone().with_exclusions(crate::Exclusions::default());
@@ -1627,7 +1762,7 @@ mod tests {
     #[test]
     fn old_text_of_a_file_that_moved_to_a_listed_path_is_cleared() {
         let dir = tempfile::tempdir().unwrap();
-        let (ctx, summaries) = crate::index::exact::tests::antigravity_store(dir.path());
+        let (ctx, summaries) = crate::testing::antigravity_store(dir.path());
         // The conversation is then gone for the second attempt, not found from its summary.
         Connection::open(summaries)
             .unwrap()
@@ -1798,7 +1933,7 @@ mod tests {
         );
         let reader = sources::source_for(&ctx.discovery(), Agent::Claude).unwrap();
         let found = reader.discover(&ctx.discovery()).unwrap();
-        let result = parse_verified(reader.as_ref(), &found.sessions[0], None, true, &mut |_| {
+        let result = parse_checked(reader.as_ref(), &found.sessions[0], None, true, &mut |_| {
             Err(Error::Sqlite(rusqlite::Error::InvalidQuery))
         });
         assert!(matches!(

@@ -60,14 +60,15 @@ treat missing data from a partial result as proof that something does not exist.
 | `coverage_rebuild_pending` | A coverage change was interrupted. `sessions` and `timeline` report it with exit 1 until `slimetrail index` completes the rebuild; retrying does not clear it. | Search scans the stores instead and reports it as informational. |
 | `unsupported_legacy_store` | The selected OpenCode store uses the 1.x format. | Start OpenCode 2 to migrate the store. |
 | `migration_pending` | The OpenCode move to the 2.x schema is unfinished. | OpenCode 2.x rows remain available; start OpenCode 2 to complete migration. |
-| `unsupported_transcript` | Available records cannot establish complete transcript coverage, including opaque Antigravity CLI histories and unverifiable export supplements. | Returns available text with exit 1. |
+| `unsupported_transcript` | Available records cannot establish complete transcript coverage, including opaque Antigravity CLI histories, unverifiable export supplements and steps whose content Antigravity has cleared. | Returns available text with exit 1. |
 | `source_unavailable`, `metadata_unavailable` | A store, file or metadata source could not be read consistently. | Names the agent and source when known. A damaged Antigravity database can yield entries from exports or an empty conversation. |
 | `incomplete_inventory` | The sessions of a store could not all be listed, or indexed sessions whose files cannot be seen were left out while a deleted session is [being cleared](excluding.md#when-a-session-disappears-from-its-store). | Other known sessions are kept. |
 | `duplicate_identity` | Two live sources in the same agent share one session ID, for example across configured `[stores]` folders. | Keeps results incomplete (exit 1) rather than crashing or silently dropping a session. |
 | `malformed_records`, `malformed_metadata` | The reader found invalid records or metadata. | Returns usable data. A malformed native Antigravity step can leave a conversation with zero entries. |
 
 An unreadable or malformed Codex title index produces one shared diagnostic. A cached partial
-session keeps its diagnostics and exit 1 until the source changes or a required recheck succeeds.
+session keeps its diagnostics and exit 1 until the source changes, a required recheck succeeds or an
+updated Antigravity reader reads it again.
 
 When nothing selected has data to answer from, `data` is the command's empty shape: `{"count": 0,
 "sessions": []}` for `sessions`, `{"sessions": [], "daily_active_minutes": {}}` for `timeline`.

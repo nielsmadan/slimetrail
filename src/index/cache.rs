@@ -21,6 +21,7 @@ pub(super) struct Resume {
 pub enum SourceState {
     Append(AppendState),
     Content { sha256: String },
+    PartialAntigravity { reader: u32 },
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CachedSource {

@@ -154,11 +154,12 @@ otherwise the caller's coverage, so the first build's coverage choice applies.
 `src/index/cache.rs` supplies Slugline with a `DiscoveryLookup` for the current namespace. Reuse
 requires the same source, key, dependencies and fingerprint, with no pending recheck or attached
 snapshot. A row last read under another exclusion list has to meet [further
-conditions](#reuse-under-another-list). A stable partial parse can be reused. Slimetrail replays
-its diagnostics and the result stays incomplete. Full refreshes also verify database content
+conditions](#reuse-under-another-list). A stable partial parse can be reused, for Antigravity [only if
+the current reader made it](#partial-sessions-of-an-older-reader). Slimetrail replays its
+diagnostics and the result stays incomplete. Full refreshes also verify database content
 hashes and revisit [spot-checked prefixes](#append-mode).
 
-`src/index/refresh.rs` streams each changed source into a savepoint. `parse_verified` checks the
+`src/index/refresh.rs` streams each changed source into a savepoint. `parse_checked` checks the
 key, source and consecutive entry indexes. The file named by `Source::transcript` must keep its
 device and inode and either grow or keep its size, mtime and ctime across the parse. For a growing
 file, retaining the discovery fingerprint lets the next refresh pick up later writes. Database
@@ -175,8 +176,29 @@ a complete retry inventory for files with no separate title mark. Each later ret
 source, dependencies, fingerprint and reader's drift test before using that inventory. Sessions
 with title marks get fresh discovery. A changed identity or source drift, such as a
 Codex rollout decompressing during refresh, can produce `source_changed` and another inventory
-check on the next run. Repeated failure gives `source_unavailable` and hides the previous entries.
+check on the next run. Repeated failure gives `source_unavailable` and hides the previous entries, except
+for a [partial session of an older reader](#partial-sessions-of-an-older-reader).
 Callback failures such as index write errors propagate directly.
+
+### Partial sessions of an older reader
+
+A new Slugline version can read more of an Antigravity session that an earlier one read in part,
+although none of its files changed. `sources.state` therefore holds the number of the reader,
+`ANTIGRAVITY_READER_VERSION`, for each Antigravity row that stays partial. `store::cache` withholds a partial
+row without that number, or with a lower one, from reuse, so the session is read once more. If it
+stays partial, it gets the number and is reused from then on. Complete rows and rows of other agents
+carry no number and are not affected.
+
+Builds that do not know the number overwrite `state` whenever they write a row, and leave it alone when
+they reuse one. So a number always belongs to the text beside it, and several builds can share an index.
+
+The stored result stays, without the number, if the new read fails or asks for a recheck. Searches,
+`read` and `entries` also answer from it. Each of them adds `source_unavailable` to the stored
+diagnostics, and the next run tries again. Without an exclusion list, the failed read is not retried
+in the same run. The result does not stay if the reader reports the session as excluded. With an
+exclusion list, it stays only if another inventory returns the session unchanged, because one that
+changed, moved or went missing could be hidden by now. After that check the session is read once
+more.
 
 ## Excluded sessions
 
@@ -389,7 +411,8 @@ same source-overlap check as an index.
 ## Append mode
 
 Plain Claude, Codex, Droid and Pi JSONL supports append checkpoints. `sources.state` wraps a
-Slugline `AppendState` or a database content hash in a versioned envelope. The checkpoint stores
+Slugline `AppendState`, a database content hash or the [reader number of a partial Antigravity
+session](#partial-sessions-of-an-older-reader) in a versioned envelope. The checkpoint stores
 the byte offset through the last newline, line and entry counts, malformed-line count, session
 metadata, file identity, companion fingerprint and SHA-256 digests of 1 MiB chunks. It also
 tracks whether any prefix bytes still need a full check. A zero-byte, undecodable or outdated
