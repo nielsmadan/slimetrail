@@ -23,16 +23,17 @@ pub(crate) use live::Live;
 pub use schema::{DATABASE, VERSION};
 pub(crate) use scrub::{check as forget_check, forget};
 pub use store::Document;
-pub(crate) use store::{CandidateTerms, Prefilter};
+pub(crate) use store::{CandidateTerms, Event, Prefilter};
 pub(crate) use tail::tail;
 
 use crate::{
-    Agent, Context, Coverage, Diagnostic, Envelope, IndexStats, Observer, RefreshEvent,
-    RefreshMode, RefreshOptions, Result, Roots,
+    Admission, Agent, BuildPolicy, Context, Coverage, Diagnostic, Envelope, IndexStats, Observer,
+    RefreshEvent, RefreshMode, RefreshOptions, Result, Roots,
     exclude::{self, Matches, MultiMatcher},
     sources::{Inventory, Source},
 };
 use rusqlite::Connection;
+use scrub::{Drops, HandedOver};
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
@@ -41,6 +42,29 @@ use std::{
 };
 
 const STAGING: &str = "staging";
+const WRITER_TURN: Duration = Duration::from_millis(250);
+
+/// How a command stopped waiting for its turn to write.
+enum Turn {
+    Locked(File),
+    /// Nobody has to wait for what is left to clear.
+    OnlyDrops,
+    Busy,
+}
+
+impl From<Option<File>> for Turn {
+    fn from(lock: Option<File>) -> Self {
+        lock.map_or(Self::Busy, Self::Locked)
+    }
+}
+
+fn limits(mode: RefreshMode) -> scrub::Limits {
+    let wait = lock::default_wait();
+    match mode {
+        RefreshMode::Query => scrub::Limits::query(wait),
+        RefreshMode::Full => scrub::Limits::waiting(wait),
+    }
+}
 
 fn policy_hash(exclusions: &crate::Exclusions) -> Result<String> {
     use sha2::Digest;
@@ -99,24 +123,40 @@ pub struct IndexSession {
     antigravity_refs: bool,
     hidden: RefCell<Option<lineage::Hidden>>,
     deferred_antigravity: Option<BTreeSet<String>>,
+    /// Sources whose rows a refresh would keep under this list, although another one is their stamp.
+    keepable: RefCell<BTreeSet<String>>,
 
     excluded: Cell<bool>,
     matches: RefCell<Matches>,
     lease: lock::Lease,
     keeps_lease: bool,
     limits: scrub::Limits,
+    /// What only drops left behind is still being cleared, in another process.
+    clearing: bool,
 }
 
 pub(crate) struct Refreshed {
     pub(crate) status: Envelope<IndexStats>,
-    pub(crate) available: bool,
+    pub(crate) rows: Rows,
+}
+
+/// Where a command finds its answer after a refresh.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Rows {
+    Unavailable,
+    Indexed,
+    /// Nothing was written, so the caller reads what changed from the sources, as a search does, but
+    /// not for the agents whose changes exceed the build limit.
+    Live {
+        over_limit: BTreeSet<Agent>,
+    },
 }
 
 impl Refreshed {
-    const fn available(status: Envelope<IndexStats>) -> Self {
+    const fn indexed(status: Envelope<IndexStats>) -> Self {
         Self {
             status,
-            available: true,
+            rows: Rows::Indexed,
         }
     }
 }
@@ -150,22 +190,25 @@ impl IndexSession {
     }
 
     pub fn open_with_timeout(ctx: &Context, timeout: Duration) -> Result<Self> {
-        Self::open_within(ctx, scrub::Limits::waiting(timeout), None)
+        let limits = scrub::Limits::waiting(timeout);
+        Self::open_within(ctx, limits, None, Drops::Clear)
     }
 
     pub(crate) fn open_for(ctx: &Context, refresh: &RefreshOptions<'_>) -> Result<Self> {
-        let wait = lock::default_wait();
-        let limits = match refresh.mode {
-            RefreshMode::Query => scrub::Limits::query(wait),
-            RefreshMode::Full => scrub::Limits::waiting(wait),
-        };
-        Self::open_within(ctx, limits, refresh.observer)
+        let drops = Drops::of(refresh);
+        Self::open_within(ctx, limits(refresh.mode), refresh.observer, drops)
+    }
+
+    /// For [`Self::refresh`], which clears drops itself.
+    pub(crate) fn open_to_refresh(ctx: &Context, refresh: &RefreshOptions<'_>) -> Result<Self> {
+        Self::open_within(ctx, limits(refresh.mode), refresh.observer, Drops::Clear)
     }
 
     fn open_within(
         ctx: &Context,
-        limits: scrub::Limits,
+        mut limits: scrub::Limits,
         observer: Option<&dyn Observer>,
+        mut drops: Drops<'_>,
     ) -> Result<Self> {
         let resolved = crate::roots::ResolvedStores::resolve(ctx)?;
         let namespaces = lock::namespaces(ctx, &resolved)?;
@@ -176,13 +219,24 @@ impl IndexSession {
         if std::fs::symlink_metadata(&staging).is_ok() {
             lock::directory(&staging)?;
         }
-        let started = Instant::now();
-        let cleared = scrub::ensure(ctx, &resolved, &directory, limits, observer)?;
-        let limits = limits.after(started.elapsed());
-        let lease = lock::Lease::acquire(&directory, limits.lock_wait(), || {
-            schema::prune(&directory)?;
-            lock::cleanup(&staging)
-        })?;
+        let mut matches = Matches::default();
+        let (lease, clearing) = loop {
+            let started = Instant::now();
+            let ensured = scrub::ensure(ctx, &resolved, &directory, limits, observer, drops)?;
+            matches.add_entries(&ensured.matching);
+            hooks::reached("ensured");
+            let wait = limits.after(started.elapsed()).lock_wait();
+            let lease = lock::Lease::acquire(&directory, wait, || {
+                schema::prune(&directory)?;
+                lock::cleanup(&staging)
+            })?;
+            limits = limits.after(started.elapsed());
+            // Others could write until the lease was taken.
+            if !ensured.in_background || scrub::only_drops(&ctx.exclusions, &directory)? {
+                break (lease, ensured.in_background);
+            }
+            drops = drops.within(limits);
+        };
         let owned = lock::Staging::create(&staging)?;
         lock::sweep(&staging, &owned.path)?;
         let connection = schema::read(&directory, &namespaces)?;
@@ -200,16 +254,18 @@ impl IndexSession {
             context,
 
             excluded: Cell::new(false),
-            matches: RefCell::new(cleared),
+            matches: RefCell::new(matches),
             staging: owned,
             refreshed: BTreeSet::new(),
             stale: BTreeSet::new(),
             antigravity_refs: scrub::lists_antigravity(&ctx.exclusions),
             hidden: RefCell::new(None),
             deferred_antigravity: None,
+            keepable: RefCell::new(BTreeSet::new()),
             lease,
             keeps_lease: false,
             limits,
+            clearing,
         })
     }
 
@@ -234,7 +290,8 @@ impl IndexSession {
         agents: &BTreeSet<Agent>,
         options: &RefreshOptions<'_>,
     ) -> Result<Envelope<IndexStats>> {
-        let status = self.refresh_gated(agents, options)?.status;
+        debug_assert!(!self.clearing);
+        let status = self.refresh_with(agents, options, Drops::Clear)?.status;
         Ok(self.noting_exclusions(status))
     }
 
@@ -294,6 +351,8 @@ impl IndexSession {
                 matches.describe(left_out, &self.context, &self.matcher_roots, &self.resolved);
             envelope.diagnostics.extend(message.map(exclude::note));
         }
+        let clearing = self.clearing.then(clearing_in_background);
+        envelope.diagnostics.extend(clearing);
         envelope
     }
 
@@ -302,8 +361,17 @@ impl IndexSession {
         agents: &BTreeSet<Agent>,
         options: &RefreshOptions<'_>,
     ) -> Result<Refreshed> {
+        self.refresh_with(agents, options, Drops::of(options))
+    }
+
+    fn refresh_with(
+        &mut self,
+        agents: &BTreeSet<Agent>,
+        options: &RefreshOptions<'_>,
+        drops: Drops<'_>,
+    ) -> Result<Refreshed> {
         let readers = multi::registry(&self.context, &self.resolved, agents, &self.staging.path)?;
-        self.refresh_from(agents, options, readers)
+        self.refresh_from(agents, options, readers, drops)
     }
 
     fn refresh_from(
@@ -311,6 +379,7 @@ impl IndexSession {
         agents: &BTreeSet<Agent>,
         options: &RefreshOptions<'_>,
         readers: Vec<Box<dyn Source>>,
+        drops: Drops<'_>,
     ) -> Result<Refreshed> {
         self.unpin()?;
         // A clearing that timed out may have left the lease unlocked.
@@ -318,7 +387,7 @@ impl IndexSession {
         match options.mode {
             RefreshMode::Query => {
                 let since = self.current_seq()?;
-                self.prepare_since(agents, options, readers, since)
+                self.prepare_since(agents, options, readers, since, drops)
             }
             RefreshMode::Full => refresh::full(self, agents, options, readers),
         }
@@ -351,9 +420,31 @@ impl IndexSession {
         options: &RefreshOptions<'_>,
         readers: Vec<Box<dyn Source>>,
         since: i64,
+        drops: Drops<'_>,
     ) -> Result<Refreshed> {
         let started = Instant::now();
-        let writer = self.writer(options.wait, options.observer)?;
+        if self.clearing {
+            return self.answer_live(agents, options, readers, started);
+        }
+        let writer = match (
+            self.wait_for_writer(options.wait, options.observer, drops)?,
+            drops,
+        ) {
+            (Turn::OnlyDrops, Drops::HandOver(observer)) => {
+                let drops = self.leave_clearing_to(observer)?;
+                self.reopen()?;
+                return if self.clearing {
+                    self.answer_live(agents, options, readers, started)
+                } else {
+                    let options = RefreshOptions {
+                        wait: options.wait.saturating_sub(started.elapsed()),
+                        ..*options
+                    };
+                    self.prepare_since(agents, &options, readers, since, drops)
+                };
+            }
+            (turn, _) => self.writer_in(turn)?,
+        };
         let rebuilding = writer.as_ref().is_some_and(|w| w.pending.is_some());
         let Some(mut writer) = writer.filter(|_| !rebuilding) else {
             self.reopen()?;
@@ -367,7 +458,7 @@ impl IndexSession {
             } else {
                 refresh_in_progress()
             };
-            return Ok(Refreshed::available(skipped(vec![busy], started)));
+            return Ok(Refreshed::indexed(skipped(vec![busy], started)));
         };
         writer.persist_coverage()?;
         // A run published by another process may not have had the same exclusions.
@@ -380,12 +471,83 @@ impl IndexSession {
             for &agent in agents {
                 self.mark_refreshed(agent);
             }
-            Refreshed::available(skipped(diagnostics, started))
+            Refreshed::indexed(skipped(diagnostics, started))
         } else {
             refresh::write(self, &mut writer, agents, readers, options, Instant::now())?
         };
-        self.publish(writer, true, options.observer)?;
+        self.publish(writer, true, options.observer, drops)?;
         Ok(result)
+    }
+
+    /// Leaves the index as it is. Agents whose changes exceed the build limit keep their last state.
+    /// Asking for a build would be in vain.
+    fn answer_live(
+        &mut self,
+        agents: &BTreeSet<Agent>,
+        options: &RefreshOptions<'_>,
+        readers: Vec<Box<dyn Source>>,
+        started: Instant,
+    ) -> Result<Refreshed> {
+        self.pin()?;
+        let (over_limit, diagnostics) = if let BuildPolicy::Limit { max_ms, .. } = options.build {
+            let coverage = schema::effective_coverage(&self.connection, self.context.coverage)?;
+            let connection = &self.connection;
+            let planned = refresh::plan(self, connection, agents, readers, options.mode)?;
+            let admitted = refresh::admit(
+                self,
+                connection,
+                planned,
+                (coverage.coverage, coverage.locked),
+                BuildPolicy::Limit {
+                    max_ms,
+                    admission: Admission::PerAgent,
+                },
+            )?;
+            if admitted.unavailable {
+                return Ok(Refreshed {
+                    status: skipped(admitted.diagnostics, started),
+                    rows: Rows::Unavailable,
+                });
+            }
+            (
+                refresh::defer(self, &admitted.over_limit),
+                admitted.diagnostics,
+            )
+        } else {
+            Default::default()
+        };
+        Ok(Refreshed {
+            status: skipped(diagnostics, started),
+            rows: Rows::Live { over_limit },
+        })
+    }
+
+    fn only_drops(&self) -> Result<bool> {
+        scrub::only_drops(&self.context.exclusions, &self.context.index_dir)
+    }
+
+    /// Sets `clearing` if another process takes it on. Returns what to do if drops are left again.
+    /// Afterwards the connection is closed.
+    fn leave_clearing_to<'a>(&mut self, observer: &'a dyn Observer) -> Result<Drops<'a>> {
+        let directory = self.context.index_dir.clone();
+        self.connection = Connection::open_in_memory()?;
+        let started = Instant::now();
+        let handed = scrub::hand_over(
+            &self.context,
+            &directory,
+            &self.lease,
+            self.limits,
+            observer,
+        )?;
+        self.limits = self.limits.after(started.elapsed());
+        self.staging.restore(&directory.join(STAGING))?;
+        self.clearing = matches!(handed, HandedOver::Clearing);
+        Ok(match handed {
+            HandedOver::Clearing | HandedOver::Hidden => {
+                Drops::HandOver(observer).within(self.limits)
+            }
+            HandedOver::Declined => Drops::Clear,
+        })
     }
 
     /// Lets go of the index while it waits: a process that clears it needs it alone at the end, before
@@ -394,7 +556,23 @@ impl IndexSession {
         &mut self,
         wait: Duration,
         observer: Option<&dyn Observer>,
-    ) -> Result<Option<File>> {
+        drops: Drops<'_>,
+    ) -> Result<Turn> {
+        let hands_over = matches!(drops, Drops::HandOver(_));
+        let turn = self.take_turn(wait, observer, hands_over)?;
+        // The last step of a clearing can have kept the proof out of sight.
+        Ok(match turn {
+            Turn::Busy if hands_over && self.only_drops()? => Turn::OnlyDrops,
+            turn => turn,
+        })
+    }
+
+    fn take_turn(
+        &mut self,
+        wait: Duration,
+        observer: Option<&dyn Observer>,
+        hands_over: bool,
+    ) -> Result<Turn> {
         let directory = self.context.index_dir.clone();
         let waiting = || {
             if let Some(observer) = observer {
@@ -402,20 +580,43 @@ impl IndexSession {
             }
         };
         if self.keeps_lease || wait.is_zero() {
-            return lock::writer(&directory, wait, waiting);
+            return lock::writer(&directory, wait, waiting).map(Turn::from);
         }
         if let Some(lock) = lock::writer(&directory, Duration::ZERO, || ())? {
-            return Ok(Some(lock));
+            return Ok(Turn::Locked(lock));
         }
         waiting();
         let started = Instant::now();
         self.connection = Connection::open_in_memory()?;
         self.lease.release(&directory)?;
-        let lock = lock::writer(&directory, wait, || ());
+        let turn = if hands_over && !self.context.exclusions.is_empty() {
+            self.poll_writer(started, wait)
+        } else {
+            lock::writer(&directory, wait, || ()).map(Turn::from)
+        };
         self.take_lease(started, wait)?;
         self.staging.restore(&directory.join(STAGING))?;
         self.reopen()?;
-        lock
+        turn
+    }
+
+    /// Expects no lease. Stops early if only drops are left to clear, for which nobody has to wait.
+    fn poll_writer(&self, started: Instant, wait: Duration) -> Result<Turn> {
+        let directory = &self.context.index_dir;
+        loop {
+            let left = wait.saturating_sub(started.elapsed());
+            let lock = lock::writer(directory, left.min(WRITER_TURN), || ())?;
+            if lock.is_some() || left <= WRITER_TURN {
+                return Ok(lock.into());
+            }
+            if self.lease.resume(directory, Duration::ZERO).is_ok() {
+                let only_drops = self.only_drops();
+                self.lease.release(directory)?;
+                if only_drops? {
+                    return Ok(Turn::OnlyDrops);
+                }
+            }
+        }
     }
 
     /// Waits for what is left of `wait`, or of the session's own limits if that is longer. All the time
@@ -433,12 +634,17 @@ impl IndexSession {
         self.keeps_lease = true;
     }
 
-    fn lock_writer(
+    fn writer(
         &mut self,
         wait: Duration,
         observer: Option<&dyn Observer>,
-    ) -> Result<Option<(File, Connection)>> {
-        let Some(lock) = self.wait_for_writer(wait, observer)? else {
+    ) -> Result<Option<Writer>> {
+        let turn = self.wait_for_writer(wait, observer, Drops::Clear)?;
+        self.writer_in(turn)
+    }
+
+    fn writer_in(&self, turn: Turn) -> Result<Option<Writer>> {
+        let Turn::Locked(lock) = turn else {
             return Ok(None);
         };
         let connection = schema::open(
@@ -446,17 +652,6 @@ impl IndexSession {
             &self.namespaces,
             self.context.coverage,
         )?;
-        Ok(Some((lock, connection)))
-    }
-
-    fn writer(
-        &mut self,
-        wait: Duration,
-        observer: Option<&dyn Observer>,
-    ) -> Result<Option<Writer>> {
-        let Some((lock, connection)) = self.lock_writer(wait, observer)? else {
-            return Ok(None);
-        };
         let effective = schema::effective_coverage(&connection, self.context.coverage)?;
         let cleared = scrub::Cleared::open(&self.context, &connection)?;
         Ok(Some(Writer {
@@ -497,7 +692,8 @@ impl IndexSession {
         self.stale.insert(agent);
     }
 
-    fn clear_again(&mut self, observer: Option<&dyn Observer>) -> Result<()> {
+    /// Returns whether it left drops for another process to clear.
+    fn clear_again(&mut self, observer: Option<&dyn Observer>, drops: Drops<'_>) -> Result<bool> {
         self.connection = Connection::open_in_memory()?;
         let started = Instant::now();
         let cleared = scrub::again(
@@ -506,11 +702,13 @@ impl IndexSession {
             &self.staging,
             self.limits,
             observer,
+            drops,
         );
         self.limits = self.limits.after(started.elapsed());
         let restored = self.staging.restore(&self.context.index_dir.join(STAGING));
-        cleared?;
-        restored
+        let left_drops = cleared?;
+        restored?;
+        Ok(left_drops)
     }
 
     fn publish(
@@ -518,10 +716,17 @@ impl IndexSession {
         writer: Writer,
         pin: bool,
         observer: Option<&dyn Observer>,
+        drops: Drops<'_>,
     ) -> Result<()> {
         let writer = if writer.must_clear(&self.context) {
             drop(writer);
-            self.clear_again(observer)?;
+            let mut drops = drops;
+            while !self.clearing && self.clear_again(observer, drops)? {
+                let Drops::HandOver(other) = drops else {
+                    break;
+                };
+                drops = self.leave_clearing_to(other)?;
+            }
             None
         } else {
             let _ = writer.connection.busy_timeout(Duration::ZERO);
@@ -577,6 +782,15 @@ fn refresh_in_progress() -> Diagnostic {
         source: None,
         code: REFRESH_IN_PROGRESS.into(),
         message: "Another slimetrail process is refreshing the index; results come from the last published index".into(),
+    }
+}
+
+fn clearing_in_background() -> Diagnostic {
+    Diagnostic {
+        agent: None,
+        source: None,
+        code: "index_clearing".into(),
+        message: "Text of deleted sessions is still being cleared from the index in the background; it is not part of this answer. `slimetrail forget --check` with the same exclusion list tells when it is gone".into(),
     }
 }
 
@@ -699,7 +913,13 @@ mod tests {
         );
         let readers = sources::registry_in(&waiting.context.discovery(), &waiting.staging.path);
         let coalesced = waiting
-            .prepare_since(&agents, &RefreshOptions::QUERY, readers, since)
+            .prepare_since(
+                &agents,
+                &RefreshOptions::QUERY,
+                readers,
+                since,
+                Drops::Clear,
+            )
             .unwrap()
             .status;
         assert!(!coalesced.incomplete, "{:?}", coalesced.diagnostics);
@@ -726,7 +946,13 @@ mod tests {
         other.refresh(&agents, &RefreshOptions::QUERY).unwrap();
         let readers = sources::registry_in(&waiting.context.discovery(), &waiting.staging.path);
         let refreshed = waiting
-            .prepare_since(&agents, &RefreshOptions::QUERY, readers, since)
+            .prepare_since(
+                &agents,
+                &RefreshOptions::QUERY,
+                readers,
+                since,
+                Drops::Clear,
+            )
             .unwrap()
             .status;
         assert_eq!(refreshed.data.unwrap().discovered, 1);

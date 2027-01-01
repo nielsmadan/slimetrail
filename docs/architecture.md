@@ -256,7 +256,7 @@ the same steps for all of them:
 A session that waits for `writer.lock` closes its connection and releases `lifecycle.lock` first.
 Otherwise it would keep a clearing process, which has `writer.lock`, from using the index alone. A query
 whose wait ends without the lock answers from the last published index, without listed sessions and
-with `refresh_in_progress`, also if a clearing is under way by then. The background worker keeps `lifecycle.lock` while it waits, up to 5 s: lists
+with `refresh_in_progress`, also if a listed session is being cleared by then. The background worker keeps `lifecycle.lock` while it waits, up to 5 s: lists
 are added to its job only while nobody else uses the index, so it cannot write with an outdated list.
 `forget --check` (up to 5 s) and `IndexSession::verify_integrity` keep it too, and so do sessions of
 older builds. If the index stays busy for 6 s at step 4, clearing therefore hands `writer.lock` back
@@ -282,10 +282,10 @@ entries for database-backed or ancestry-tracked agents (Antigravity, Devin, Open
 unknown agent), and any session ref matching a dropped row's key or dependencies. Dropping a
 vanished file-backed session whose ID and dependencies do not match an ID-only list leaves the
 record intact and skips the rewrite. Whenever the record no longer covers the active list,
-`IndexSession::publish` clears the index again before it answers. If a list only grows and no
+`IndexSession::publish` has the index cleared again. If a list only grows and no
 row matches it, the record keeps the earlier entries, so callers with the earlier list go on while the
-new ones are cleared. Once a row is removed, every caller with a list has to wait for the clearing or
-take part in it. Refreshes with
+new ones are cleared. Once clearing removes a listed row, every caller with a list has to wait for it
+or take part in it. Refreshes with
 exclusions publish sequence 0. A query with a list runs its own refresh. See
 [ADR 0008](decisions/0008-scrub-excluded-sessions-by-rewriting-the-index.md).
 
@@ -326,13 +326,56 @@ needs a complete inventory without diagnostics or duplicate identities. If disco
 the source of an exact read, there is nothing to compare the row with, so it is served only if the
 active list has every entry of the earlier one. Append checkpoints of any known list can be resumed.
 
+Live answers take the same rows from the index: `reconcile` in `live.rs` admits an Antigravity row of
+another list if discovery returned its source and a refresh would reuse it. It then asks for a
+background refresh, which brings the stamp up to date.
+
+### Answers while drops are cleared
+
+Entries that `record_drops` takes out are kept in the additive `pending_drops` table, with the record
+text they were saved beside and the `refresh_seq`. The row counts only while both match. For a drop,
+the shorter record goes to disk first, then the transaction that deletes the rows commits, then
+`save_drops` writes the row. A kill before that leaves no proof, so the next command clears first. If a
+refresh adds a session that matches a pending entry, the record is removed until the smaller row is
+saved. The clearing empties the table after its last record. `scrub::standing` reads both and tells
+three cases apart:
+
+- `Clear`: the record covers the list.
+- `OnlyDrops`: the record and the pending drops together cover it, no row matches it, and
+  `secure_writes` is current.
+- `Unclear`: anything else. The caller clears first.
+
+With `OnlyDrops`, a query calls `Observer::start_clearing`, holding no lock. The CLI queues a job with
+`search_refresh::request_clearing` and starts `refresh-search-index`, whatever the size of the index. If
+the observer says no, the query clears the index itself. That is the default, so library callers wait
+unless they pass an observer that takes the clearing on. The query checks `standing` again once it has
+its lease back, since others can write during the call. If somebody hides the proof just then, it looks
+again what is left (`scrub::hand_over`). `Drops` carries who clears, from the command down to the
+clearing.
+
+The queue counts the workers started since a build that knows this count last cleared the index. After
+three that did not finish, or one that failed, `request_clearing` declines, and the query clears the
+index and shows the error. A worker whose clearing finds the index busy tries again for an hour. Once
+it gives up on a job, it takes only jobs that ask for a clearing, and that one only if asked again, until
+a job ends another way. Other jobs wait for that or for the next worker.
+
+`IndexSession.clearing` then marks the session. It publishes nothing, adds `index_clearing` to the
+answer, and `sessions` and `timeline` take changes from `live_sessions`. The build limit applies as in a
+refresh, but never asks for a build: agents above it keep their last state and get `index_required`.
+For those, and if an inventory is incomplete, `live.rs` leaves out indexed sessions whose file cannot be
+seen any more, with `incomplete_inventory`. `exact.rs` leaves them out as well and returns what the
+source reported. A query that waits for `writer.lock` looks every 250 ms whether only drops are
+left to clear, and stops waiting if so. Full refreshes, `forget`, the worker and the library's `refresh`
+always clear before they report success.
+
 ## Reading without the index
 
 `slimetrail tail` uses `src/index/tail.rs` to read directly from the store. It checks an existing
-index only to clear excluded sessions. It shares selection and parse verification with exact
-reads. It calls `Source::inventory` with the requested key and no lookup. Claude, Codex, Droid
-and Pi check headers of files whose names contain the ID and fall back to the remaining headers
-when none match. Cursor uses the exact file stem. Completeness covers that lookup and parse.
+index only to clear excluded sessions, and leaves drops to the background worker as well. It shares
+selection and parse verification with exact reads. It calls `Source::inventory` with the requested key
+and no lookup. Claude, Codex, Droid and Pi check headers of files whose names contain the ID and fall
+back to the remaining headers when none match. Cursor uses the exact file stem. Completeness covers
+that lookup and parse.
 
 The reader parses from the start to preserve entry indexes. Slimetrail keeps the last N entries
 of the selected kinds in memory. Transient enumeration or parse inconsistencies retry up to six
@@ -423,7 +466,9 @@ in-place clearing resumes. An older binary can also stop while it clears session
 a connection without `secure_delete=ON` updates `refresh_runs`, which those binaries do first. The
 additive `conversation_links` table, created in the same two places as `policies`, is unknown to
 earlier v10 binaries. Its triggers remove the links of a session they add, change or delete, and this
-version checks every row itself before it reports an index as clear.
+version checks every row itself before it reports an index as clear. The additive `pending_drops` table
+holds at most one row and is made void by any write that does not know it, because it names the
+`refresh_seq` and the exact text of `exclusions.json`.
 The JSON protocol uses version 1. Schema,
 reader and search normalization changes that alter existing stored data require a new index
 version.

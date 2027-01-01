@@ -12,9 +12,12 @@ pub(crate) fn tail(
     ctx: &Context,
     key: &SessionKey,
     options: &TailOptions,
+    observer: Option<&dyn crate::Observer>,
 ) -> Result<Envelope<TailResult>> {
     let resolved = crate::roots::ResolvedStores::resolve(ctx)?;
-    scrub::ensure_existing(ctx, &resolved, scrub::Limits::query(lock::default_wait()))?;
+    let limits = scrub::Limits::query(lock::default_wait());
+    let drops = observer.map_or(scrub::Drops::Clear, scrub::Drops::HandOver);
+    let clearing = scrub::ensure_existing(ctx, &resolved, limits, drops)?;
     crate::exclude::check(&ctx.exclusions, key)?;
     let needs_db_staging = matches!(
         key.agent,
@@ -33,7 +36,10 @@ pub(crate) fn tail(
         staging.as_ref().map(|staging| staging.path.as_path()),
     )?;
     let matcher_roots = resolved.matcher_roots(ctx);
-    read(reader.as_ref(), ctx, &matcher_roots, key, options)
+    let mut found = read(reader.as_ref(), ctx, &matcher_roots, key, options)?;
+    let clearing = clearing.then(super::clearing_in_background);
+    found.diagnostics.extend(clearing);
+    Ok(found)
 }
 
 fn snapshot_staging(
@@ -303,7 +309,7 @@ mod tests {
         let (mut ctx, key) = fixture(dir.path());
         let root = &ctx.roots.claude_projects;
         ctx.roots.claude_projects = root.strip_prefix(&ctx.cwd).unwrap().into();
-        let result = tail(&ctx, &key, &options(1)).unwrap();
+        let result = tail(&ctx, &key, &options(1), None).unwrap();
         assert!(!result.incomplete, "{:?}", result.diagnostics);
         assert_eq!(texts(&result.data.unwrap()), ["third"]);
     }

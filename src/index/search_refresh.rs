@@ -1,4 +1,4 @@
-use super::{COVERAGE_REBUILD_PENDING, IndexSession, REFRESH_IN_PROGRESS, lock};
+use super::{COVERAGE_REBUILD_PENDING, IndexSession, REFRESH_IN_PROGRESS, lock, scrub};
 use crate::{
     Agent, Context, Coverage, Error, Exclusions, RefreshOptions, Result, Roots, Timestamp,
 };
@@ -13,7 +13,7 @@ use std::{
         fs::MetadataExt,
     },
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub(super) const LEASE: &str = "search-refresh.lock";
@@ -21,13 +21,24 @@ pub(super) const QUEUE_LOCK: &str = "search-refresh-queue.lock";
 pub(super) const QUEUE: &str = "search-refresh-queue.json";
 const SUBMIT_WAIT: Duration = Duration::from_millis(100);
 const WORKER_WAIT: Duration = Duration::from_secs(5);
+/// Without an answer the caller has to clear the index itself, which can take minutes.
+const REQUEST_WAIT: Duration = Duration::from_secs(2);
 /// Outlasts a query that is clearing the index, so that the worker goes on when it is stopped.
 const CLEARING_WAIT: Duration = Duration::from_secs(300);
+const CLEARING_LIMIT: Duration = Duration::from_secs(3600);
+/// Clearing can fail without having waited, for as long as another program reads the database.
+const CLEARING_PAUSE: Duration = Duration::from_secs(5);
+/// After so many workers that did not finish, the query clears the index itself. Some environments
+/// kill every process that a command leaves behind.
+const CLEARING_WORKERS: u32 = 3;
 
 #[derive(Default, Deserialize, Serialize)]
 struct Pending {
     generation: u64,
     jobs: BTreeMap<String, Job>,
+    /// The workers started to clear the index since it was last clear. One that failed uses up all.
+    #[serde(default)]
+    clearing_workers: u32,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -42,6 +53,9 @@ struct Job {
     coverage_explicit: bool,
     agents: BTreeMap<Agent, u64>,
     exclusions: Exclusions,
+    /// Counts up when a clearing is requested, so that one asked for meanwhile is not taken for done.
+    #[serde(default)]
+    clearing: u64,
 }
 
 #[derive(PartialEq, Eq)]
@@ -143,11 +157,13 @@ impl Queue {
             Error::InvalidArgument("search refresh request count exceeds its limit".into())
         })?;
         self.pending.generation = generation;
-        let (mut queued, exclusions) = self
+        let (mut queued, exclusions, clearing) = self
             .pending
             .jobs
             .remove(&namespace)
-            .map_or_else(Default::default, |job| (job.agents, job.exclusions));
+            .map_or_else(Default::default, |job| {
+                (job.agents, job.exclusions, job.clearing)
+            });
         queued.extend(agents.iter().map(|&agent| (agent, generation)));
         self.pending.jobs.insert(
             namespace,
@@ -161,6 +177,11 @@ impl Queue {
                 coverage_explicit: ctx.coverage_explicit,
                 agents: queued,
                 exclusions: exclusions.union(ctx.exclusions.clone()),
+                clearing: if agents.is_empty() {
+                    generation
+                } else {
+                    clearing
+                },
             },
         );
         self.save()
@@ -174,11 +195,29 @@ impl Queue {
             .map(|(namespace, job)| (namespace.clone(), job.clone()))
     }
 
+    /// After a job found the index busy, only clearings that were requested since. The rest waits for
+    /// the next worker, but a clearing was promised to a query.
+    fn next_beside(&self, tried: &BTreeMap<String, u64>) -> Option<(String, Job)> {
+        if tried.is_empty() {
+            return self.next();
+        }
+        self.pending
+            .jobs
+            .iter()
+            .find(|(namespace, job)| {
+                job.clearing != 0 && tried.get(*namespace) != Some(&job.clearing)
+            })
+            .map(|(namespace, job)| (namespace.clone(), job.clone()))
+    }
+
     fn complete(&mut self, namespace: &str, completed: &Job) -> Result<()> {
         if let Some(job) = self.pending.jobs.get_mut(namespace) {
             job.agents
                 .retain(|agent, generation| Some(&*generation) != completed.agents.get(agent));
-            if job.agents.is_empty() && job.exclusions == completed.exclusions {
+            if job.agents.is_empty()
+                && job.exclusions == completed.exclusions
+                && job.clearing == completed.clearing
+            {
                 self.pending.jobs.remove(namespace);
             }
         }
@@ -198,6 +237,17 @@ pub(super) fn restrict(directory: &Path, exclusions: &Exclusions) -> Result<()> 
     queue.save()
 }
 
+/// The caller must be the only process using the index. If this fails, the next query with a list
+/// clears the index itself once more.
+pub(super) fn reset_workers(directory: &Path) {
+    if lock::check_file(&directory.join(QUEUE)).unwrap_or(false)
+        && let Ok(mut queue) = Queue::open(directory, WORKER_WAIT)
+        && std::mem::take(&mut queue.pending.clearing_workers) != 0
+    {
+        let _ = queue.save();
+    }
+}
+
 /// Without agents the worker only clears the index of excluded sessions.
 pub fn submit(ctx: &Context, agents: &BTreeSet<Agent>) -> Result<Option<File>> {
     let resolved = crate::roots::ResolvedStores::resolve(ctx)?;
@@ -208,11 +258,64 @@ pub fn submit(ctx: &Context, agents: &BTreeSet<Agent>) -> Result<Option<File>> {
     lock::exclusive(&directory.join(LEASE), Duration::ZERO)
 }
 
-pub fn run(directory: &Path, lease: &File) -> Result<()> {
-    run_within(directory, lease, CLEARING_WAIT)
+#[derive(Debug)]
+pub enum ClearingRequest {
+    /// Nobody works on the queue. The caller starts a worker with this lease.
+    Start(File),
+    Running,
+    /// Workers did not get it done. The caller clears the index itself, which shows any error.
+    Declined,
 }
 
-fn run_within(directory: &Path, lease: &File, clearing: Duration) -> Result<()> {
+/// Queues the clearing of dropped sessions, unless earlier workers did not get it done.
+pub fn request_clearing(ctx: &Context) -> Result<ClearingRequest> {
+    let resolved = crate::roots::ResolvedStores::resolve(ctx)?;
+    let directory = lock::validate(ctx, &resolved)?;
+    let namespace = lock::namespaces(ctx, &resolved)?.context;
+    let mut queue = Queue::open(&directory, REQUEST_WAIT)?;
+    let lease = lock::exclusive(&directory.join(LEASE), Duration::ZERO)?;
+    if lease.is_some() {
+        if queue.pending.clearing_workers >= CLEARING_WORKERS {
+            return Ok(ClearingRequest::Declined);
+        }
+        queue.pending.clearing_workers += 1;
+    }
+    queue.submit(namespace, ctx, &BTreeSet::new())?;
+    Ok(lease.map_or(ClearingRequest::Running, ClearingRequest::Start))
+}
+
+/// How patient a worker is with an index that others use.
+struct Patience {
+    wait: Duration,
+    pause: Duration,
+    limit: Duration,
+}
+
+pub fn run(directory: &Path, lease: &File) -> Result<()> {
+    let patience = Patience {
+        wait: CLEARING_WAIT,
+        pause: CLEARING_PAUSE,
+        limit: CLEARING_LIMIT,
+    };
+    run_within(directory, lease, &patience)
+}
+
+fn is_clear(job: &Job, directory: &Path) -> bool {
+    lock::Lease::shared(directory, WORKER_WAIT)
+        .and_then(|_lease| scrub::standing(&job.exclusions, directory))
+        .is_ok_and(|standing| standing == scrub::Standing::Clear)
+}
+
+/// How many workers count as started once `job` is done, if that changes.
+fn workers_after(job: &Job, clear: bool, failed: bool) -> Option<u32> {
+    match (clear, failed) {
+        (true, _) => (job.clearing != 0).then_some(0),
+        (false, true) => Some(CLEARING_WORKERS),
+        (false, false) => None,
+    }
+}
+
+fn run_within(directory: &Path, lease: &File, patience: &Patience) -> Result<()> {
     let path = directory.join(LEASE);
     if !lock::check_file(&path)? {
         return Err(Error::InvalidArgument(
@@ -232,22 +335,36 @@ fn run_within(directory: &Path, lease: &File, clearing: Duration) -> Result<()> 
         Err(TryLockError::WouldBlock) => return Err(Error::IndexBusy),
         Err(TryLockError::Error(error)) => return Err(lock::io(&path, error)),
     }
-    let mut completed: Option<(String, Job)> = None;
-    let mut retry_later = false;
+    let started = Instant::now();
+    let mut completed: Option<(String, Job, Option<u32>)> = None;
+    let mut busy: BTreeMap<String, u64> = BTreeMap::new();
     loop {
         let mut queue = Queue::open(directory, WORKER_WAIT)?;
-        if let Some((namespace, job)) = completed.take() {
+        if let Some((namespace, job, workers)) = completed.take() {
+            if let Some(workers) = workers {
+                queue.pending.clearing_workers = workers;
+            }
             queue.complete(&namespace, &job)?;
         }
-        let Some((namespace, job)) = queue.next().filter(|_| !retry_later) else {
+        let Some((namespace, job)) = queue.next_beside(&busy) else {
             // Release under the queue lock so a concurrent submitter can elect the next worker.
             return lease.unlock().map_err(|error| lock::io(&path, error));
         };
         drop(queue);
-        match job.refresh(directory, &namespace, clearing) {
+        match job.refresh(directory, &namespace, patience.wait) {
             Ok(JobOutcome::Superseded) => {}
-            Err(Error::IndexBusy | Error::ExclusionsBusy) => retry_later = true,
-            _ => completed = Some((namespace, job)),
+            Err(Error::ExclusionsBusy) if started.elapsed() < patience.limit => {
+                std::thread::sleep(patience.pause);
+            }
+            Err(Error::IndexBusy | Error::ExclusionsBusy) => {
+                busy.insert(namespace, job.clearing);
+            }
+            outcome => {
+                let clear = is_clear(&job, directory);
+                let workers = workers_after(&job, clear, outcome.is_err());
+                completed = Some((namespace, job, workers));
+                busy.clear();
+            }
         }
     }
 }
@@ -257,6 +374,14 @@ mod tests {
     use super::*;
 
     const WAIT: Duration = Duration::from_millis(300);
+
+    const fn patience(limit: Duration) -> Patience {
+        Patience {
+            wait: WAIT,
+            pause: Duration::from_millis(5),
+            limit,
+        }
+    }
 
     fn context(home: &Path, index: &Path) -> Context {
         Context::new(
@@ -370,7 +495,7 @@ mod tests {
         let index = directory.path().join("index");
         let ctx = context(directory.path(), &index);
         let lease = submit(&ctx, &BTreeSet::new()).unwrap().unwrap();
-        run_within(&index, &lease, WAIT).unwrap();
+        run_within(&index, &lease, &patience(WAIT * 12)).unwrap();
         assert!(
             Queue::open(&index, Duration::ZERO)
                 .unwrap()
@@ -387,12 +512,22 @@ mod tests {
         let ctx = context(directory.path(), &index);
         let agents = BTreeSet::from([Agent::Claude]);
         let lease = submit(&ctx, &agents).unwrap().unwrap();
-        run_within(&index, &lease, WAIT).unwrap();
+        run_within(&index, &lease, &patience(WAIT * 12)).unwrap();
         submit(&ctx, &agents).unwrap();
         let alone = |wait| lock::exclusive(&index.join(lock::LIFECYCLE), wait).unwrap();
         let writer = lock::exclusive(&index.join(lock::WRITER), WAIT).unwrap();
         std::thread::scope(|scope| {
-            let worker = scope.spawn(|| run_within(&index, &lease, lock::WAIT).unwrap());
+            let worker = scope.spawn(|| {
+                run_within(
+                    &index,
+                    &lease,
+                    &Patience {
+                        wait: lock::WAIT,
+                        ..patience(WAIT)
+                    },
+                )
+                .unwrap();
+            });
             while alone(Duration::ZERO).is_some() {
                 std::thread::sleep(Duration::from_millis(1));
             }
@@ -400,6 +535,99 @@ mod tests {
             drop(writer);
             worker.join().unwrap();
         });
+    }
+
+    #[test]
+    fn a_clearing_requested_while_the_worker_ends_one_stays_queued() {
+        let directory = tempfile::tempdir().unwrap();
+        let index = directory.path().join("index");
+        let ctx = context(directory.path(), &index);
+        let _lease = request_clearing(&ctx).unwrap();
+        let taken = Queue::open(&index, Duration::ZERO).unwrap().next().unwrap();
+        assert!(matches!(
+            request_clearing(&ctx).unwrap(),
+            ClearingRequest::Running
+        ));
+        let mut queue = Queue::open(&index, Duration::ZERO).unwrap();
+        queue.complete(&taken.0, &taken.1).unwrap();
+        let (namespace, again) = queue.next().unwrap();
+        queue.complete(&namespace, &again).unwrap();
+        assert!(queue.next().is_none());
+    }
+
+    #[test]
+    fn workers_that_do_not_finish_are_not_replaced_for_ever() {
+        let directory = tempfile::tempdir().unwrap();
+        let index = directory.path().join("index");
+        let ctx = context(directory.path(), &index);
+        let start = || matches!(request_clearing(&ctx).unwrap(), ClearingRequest::Start(_));
+        assert_eq!(
+            [start(), start(), start(), start()],
+            [true, true, true, false]
+        );
+        reset_workers(&index);
+        assert!(start());
+    }
+
+    #[test]
+    fn only_a_clear_index_resets_the_worker_count() {
+        let directory = tempfile::tempdir().unwrap();
+        let index = directory.path().join("index");
+        let ctx = context(directory.path(), &index);
+        let job = || Queue::open(&index, WAIT).unwrap().next().unwrap().1;
+        submit(&ctx, &BTreeSet::from([Agent::Claude])).unwrap();
+        let refresh = job();
+        request_clearing(&ctx).unwrap();
+        let clearing = job();
+        let cases = [
+            ("cleared", &clearing, true, false, Some(0)),
+            ("cleared, then failed", &clearing, true, true, Some(0)),
+            ("failed", &clearing, false, true, Some(CLEARING_WORKERS)),
+            ("refresh without a list", &refresh, true, false, None),
+            ("drops of another list left", &refresh, false, false, None),
+        ];
+        let found =
+            cases.map(|(name, job, clear, failed, _)| (name, workers_after(job, clear, failed)));
+        assert_eq!(found, cases.map(|(name, .., workers)| (name, workers)));
+    }
+
+    #[test]
+    fn a_worker_that_found_the_index_busy_serves_later_requests_only() {
+        let directory = tempfile::tempdir().unwrap();
+        let index = directory.path().join("index");
+        let ctx = context(directory.path(), &index);
+        let _lease = request_clearing(&ctx).unwrap();
+        let queue = || Queue::open(&index, Duration::ZERO).unwrap();
+        let (namespace, job) = queue().next().unwrap();
+        let tried = BTreeMap::from([(namespace, job.clearing)]);
+        assert!(queue().next_beside(&tried).is_none());
+        submit(&ctx, &BTreeSet::from([Agent::Claude])).unwrap();
+        assert!(queue().next_beside(&tried).is_none());
+        request_clearing(&ctx).unwrap();
+        assert!(queue().next_beside(&tried).is_some());
+    }
+
+    #[test]
+    fn a_worker_keeps_trying_to_clear_a_busy_index() {
+        let directory = tempfile::tempdir().unwrap();
+        let index = directory.path().join("index");
+        let list = br#"{"version": 1, "sessions": ["claude:one"], "paths": []}"#;
+        let exclusions = Exclusions::parse(list).unwrap();
+        let ctx = context(directory.path(), &index).with_exclusions(exclusions.clone());
+        let ClearingRequest::Start(lease) = request_clearing(&ctx).unwrap() else {
+            panic!("a worker runs already");
+        };
+        let reader = lock::lock_file(&index.join(lock::LIFECYCLE)).unwrap();
+        reader.lock_shared().unwrap();
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| run_within(&index, &lease, &patience(WAIT * 12)));
+            std::thread::sleep(WAIT * 3);
+            assert!(!worker.is_finished());
+            reader.unlock().unwrap();
+            worker.join().unwrap().unwrap();
+        });
+        let standing = scrub::standing(&exclusions, &index).unwrap();
+        assert_eq!(standing, scrub::Standing::Clear);
     }
 
     #[test]
@@ -461,10 +689,10 @@ mod tests {
 
         let reader = File::open(index.join("lifecycle.lock")).unwrap();
         reader.lock_shared().unwrap();
-        run_within(&index, &lease, WAIT).unwrap();
+        run_within(&index, &lease, &patience(Duration::ZERO)).unwrap();
         assert_eq!(queued().agents.len(), 1);
         reader.unlock().unwrap();
-        run_within(&index, &lease, WAIT).unwrap();
+        run_within(&index, &lease, &patience(WAIT * 12)).unwrap();
         assert!(
             Queue::open(&index, Duration::ZERO)
                 .unwrap()

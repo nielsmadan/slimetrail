@@ -118,14 +118,44 @@ exchange, a stopped command loses about a second of merging, and commands that n
 themselves can use the index meanwhile.
 
 At 11.6 GB, beside a run whose added entries matched nothing, another process with the earlier list
-waited at most 6 s to read and 51 s to write. When a session was deleted or removed, every command with
-a list waited until the index was clear: 187 s beside a reader and a writer. Commands that were always
+waited at most 6 s to read and 51 s to write. When a listed session is removed, every command with a
+list waits until the index is clear: 187 s beside a reader and a writer. Commands that were always
 stopped after 60 s cleared the index in three attempts and 161 s without the background process.
 
 The posting check and the copy start again after a stop. The merge needs transient free space for the
 new segment, up to roughly 2–3 × the full-text index, and a copy needs room for a second index.
 `PRAGMA secure_delete=ON` zeroes freed pages: building a synthetic 550 MiB index took ~16.6 s with it
 and ~14.1 s without. Deleting an unlisted file-backed session under an ID-only list needs no clearing.
+
+### Queries while a deleted session is cleared
+
+Runs on a synthetic index of 3.4 GB, with a path on the list and one of 170 sessions deleted
+(2026-12-31). "Before" waits for the clearing, "after" answers and leaves it to a background process.
+The loops send `search`, `sessions` and `tail` one after the other without a pause. "After" with loops
+ran twice, every other case once.
+
+| Case | Query that notices it | Later queries, median | Later queries, longest | Index clear after |
+|---|---:|---:|---:|---:|
+| before, no other queries | failed after 241 s | | | 731 s |
+| after, no other queries | 3.4 s | | | 503 s |
+| before, 3 loops | failed after 242 s | 0.09 s | failed after 242 s | 340 s |
+| after, 3 loops | 0.6 s, 1.0 s | 0.21 s, 0.12 s | 6.1 s, 4.7 s | 478 s, 225 s |
+| after, 6 loops | 2.5 s, 0.9 s | 0.30 s, 0.20 s | 23.7 s, 11.3 s | 274 s, 521 s |
+| after, 60 transcripts changed | 1.3 s | 0.33 s | 0.8 s | 389 s |
+
+The machine was busy with other work and its load varied from 10 to 47 on 18 cores, so the last column
+compares only roughly, and all of it is slower than in the table above. The loops did not keep the
+clearing from its end. Three queries of the loops waited for the clearing "before" and failed. The
+longest waits of "after" come from a step that needs the index alone, and all commands of that moment
+wait for it together.
+
+At 11.4 GB without other queries, the query that noticed the deletion failed after 242 s before and took
+0.3 s after. The clearing then took 1399 s. Loops of queries were not measured at that size. If the last
+step grows with the index, the longest waits there would be about three times as long: 20 s beside 3
+loops and 80 s beside 6. That is an extrapolation.
+
+With 10,000 small sessions, `search`, `sessions` and `timeline` took 0.9–1.0 s, 1.0–1.4 s and 1.3–1.6 s
+during a clearing, with up to 1,000 changed transcripts, and 0.6 s, 2.3 s and 2.4 s after it.
 
 ## Changing exclusion lists
 

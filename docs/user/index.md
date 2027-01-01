@@ -58,7 +58,9 @@ smallest first while the total fits:
   builds only the agents that fit, as for scripts.
 
 A command that finds another process refreshing, or an unfinished coverage change, never prompts: it
-answers from the last completed index with exit 1.
+answers from the last completed index with exit 1. While
+[deleted sessions are cleared](excluding.md#when-a-session-disappears-from-its-store), `sessions` and
+`timeline` do not prompt either: agents that do not fit are left as they were, as for scripts.
 
 ## Build the index explicitly
 
@@ -180,8 +182,10 @@ set for `search`, `sessions`, `timeline`, `read`, `entries`, `tail`, `index` and
 
 Concurrent slimetrail processes share an index: reads run side by side, and one process at a time
 updates it. `sessions` and `timeline` wait up to 5 s for another update, then answer from the last
-completed index with exit 1 and a `refresh_in_progress` note. `slimetrail index` waits for the other
-update to finish. Search never waits for it.
+completed index with exit 1 and a `refresh_in_progress` note. If your exclusion list waits only for a
+[deleted session to be cleared](excluding.md#when-a-session-disappears-from-its-store), they answer at
+once and read what changed from the sources. `slimetrail index` waits for the other update to finish.
+Search never waits for it.
 
 Stop every slimetrail process before deleting an index by hand. A deleted index is rebuilt from
 scratch, subject to the same limits.

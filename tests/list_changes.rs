@@ -720,3 +720,63 @@ fn compare_random_histories(seeds: std::ops::Range<u64>, steps: usize) {
 fn changing_lists_leave_the_index_like_a_fresh_one() {
     compare_random_histories(0..2, 8);
 }
+
+/// Leaves clearing to somebody else, who never does it.
+#[derive(Default)]
+struct Elsewhere(RefreshSpy);
+
+impl Observer for Elsewhere {
+    fn observe(&self, _: RefreshEvent) {}
+    fn start_clearing(&self, _: &Context) -> bool {
+        true
+    }
+    fn search_needs_refresh(&self, ctx: &Context, agents: &BTreeSet<Agent>) {
+        self.0.search_needs_refresh(ctx, agents);
+    }
+}
+
+#[test]
+fn conversations_last_kept_under_another_list_come_from_the_index_while_a_drop_is_cleared() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = support::context(dir.path());
+    native(&ctx, "conv-0001", "words", None);
+    native(&ctx, "conv-0002", "words", None);
+    let gone = place(&ctx, Agent::Claude, "gone-0003", "words").folder;
+    let folder = [dir.path().join("quarantine")];
+    let refs = ["antigravity:absent-0008", "antigravity:absent-0009"];
+    let longer = ctx.clone().with_exclusions(list(&refs, &folder));
+    let shorter = ctx.with_exclusions(list(&refs[..1], &folder));
+    index_all(&longer);
+    fs::remove_dir_all(gone).unwrap();
+    let ask = |ctx: &Context| {
+        let observer = Elsewhere::default();
+        let options = RefreshOptions {
+            observer: Some(&observer),
+            ..RefreshOptions::QUERY
+        };
+        let filter = Filter {
+            scope: Scope::All,
+            ..Filter::default()
+        };
+        let found = sessions(ctx, &filter, &options).unwrap();
+        assert!(found.diagnostics.iter().any(|d| d.code == "index_clearing"));
+        let folders = found.data.unwrap().into_iter().map(|session| session.cwd);
+        (folders.collect::<Vec<_>>(), observer.0.asked())
+    };
+    ask(&longer);
+    Connection::open(longer.index_dir.join(DATABASE))
+        .unwrap()
+        .execute(
+            "UPDATE sessions SET metadata=json_set(metadata,'$.cwd','/from/index')",
+            [],
+        )
+        .unwrap();
+
+    let (folders, asked) = ask(&shorter);
+
+    assert_eq!(
+        folders,
+        [Some("/from/index".into()), Some("/from/index".into())]
+    );
+    assert_eq!(asked, BTreeSet::from([Agent::Antigravity]));
+}

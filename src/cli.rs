@@ -16,7 +16,8 @@ use slimetrail::{
         EntryDto, ReadDataDto, SearchDataDto, SearchHitDtoWithSnippets, SessionDto,
         SessionsDataDto, TimelineDataDto,
     },
-    entries, forget, forget_check, read, refresh, resolve_roots, search, sessions, tail, timeline,
+    entries, forget, forget_check, read, refresh, resolve_roots, search, sessions, tail_with,
+    timeline,
 };
 use std::{
     borrow::Cow,
@@ -487,7 +488,10 @@ pub(crate) fn run() -> i32 {
         build_limit(&env),
         &mut stdout,
         terminal,
-        &search_worker::schedule,
+        &progress::Worker {
+            refresh: &search_worker::schedule,
+            clear: &search_worker::clear,
+        },
     ) {
         Ok(code) => code,
         Err(error) if broken_pipe(&error) => 0,
@@ -525,7 +529,7 @@ fn execute(
     build_limit: Option<u64>,
     out: &mut dyn Write,
     terminal: Terminal<'_>,
-    launch_worker: &progress::LaunchWorker<'_>,
+    worker: &progress::Worker<'_>,
 ) -> Result<i32> {
     if let Command::RefreshSearchIndex { directory } = &cli.command {
         return search_worker::run(directory).map(|()| 0);
@@ -570,7 +574,7 @@ fn execute(
             interactive && (!matches!(cli.command, Command::Search(_)) || terminal.stdout)
         },
         matches!(&cli.command, Command::Search(args) if !args.snippets.no_preview_snippet),
-        launch_worker,
+        worker,
     );
     let refreshing = refresh_options(indexing, interactive, build_limit, &stderr);
     let mut gate = Gate {
@@ -721,7 +725,7 @@ fn execute(
                     incomplete,
                     diagnostics,
                     data,
-                } = tail(&ctx, session, &options)?;
+                } = tail_with(&ctx, session, &options, Some(&stderr))?;
                 let session = data
                     .map(|TailResult { session, entries }| {
                         entries
@@ -1616,10 +1620,13 @@ mod tests {
                 input: &mut answer.as_bytes(),
                 prompt: &mut prompt,
             },
-            &|ctx, agents| {
-                launches
-                    .borrow_mut()
-                    .push((ctx.index_dir.clone(), agents.clone()));
+            &progress::Worker {
+                clear: &|_| false,
+                refresh: &|ctx, agents| {
+                    launches
+                        .borrow_mut()
+                        .push((ctx.index_dir.clone(), agents.clone()));
+                },
             },
         )
         .unwrap();

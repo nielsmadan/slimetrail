@@ -4,7 +4,7 @@
 
 **Recorded:** 2026-12-25, from the exclusion list. Changed 2026-12-30: clearing goes on after a stop
 and copies the file only when it has to. Changed 2026-12-31: Antigravity parent links are stored, and
-sessions are reused under a shorter list.
+sessions are reused under a shorter list. Queries answer while a dropped session is cleared.
 
 ## Context
 
@@ -37,6 +37,36 @@ they cannot get the lock, the command fails.
 
 **A query hands the work over.** On a large index it asks for the background worker before the long
 part begins, so that the work goes on when the query is stopped, whether or not another caller comes.
+
+**Queries answer while drops are cleared.** When a refresh drops a session that disappeared from its
+store, the list has not changed, and no row matches it. What is left of the session are deleted
+postings and nothing else. A query then answers at once, adds the informational `index_clearing`
+diagnostic, and leaves the merge to the background worker. The price is that a successful query no
+longer proves that the files hold nothing of a dropped session. `forget --check` stays the proof.
+
+No answer can hold those remains. Hits, counts, scores, order and snippets are computed from the rows
+of `search_documents`, `entries` and `sessions`, which the drop deletes in the transaction that
+publishes it. The full-text index only proposes row IDs. It hides deleted ones, and a proposed ID is
+matched again against the text stored under it. `sessions`, `timeline`, `read` and `entries` read rows
+only, and `tail` never reads the index.
+
+Only a refresh finds a file that moved to a listed path, and queries with the list write none during
+the clearing. So `sessions` and `timeline` read what changed from the sources then, as `search` does. If
+a store cannot be read completely, or an agent is over the build limit, a refresh would keep the rows it
+did not see. During the clearing, those whose file cannot be seen any more are left out instead, since
+one could have moved to a listed path, and the answer says so and is incomplete.
+
+This holds only for drops. A query waits as before if the list has an entry that was never cleared,
+if a listed session was indexed again, if an older build wrote since this one last cleared the index, or
+if the state on disk does not prove that only drops are pending. The additive `pending_drops` table is that proof: the entries that
+drops took out of `exclusions.json`, the exact record they were saved beside, and the `refresh_seq`.
+It counts only while both still match. Older builds do not know the table. They find the entry
+missing and clear before they answer.
+
+If no worker can be started, or one failed to clear, the query clears the index itself and shows the
+error. A worker that did not finish is replaced by the next query, but only three in a row: some
+sandboxes kill every process that a command leaves behind, and queries would announce a clearing that
+never ends. The query after that clears the index itself.
 
 **The file is copied only when its pages may hold old text.** Every connection uses
 `PRAGMA secure_delete=ON`, which zeroes freed pages and the gaps in used ones. Releases up to 0.7.0
@@ -153,6 +183,10 @@ Rejected alternatives:
 - Recording per row whether the list affected it. Older builds would not write the mark. What is stored
   already tells which rows can be affected.
 - Marking exclusions as incomplete results, which would make every run with a list exit 1.
+- Answering during the clearing after an entry was added as well. The index can then still hold rows
+  of the listed session, and the caller has just asked for its text to go.
+- Keeping new commands out while a clearing waits for its last step. Six loops of queries without a pause
+  did not hold up the clearing of a 3.4 GB index, and closing the index made some of them wait longer.
 
 ## Consequences
 
@@ -163,6 +197,10 @@ Rejected alternatives:
 - Merging in parts can take longer in total than one `optimize`. Clearing after an unrelated session was
   deleted took about 40 % longer in one comparison at 3.3 GB and 6 % longer at 11.6 GB. In exchange
   other processes can use the index meanwhile, and a stop costs about a second of work.
+- While drops are cleared, `sessions` and `timeline` cost as much as a search beside a busy writer. With
+  a build limit they list the sources twice, once to apply it. A query can wait some seconds when the
+  clearing needs the index alone. Commands that overlap without any gap for an hour, three times in a
+  row, would leave the clearing to the next query, which then fails after 60 s.
 - The posting check and a copy cannot go on after a stop. Callers that all stop sooner than those
   take never finish by themselves. The background worker and `slimetrail index` do.
 - A query spends at most 240 s on clearing and then names the command that finishes the work. That is

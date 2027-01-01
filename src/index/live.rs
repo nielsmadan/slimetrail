@@ -19,6 +19,12 @@ pub(crate) struct Inventory<T> {
     retries: BTreeMap<SessionKey, RawSession>,
 }
 
+pub(crate) struct LiveSessions<T> {
+    pub(crate) sessions: Vec<(Session, Option<Live<T>>)>,
+    pub(crate) diagnostics: Vec<Diagnostic>,
+    pub(crate) dirty_agents: BTreeSet<Agent>,
+}
+
 impl IndexSession {
     pub(crate) fn search_inventory<T: Default>(
         &mut self,
@@ -38,27 +44,30 @@ impl IndexSession {
             dirty_agents: BTreeSet::new(),
             retries: BTreeMap::new(),
         };
-        if let Some(super::Refreshed {
-            available: false,
-            status,
-        }) = refreshed
-        {
-            inventory.diagnostics = status.diagnostics;
+        let rows = refreshed.map(|refreshed| {
+            inventory.diagnostics = refreshed.status.diagnostics;
+            refreshed.rows
+        });
+        if rows == Some(super::Rows::Unavailable) {
             return Ok(inventory);
         }
-        if !rebuilding || refreshed.is_some() {
+        let answered = rows == Some(super::Rows::Indexed);
+        if !rebuilding || answered {
             self.visit_sessions(&mut |session| {
                 inventory.sessions.insert(session.key.clone(), session);
                 Ok(())
             })?;
         }
-        if let Some(refreshed) = refreshed {
-            inventory.diagnostics = refreshed.status.diagnostics;
+        if answered {
             return Ok(inventory);
         }
         let indexed_agents: BTreeSet<_> = inventory.sessions.keys().map(|key| key.agent).collect();
-        let readers =
-            super::multi::registry(&self.context, &self.resolved, agents, &self.staging.path)?;
+        // The registry takes an empty set for every agent.
+        let readers = if agents.is_empty() {
+            Vec::new()
+        } else {
+            super::multi::registry(&self.context, &self.resolved, agents, &self.staging.path)?
+        };
         let mut files = Vec::new();
         for (i, reader) in readers.iter().enumerate() {
             let changed = inventory.reconcile(self, reader.as_ref(), rebuilding)?;
@@ -87,6 +96,33 @@ impl IndexSession {
         }
         inventory.retries.clear();
         Ok(inventory)
+    }
+
+    /// The sessions as they are now, each with what changed since it was indexed. Agents `over_limit`
+    /// keep their last state.
+    pub(crate) fn live_sessions<T: Default>(
+        &mut self,
+        agents: &BTreeSet<Agent>,
+        over_limit: &BTreeSet<Agent>,
+        collect: impl Fn(&mut T, Entry),
+    ) -> Result<LiveSessions<T>> {
+        let agents = agents.difference(over_limit).copied().collect();
+        let mut inventory = self.search_inventory(&agents, None, collect, |session, live, _| {
+            Some((session, live))
+        })?;
+        for &agent in over_limit {
+            inventory.withhold_moved(self, agent);
+        }
+        let sessions = inventory
+            .sessions
+            .into_iter()
+            .map(|(key, session)| (session, inventory.changes.remove(&key)))
+            .collect();
+        Ok(LiveSessions {
+            sessions,
+            diagnostics: inventory.diagnostics,
+            dirty_agents: inventory.dirty_agents,
+        })
     }
 
     pub(crate) fn finish_search(
@@ -185,6 +221,7 @@ impl<T: Default> Inventory<T> {
             if index.checks_ancestry(agent) {
                 self.sessions.retain(|key, _| key.agent != agent);
             }
+            self.withhold_moved(index, agent);
             self.diagnostics.push(refresh::diagnostic(
                 agent,
                 None,
@@ -213,11 +250,15 @@ impl<T: Default> Inventory<T> {
         }
         let mut replaced_sources = BTreeSet::new();
         for raw in valid {
+            let reusable = cached.reusable(&raw, complete);
+            if reusable {
+                self.take_keepable(index, &raw)?;
+            }
             let indexed = self
                 .sessions
                 .get(&raw.key)
                 .is_some_and(|s| s.source == raw.source);
-            if indexed && cached.reusable(&raw, complete) {
+            if indexed && reusable {
                 refresh::extend_diagnostics(
                     &mut self.diagnostics,
                     cached
@@ -248,21 +289,71 @@ impl<T: Default> Inventory<T> {
             };
             pending.push((raw, resume));
         }
-        if complete || index.checks_ancestry(agent) {
-            let before = self.sessions.len();
-            self.sessions
-                .retain(|key, _| key.agent != agent || seen.contains(key));
-            if !rebuilding && self.sessions.len() != before {
+        let gone = self.retain_current(index, agent, complete, &seen, &replaced_sources);
+        if !rebuilding {
+            if gone {
                 self.dirty_agents.insert(agent);
             }
+            self.note_new_links(index, agent, lookup.into_new_links())?;
+        }
+        Ok(pending)
+    }
+
+    /// Takes a row that was last kept under another list. Only a refresh brings that stamp up to date,
+    /// which `forget --check` reads.
+    fn take_keepable(&mut self, index: &IndexSession, raw: &RawSession) -> Result<()> {
+        if !self.sessions.contains_key(&raw.key)
+            && let Some(session) = index.keepable(raw)?
+        {
+            self.sessions.insert(raw.key.clone(), session);
+            self.dirty_agents.insert(raw.key.agent);
+        }
+        Ok(())
+    }
+
+    /// Returns whether an indexed session is gone.
+    fn retain_current(
+        &mut self,
+        index: &IndexSession,
+        agent: Agent,
+        complete: bool,
+        seen: &BTreeSet<SessionKey>,
+        replaced_sources: &BTreeSet<String>,
+    ) -> bool {
+        let before = self.sessions.len();
+        let settled = complete || index.checks_ancestry(agent);
+        if settled {
+            self.sessions
+                .retain(|key, _| key.agent != agent || seen.contains(key));
         } else if !replaced_sources.is_empty() {
             self.sessions
                 .retain(|key, s| key.agent != agent || !replaced_sources.contains(&s.source));
         }
-        if !rebuilding {
-            self.note_new_links(index, agent, lookup.into_new_links())?;
+        let gone = settled && self.sessions.len() != before;
+        if !complete {
+            self.withhold_moved(index, agent);
         }
-        Ok(pending)
+        gone
+    }
+
+    /// For sessions that no inventory accounts for: while drops are being cleared, no refresh removes
+    /// the row of a file that moved to a listed path.
+    fn withhold_moved(&mut self, index: &IndexSession, agent: Agent) {
+        if !index.clearing {
+            return;
+        }
+        let before = self.sessions.len();
+        let cwd = &index.context.cwd;
+        self.sessions
+            .retain(|key, s| key.agent != agent || scrub::is_visible(cwd, &s.source));
+        if self.sessions.len() != before {
+            self.diagnostics.push(refresh::diagnostic(
+                agent,
+                None,
+                "incomplete_inventory",
+                "Sessions whose files cannot be seen are left out while deleted text is cleared from the index",
+            ));
+        }
     }
 
     fn note_new_links(

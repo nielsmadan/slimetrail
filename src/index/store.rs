@@ -79,6 +79,15 @@ pub(crate) struct Event {
     pub human_prompt: bool,
 }
 
+impl From<Entry> for Event {
+    fn from(entry: Entry) -> Self {
+        Self {
+            timestamp: entry.timestamp,
+            human_prompt: entry.role == "user" && entry.kind == Kind::Message && !entry.automated,
+        }
+    }
+}
+
 const SESSION_JOIN: &str = "JOIN sessions t ON t.namespace=x.namespace AND t.agent=x.agent AND t.id=x.id AND t.source=x.source";
 const ENTRY_JOIN: &str = "LEFT JOIN entries e ON e.namespace=x.namespace AND e.agent=x.agent AND e.id=x.id AND e.source=x.source AND e.entry_index=x.entry_index";
 const VISIBLE: &str = "JOIN sources s ON s.namespace=x.namespace AND s.agent=x.agent AND s.source=x.source JOIN refresh_runs r ON r.namespace=s.namespace AND r.agent=s.agent WHERE x.namespace=?1 AND s.status IN ('fresh','partial') AND s.generation>=COALESCE(r.published,0)";
@@ -1429,6 +1438,15 @@ impl IndexSession {
         Ok(matching)
     }
 
+    /// The stored session of a source that a refresh would keep under this list as it is.
+    pub(super) fn keepable(&self, raw: &RawSession) -> Result<Option<Session>> {
+        if !self.checks_ancestry(raw.key.agent) || !self.readable(raw.key.agent) {
+            return Ok(None);
+        }
+        self.keepable.borrow_mut().insert(raw.source.clone());
+        self.session(&raw.key)
+    }
+
     /// Covers rows another process added without this session's exclusions.
     fn withholds(
         &self,
@@ -1457,7 +1475,9 @@ impl IndexSession {
         if withheld || !ancestry {
             return Ok(withheld);
         }
-        Ok(row.get::<_, String>(2)? != self.policy
+        let judged = row.get::<_, String>(2)? == self.policy
+            || self.keepable.borrow().contains(&session.source);
+        Ok(!judged
             || self
                 .deferred_antigravity
                 .as_ref()
@@ -1522,9 +1542,11 @@ impl IndexSession {
         Ok(())
     }
 
+    /// Visits the entries before index `before`, or all.
     pub(crate) fn visit_events(
         &self,
         key: &SessionKey,
+        before: Option<u64>,
         since: i64,
         until: i64,
         matcher: Option<&MultiMatcher<'_>>,
@@ -1535,15 +1557,17 @@ impl IndexSession {
             return Ok(());
         }
         let sql = format!(
-            "SELECT x.timestamp,x.role='user' AND x.kind='message' AND NOT x.automated FROM entries x {VISIBLE} AND x.agent=?2 AND x.id=?3 AND (x.timestamp IS NULL OR (x.timestamp>=?4 AND x.timestamp<?5)) ORDER BY x.entry_index"
+            "SELECT x.timestamp,x.role='user' AND x.kind='message' AND NOT x.automated FROM entries x {VISIBLE} AND x.agent=?2 AND x.id=?3 AND (x.timestamp IS NULL OR (x.timestamp>=?4 AND x.timestamp<?5)) AND x.entry_index<?6 ORDER BY x.entry_index"
         );
+        let before = before.map_or(i64::MAX, |index| i64::try_from(index).unwrap_or(i64::MAX));
         let mut statement = self.connection.prepare(&sql)?;
         let mut rows = statement.query(params![
             self.namespace_for(key.agent),
             key.agent.to_string(),
             key.id,
             since,
-            until
+            until,
+            before
         ])?;
         while let Some(row) = rows.next()? {
             emit(Event {
@@ -2487,7 +2511,7 @@ mod tests {
         }
         let mut events = Vec::new();
         index
-            .visit_events(&keys[1], 0, i64::MAX, None, &mut |event| {
+            .visit_events(&keys[1], None, 0, i64::MAX, None, &mut |event| {
                 events.push(event.timestamp);
                 Ok(())
             })

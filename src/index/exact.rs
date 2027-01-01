@@ -82,6 +82,9 @@ impl IndexSession {
             Some((session, same)) => (Some(session), same),
             None => (None, false),
         };
+        let indexed_session = indexed_session.filter(|session| {
+            !self.clearing || super::scrub::is_visible(&self.context.cwd, &session.source)
+        });
         let mut found = self.discover(reader, key, Some(&lookup), indexed_session);
         let initial_complete = found.complete;
         let mut retries_used = 0;

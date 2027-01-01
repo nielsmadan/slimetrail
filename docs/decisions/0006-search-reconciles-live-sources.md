@@ -27,5 +27,7 @@ CLI hands the agents with pending changes to a single elected background worker 
   next search reads the same changes from source, so 0004's exit-0 guarantee still holds.
 - A search over a large unindexed history does the parsing work itself and can be slow, which the
   interactive first-match preview softens.
+- Narrowed by [0008](0008-scrub-excluded-sessions-by-rewriting-the-index.md): with an exclusion list,
+  `sessions` and `timeline` read live sources too while a dropped session is cleared.
 - Partially supersedes [0003](0003-disposable-incremental-index.md) and
   [0004](0004-never-silently-miss-a-session.md) for search.
