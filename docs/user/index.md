@@ -27,7 +27,9 @@ destination, and one that overlaps a session store.
 Search reads one snapshot of the index and checks the selected stores for changes as it goes. New
 sessions and rewritten transcripts are searched directly from the store. For a transcript that only
 grew, it searches the new tail alongside the indexed part. When the search is done and has released
-its snapshot, slimetrail starts a background update of the index for the agents that had changes. If
+its snapshot, slimetrail starts a background update of the index for the agents that had changes. With
+an [exclusion list](excluding.md) it also does so when the index lacks the parent links of an
+Antigravity conversation; once they are stored, later searches need not open its database again. If
 that update is interrupted or another process is busy, the next search reads the same changes from
 the stores again, so nothing is missed.
 

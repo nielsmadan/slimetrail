@@ -4,7 +4,7 @@ This file is the canonical coding-agent guidance for Slimetrail.
 
 ## Project
 
-Slimetrail uses [Slugline](https://github.com/nielsmadan/slugline) 0.8.0 from crates.io to read local sessions from
+Slimetrail uses [Slugline](https://github.com/nielsmadan/slugline) 0.9.0 from crates.io to read local sessions from
 Antigravity CLI, Claude Code, Codex, Cursor, Devin, Droid, OpenCode and Pi. Slimetrail builds a
 private incremental SQLite index and provides search, reads, session lists and timelines. The
 [CLI JSON v1 protocol](docs/user/json.md) and exit codes are the external contract. The Rust API
@@ -54,10 +54,12 @@ Preserve these invariants:
 - Keep reuse and append checkpoints scoped to the effective exclusion list, allowing cross-policy
   reuse only for unaffected fresh rows whose verified prior list is strictly covered by the active
   list. Recheck stored keys, dependencies and Antigravity parents before serving indexed data.
-  Follow stored Antigravity parent links within each namespace when checking or clearing indexed
-  sessions.
+  Follow stored Antigravity parents and roots (`sessions` and `conversation_links`) within each
+  namespace and store folder when checking or clearing indexed sessions. Pass new links through
+  `scrub::storable` before saving them.
 - Keep the index private (0700 directory, 0600 files) and disposable. Bump the index version
-  when a reader, schema or folded-text change affects stored data.
+  when a reader, schema or folded-text change affects stored data, or when Slugline changes the
+  version of its conversation links.
 - The library emits `RefreshEvent`s. The CLI reports progress on stderr and results on stdout.
 
 ## Conventions

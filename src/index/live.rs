@@ -1,8 +1,8 @@
-use super::{IndexSession, refresh, store};
+use super::{IndexSession, refresh, scrub, store};
 use crate::{
     Agent, Diagnostic, Entry, ParsedSession, RawSession, Result, Session, SessionKey,
     index::cache::Resume,
-    sources::{PrefixCheck, Source},
+    sources::{ConversationLinks, PrefixCheck, Source},
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -174,12 +174,12 @@ impl<T: Default> Inventory<T> {
                 store::rechecked(&index.connection, index, agent)?,
             )
         };
-        let previous = &cached.discovery;
+        let lookup = cached.collecting_lookup();
         let Ok(discovery) = super::inventory(
             reader,
             &index.context,
             &index.matcher_roots,
-            Some(previous),
+            Some(&lookup),
             None,
         ) else {
             if index.checks_ancestry(agent) {
@@ -259,7 +259,24 @@ impl<T: Default> Inventory<T> {
             self.sessions
                 .retain(|key, s| key.agent != agent || !replaced_sources.contains(&s.source));
         }
+        if !rebuilding {
+            self.note_new_links(index, agent, lookup.into_new_links())?;
+        }
         Ok(pending)
+    }
+
+    fn note_new_links(
+        &mut self,
+        index: &IndexSession,
+        agent: Agent,
+        new: Vec<ConversationLinks>,
+    ) -> Result<()> {
+        if !self.dirty_agents.contains(&agent)
+            && !scrub::storable(&index.connection, index, new)?.is_empty()
+        {
+            self.dirty_agents.insert(agent);
+        }
+        Ok(())
     }
 }
 

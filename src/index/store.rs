@@ -1,19 +1,21 @@
 use super::{
     IndexSession,
+    cache::Lookup,
     coverage::{parse_searchable, searchable_name, searchable_start, stored_split},
-    lock, schema, scrub,
+    lineage::{Hidden, Lineages},
+    links, lock, schema,
 };
 use crate::{
     Agent, CachedSource, Coverage, Diagnostic, DiscoveryCache, Entry, EntryFilter, Error, Kind,
     RawSession, Result, Searchable, Session, SessionKey, SourceState, TitleOrigin,
-    exclude::MultiMatcher,
+    exclude::MultiMatcher, sources::ConversationLinks,
 };
 use rusqlite::{Connection, OptionalExtension, Row, params, types::ValueRef};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::{ControlFlow, RangeInclusive},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::LazyLock,
 };
 
@@ -27,7 +29,7 @@ pub(super) enum SourceStatus {
 }
 
 impl SourceStatus {
-    const fn as_str(self) -> &'static str {
+    pub(super) const fn as_str(self) -> &'static str {
         match self {
             Self::Pending => "pending",
             Self::Fresh => "fresh",
@@ -243,11 +245,21 @@ fn decode<T: serde::de::DeserializeOwned>(value: &str) -> Result<T> {
 #[derive(Default)]
 pub(super) struct Cached {
     pub discovery: DiscoveryCache,
+    pub links: BTreeMap<PathBuf, ConversationLinks>,
     pub diagnostics: BTreeMap<String, Vec<Diagnostic>>,
     cross_policy: BTreeSet<String>,
 }
 
 impl Cached {
+    pub(super) const fn lookup(&self) -> Lookup<'_> {
+        Lookup::new(&self.discovery, &self.links)
+    }
+
+    /// Also collects the links that are not stored yet.
+    pub(super) fn collecting_lookup(&self) -> Lookup<'_> {
+        self.lookup().collecting()
+    }
+
     pub(super) fn allows_cross_policy(&self, source: &str, complete: bool) -> bool {
         complete || !self.cross_policy.contains(source)
     }
@@ -308,10 +320,29 @@ pub(super) fn prune_policies(connection: &Connection) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn stored_policy(
+    connection: &Connection,
+    policy: &str,
+) -> Result<Option<crate::Exclusions>> {
+    if !schema::has_policies(connection)? {
+        return Ok(None);
+    }
+    let stored: Option<String> = connection
+        .query_row(
+            "SELECT exclusions FROM policies WHERE policy=?1",
+            [policy],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(stored
+        .as_deref()
+        .and_then(|json| serde_json::from_str::<crate::Exclusions>(json).ok())
+        .filter(|list| super::policy_hash(list).is_ok_and(|hash| hash == policy)))
+}
+
 struct PolicyCoverage<'a> {
     connection: &'a Connection,
     current: &'a crate::Exclusions,
-    has_policies: Option<bool>,
     memo: BTreeMap<String, bool>,
 }
 
@@ -320,7 +351,6 @@ impl<'a> PolicyCoverage<'a> {
         Self {
             connection,
             current,
-            has_policies: None,
             memo: BTreeMap::new(),
         }
     }
@@ -329,47 +359,36 @@ impl<'a> PolicyCoverage<'a> {
         if let Some(&covered) = self.memo.get(policy) {
             return Ok(covered);
         }
-        let covered = if policy == empty_policy() {
-            true
-        } else {
-            let has_table = match self.has_policies {
-                Some(exists) => exists,
-                None => *self
-                    .has_policies
-                    .insert(schema::has_policies(self.connection)?),
-            };
-            if has_table {
-                let stored: Option<String> = self
-                    .connection
-                    .query_row(
-                        "SELECT exclusions FROM policies WHERE policy=?1",
-                        [policy],
-                        |row| row.get(0),
-                    )
-                    .optional()?;
-                stored
-                    .as_deref()
-                    .and_then(|json| serde_json::from_str::<crate::Exclusions>(json).ok())
-                    .filter(|prev| super::policy_hash(prev).is_ok_and(|hash| hash == policy))
-                    .is_some_and(|prev| policy_covers(self.current, prev))
-            } else {
-                false
-            }
-        };
+        let covered = policy == empty_policy()
+            || stored_policy(self.connection, policy)?
+                .is_some_and(|prev| policy_covers(self.current, prev));
         self.memo.insert(policy.to_owned(), covered);
         Ok(covered)
     }
 }
 
-fn hidden_antigravity_parent(parent_id: Option<&str>, matcher: Option<&MultiMatcher<'_>>) -> bool {
+fn hidden_antigravity_parent(
+    parent_id: Option<&str>,
+    source: &str,
+    matcher: Option<&MultiMatcher<'_>>,
+) -> bool {
     let (Some(parent_id), Some(matcher)) = (parent_id, matcher) else {
         return false;
     };
-    let parent = SessionKey {
-        agent: Agent::Antigravity,
-        id: parent_id.to_owned(),
-    };
-    !matcher.matching(&parent, &[]).is_empty()
+    !matcher
+        .matching_beside(Path::new(source), &links::conversation(parent_id.into()))
+        .is_empty()
+}
+
+fn hidden_conversations<'a>(
+    connection: &Connection,
+    namespace: &str,
+    exclusions: &crate::Exclusions,
+    matcher: &MultiMatcher<'_>,
+    rows: impl IntoIterator<Item = &'a links::Row>,
+) -> Result<Hidden> {
+    let store = |_: &str, path: &Path| matcher.antigravity_store(path).map(Path::to_path_buf);
+    Ok(Lineages::load(connection, Some(namespace), rows, store)?.hidden(exclusions))
 }
 
 fn decode_cached_source(
@@ -416,7 +435,7 @@ pub(super) fn cache(connection: &Connection, index: &IndexSession, agent: Agent)
         )
     });
     let mut coverage = PolicyCoverage::new(connection, &index.context.exclusions);
-    let mut descendants = None;
+    let mut hidden = Hidden::default();
     let mut statement = connection.prepare(&sql)?;
     let mut rows = if has_exclusions {
         statement.query(params![
@@ -435,7 +454,16 @@ pub(super) fn cache(connection: &Connection, index: &IndexSession, agent: Agent)
         ])?
     };
     let mut cached = Cached::default();
+    if has_exclusions && agent == Agent::Antigravity {
+        let rows = links::rows(connection, Some(namespace))?;
+        if let Some(matcher) = matcher.as_ref().filter(|_| index.checks_ancestry(agent)) {
+            let exclusions = &index.context.exclusions;
+            hidden = hidden_conversations(connection, namespace, exclusions, matcher, &rows)?;
+        }
+        cached.links = links::by_database(rows);
+    }
     while let Some(row) = rows.next()? {
+        let source: String = row.get(1)?;
         let row_policy: String = row.get(7)?;
         let same_policy = row_policy == index.policy;
         let diagnostics_raw: String = row.get(5)?;
@@ -449,13 +477,12 @@ pub(super) fn cache(connection: &Connection, index: &IndexSession, agent: Agent)
             }
             let parent_id: Option<String> = row.get(8)?;
             if agent == Agent::Antigravity
-                && hidden_antigravity_parent(parent_id.as_deref(), matcher.as_ref())
+                && hidden_antigravity_parent(parent_id.as_deref(), &source, matcher.as_ref())
             {
                 continue;
             }
         }
         let id: String = row.get(0)?;
-        let source: String = row.get(1)?;
         let dependencies: Vec<PathBuf> = decode(&row.get::<_, String>(2)?)?;
         let key = SessionKey { agent, id };
         if matcher
@@ -465,15 +492,10 @@ pub(super) fn cache(connection: &Connection, index: &IndexSession, agent: Agent)
             continue;
         }
         if index.checks_ancestry(agent) {
-            let loaded = match descendants.as_ref() {
-                Some(loaded) => loaded,
-                None => descendants.insert(scrub::Descendants::load(
-                    connection,
-                    Some(namespace),
-                    &index.context.exclusions,
-                )?),
-            };
-            if !loaded.matching(namespace, &key)?.is_empty() {
+            let store = matcher
+                .as_ref()
+                .and_then(|matcher| matcher.antigravity_store(Path::new(&source)));
+            if !hidden.matching(namespace, store, &key.id)?.is_empty() {
                 continue;
             }
         }
@@ -817,16 +839,73 @@ pub(super) fn replaced(
     Ok(dropped)
 }
 
+/// What a session adds to the full-text index.
+pub(super) struct Text {
+    entries: bool,
+    title: Option<String>,
+}
+
+impl Text {
+    pub(super) fn is_lost_in(&self, later: &Self) -> bool {
+        self.entries && !later.entries || self.title.is_some() && self.title != later.title
+    }
+}
+
+pub(super) fn text(connection: &Connection, namespace: &str, raw: &RawSession) -> Result<Text> {
+    Ok(connection
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM entries WHERE namespace=?1 AND agent=?2 AND id=?3),
+               (SELECT json_extract(t.metadata,'$.title') FROM search_documents d
+                JOIN sessions t ON t.namespace=d.namespace AND t.agent=d.agent AND t.id=d.id
+                WHERE d.namespace=?1 AND d.agent=?2 AND d.id=?3 AND d.kind='title')",
+        )?
+        .query_row(
+            params![namespace, raw.key.agent.as_str(), raw.key.id],
+            |row| {
+                Ok(Text {
+                    entries: row.get(0)?,
+                    title: row.get(1)?,
+                })
+            },
+        )?)
+}
+
+/// The list under which the stored text of a session was last read or kept. A failed read replaces
+/// the policy, but not the text.
+pub(super) fn judged_under(
+    connection: &Connection,
+    namespace: &str,
+    raw: &RawSession,
+) -> Result<Option<crate::Exclusions>> {
+    let policy: Option<String> = connection
+        .prepare_cached(
+            "SELECT policy FROM sources
+             WHERE namespace=?1 AND agent=?2 AND source=?3 AND id=?4 AND status IN (?5,?6)",
+        )?
+        .query_row(
+            params![
+                namespace,
+                raw.key.agent.as_str(),
+                raw.source,
+                raw.key.id,
+                SourceStatus::Fresh.as_str(),
+                SourceStatus::Partial.as_str()
+            ],
+            |row| row.get(0),
+        )
+        .optional()?;
+    policy.map_or(Ok(None), |policy| stored_policy(connection, &policy))
+}
+
 pub(super) fn delete_session(
     connection: &Connection,
     namespace: &str,
     raw: &RawSession,
-) -> Result<()> {
-    connection.execute(
+) -> Result<usize> {
+    Ok(connection.execute(
         "DELETE FROM sessions WHERE namespace=?1 AND agent=?2 AND (id=?3 OR source=?4)",
         params![namespace, raw.key.agent.as_str(), raw.key.id, raw.source],
-    )?;
-    Ok(())
+    )?)
 }
 
 #[derive(Clone, Copy)]
@@ -1237,16 +1316,22 @@ impl IndexSession {
         )))
     }
 
-    fn matching_ancestor(&self, key: &SessionKey) -> Result<crate::Exclusions> {
+    fn matching_ancestor(
+        &self,
+        session: &Session,
+        matcher: &MultiMatcher<'_>,
+    ) -> Result<crate::Exclusions> {
         let namespace = self.namespace_for(Agent::Antigravity);
-        let mut cached = self.descendants.borrow_mut();
-        if let Some(descendants) = cached.as_ref() {
-            return descendants.matching(namespace, key);
+        let store = matcher.antigravity_store(Path::new(&session.source));
+        let mut cached = self.hidden.borrow_mut();
+        if let Some(hidden) = cached.as_ref() {
+            return hidden.matching(namespace, store, &session.key.id);
         }
-        let descendants =
-            scrub::Descendants::load(&self.connection, Some(namespace), &self.context.exclusions)?;
-        let matching = descendants.matching(namespace, key)?;
-        *cached = Some(descendants);
+        let rows = links::rows(&self.connection, Some(namespace))?;
+        let exclusions = &self.context.exclusions;
+        let hidden = hidden_conversations(&self.connection, namespace, exclusions, matcher, &rows)?;
+        let matching = hidden.matching(namespace, store, &session.key.id)?;
+        *cached = Some(hidden);
         Ok(matching)
     }
 
@@ -1265,12 +1350,12 @@ impl IndexSession {
         let mut matching = matcher.matching(key, &dependencies);
         let ancestry = self.checks_ancestry(key.agent);
         if ancestry {
-            matching = matching.union(self.matching_ancestor(key)?);
+            matching = matching.union(self.matching_ancestor(session, matcher)?);
         }
         if key.agent == Agent::Antigravity
             && let Some(parent) = session.parent.as_ref()
         {
-            matching = matching.union(matcher.matching(parent, &[]));
+            matching = matching.union(matcher.matching_beside(Path::new(&session.source), parent));
         }
         let withheld = !matching.is_empty();
         self.matches.borrow_mut().add_entries(&matching);

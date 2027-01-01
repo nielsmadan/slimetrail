@@ -13,6 +13,7 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
+use support::{RefreshSpy, forge_record, holding};
 
 const HIDDEN: &str = "held-0001";
 const SHOWN: &str = "open-0002";
@@ -258,42 +259,6 @@ fn session_ids(ctx: &Context, agent: Agent) -> Envelope<Vec<String>> {
 
 fn index_all(ctx: &Context) -> Envelope<IndexStats> {
     refresh(ctx, &BTreeSet::new(), &RefreshOptions::FULL).unwrap()
-}
-
-fn files_below(directory: &Path) -> Vec<PathBuf> {
-    fs::read_dir(directory)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .flat_map(|path| {
-            if path.is_dir() {
-                files_below(&path)
-            } else {
-                vec![path]
-            }
-        })
-        .collect()
-}
-
-/// The checksums in the 136-byte header of a WAL index can equal a short marker by chance.
-fn contents(path: &Path) -> Vec<u8> {
-    let bytes = fs::read(path).unwrap();
-    let header = if path.to_string_lossy().ends_with("-shm") {
-        136
-    } else {
-        0
-    };
-    bytes.into_iter().skip(header).collect()
-}
-
-fn holding(directory: &Path, needle: &[u8]) -> Vec<PathBuf> {
-    files_below(directory)
-        .into_iter()
-        .filter(|path| {
-            contents(path)
-                .windows(needle.len())
-                .any(|window| window == needle)
-        })
-        .collect()
 }
 
 fn check_every_command(ctx: &Context, agent: Agent, way: Way, control: &Context) {
@@ -884,18 +849,6 @@ fn sessions_an_older_version_indexed_are_scrubbed() {
     fs::set_permissions(&record, fs::Permissions::from_mode(0o600)).unwrap();
     session_ids(&listing, Agent::Claude);
     assert_eq!(holding(&ctx.index_dir, RARE), Vec::<PathBuf>::new());
-}
-
-/// Makes the index claim that it was cleared for the list.
-fn forge_record(listing: &Context) {
-    let seq: i64 = Connection::open(listing.index_dir.join(DATABASE))
-        .unwrap()
-        .query_row("SELECT refresh_seq FROM settings", [], |row| row.get(0))
-        .unwrap();
-    let forged = json!({"refresh_seq": seq, "exclusions": listing.exclusions});
-    let record = listing.index_dir.join("exclusions.json");
-    write(&record, &forged.to_string());
-    fs::set_permissions(&record, fs::Permissions::from_mode(0o600)).unwrap();
 }
 
 #[test]
@@ -3078,14 +3031,6 @@ fn antigravity_lineage_error_refuses_cross_policy_reuse_across_exact_live_and_re
 
 #[test]
 fn cross_policy_live_search_exact_entries_and_append_resume_reuse_unaffected_rows() {
-    struct RefreshSpy(std::sync::Mutex<BTreeSet<Agent>>);
-    impl Observer for RefreshSpy {
-        fn observe(&self, _event: RefreshEvent) {}
-        fn search_needs_refresh(&self, _ctx: &Context, agents: &BTreeSet<Agent>) {
-            self.0.lock().unwrap().extend(agents.iter().copied());
-        }
-    }
-
     let dir = tempfile::tempdir().unwrap();
     let ctx = support::context(dir.path());
     let shown_path = claude(&ctx, SHOWN, "harmless initial");
@@ -3104,7 +3049,7 @@ fn cross_policy_live_search_exact_entries_and_append_resume_reuse_unaffected_row
         1
     );
 
-    let spy = RefreshSpy(std::sync::Mutex::new(BTreeSet::new()));
+    let spy = RefreshSpy::default();
     let query_with_spy = RefreshOptions {
         observer: Some(&spy),
         ..RefreshOptions::QUERY
@@ -3125,7 +3070,7 @@ fn cross_policy_live_search_exact_entries_and_append_resume_reuse_unaffected_row
             .collect::<Vec<_>>(),
         [SHOWN]
     );
-    assert!(spy.0.lock().unwrap().is_empty());
+    assert_eq!(spy.asked(), BTreeSet::new());
 
     let mut read_before_append = Vec::new();
     let exact_before = entries(

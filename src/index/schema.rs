@@ -66,6 +66,21 @@ CREATE TABLE throughput(agent TEXT NOT NULL, coverage TEXT NOT NULL, bytes INTEG
 const POLICIES: &str =
     "CREATE TABLE IF NOT EXISTS policies(policy TEXT PRIMARY KEY, exclusions TEXT NOT NULL);";
 
+// Links read before the indexed text say nothing about it. The triggers also serve builds that do not
+// know the table.
+const CONVERSATION_LINKS: &str = "
+CREATE TABLE IF NOT EXISTS conversation_links(namespace TEXT NOT NULL, database TEXT NOT NULL, id TEXT NOT NULL, links TEXT NOT NULL, PRIMARY KEY(namespace,database)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS conversation_links_id ON conversation_links(namespace,id);
+CREATE TRIGGER IF NOT EXISTS conversation_links_source AFTER DELETE ON sources
+ WHEN old.agent='antigravity'
+ BEGIN DELETE FROM conversation_links WHERE namespace=old.namespace AND id=old.id; END;
+CREATE TRIGGER IF NOT EXISTS conversation_links_added AFTER INSERT ON sources WHEN new.agent='antigravity'
+ BEGIN DELETE FROM conversation_links WHERE namespace=new.namespace AND id=new.id; END;
+CREATE TRIGGER IF NOT EXISTS conversation_links_changed AFTER UPDATE OF fingerprint ON sources
+ WHEN new.agent='antigravity' AND old.fingerprint<>new.fingerprint
+ BEGIN DELETE FROM conversation_links WHERE namespace=new.namespace AND id=new.id; END;
+";
+
 const SECURE_WRITES: &str = "
 CREATE TABLE IF NOT EXISTS secure_writes(id INTEGER PRIMARY KEY CHECK(id=1), refresh_seq INTEGER NOT NULL);
 CREATE TRIGGER IF NOT EXISTS secure_writes_rebuild AFTER UPDATE OF coverage_pending ON settings BEGIN DELETE FROM secure_writes; END;
@@ -82,6 +97,7 @@ pub(super) const DOCUMENTS_DELETE: &str = "CREATE TRIGGER documents_delete AFTER
 fn create(connection: &Connection) -> Result<()> {
     connection.execute_batch(SCHEMA)?;
     ensure_policies(connection)?;
+    ensure_conversation_links(connection)?;
     mark_secure_written(connection, 0)?;
     connection.execute_batch(SECURE_WRITES_GUARD)?;
     connection.execute_batch(DOCUMENTS_DELETE)?;
@@ -172,6 +188,7 @@ pub(super) fn open(
         VERSION => {
             check_layout(&transaction)?;
             ensure_policies(&transaction)?;
+            ensure_conversation_links(&transaction)?;
         }
         _ => {
             return Err(version_mismatch());
@@ -227,6 +244,11 @@ pub(super) fn ensure_policies(connection: &Connection) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn ensure_conversation_links(connection: &Connection) -> Result<()> {
+    connection.execute_batch(CONVERSATION_LINKS)?;
+    Ok(())
+}
+
 fn has(connection: &Connection, kind: &str, name: &str) -> Result<bool> {
     Ok(connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type=?1 AND name=?2)",
@@ -235,7 +257,7 @@ fn has(connection: &Connection, kind: &str, name: &str) -> Result<bool> {
     )?)
 }
 
-fn has_table(connection: &Connection, name: &str) -> Result<bool> {
+pub(super) fn has_table(connection: &Connection, name: &str) -> Result<bool> {
     has(connection, "table", name)
 }
 

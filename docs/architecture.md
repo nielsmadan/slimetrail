@@ -201,9 +201,36 @@ or duplicate identities. On refresh, `store::keep_reused` advances both `generat
 hashes, and hash mismatches force a fresh read. The policy hash covers the listed IDs, paths and
 aliases and leaves out the file identities Slugline records for listed paths. The matcher also checks admitted sources and stored
 keys, dependencies, and Antigravity parents before reads, including rows added by a concurrent
-process. For Antigravity session refs, scrub and indexed reads follow the stored `Session.parent`
-links within each namespace. Each ancestor is checked against Slugline's list. A link to an
-unindexed parent still counts.
+process. For Antigravity session refs, scrub and indexed reads apply Slugline's rule to what the
+index knows (`src/index/lineage.rs`), separately for each namespace and store folder: a conversation
+is hidden if its parent or root is listed by ID, or if its parent is hidden. The parent stored with a
+session comes from the shared summaries and overrides the one in the conversation's database. A link
+to an unindexed parent still counts.
+
+With a list, Antigravity discovery needs the parent links in every conversation database. The
+`conversation_links` table keeps what Slugline read, one row per namespace and database, so that an
+unchanged database is not copied and opened again. Rows hold links, never a verdict, and Slugline
+withholds those of hidden conversations. Searches, `read` and `entries` use the table without writing
+to it. Only a search that read links the table lacks asks for a refresh, which stores them.
+
+Triggers delete the links of a conversation when its source row is added, changes its fingerprint or
+goes. A refresh saves links only if the database is still as it was when they were read. So a row
+never says anything about text that was read from a later database, and `forget --check` can rely on
+it.
+
+Clearing removes a row if it names a listed conversation, if its conversation is hidden, or if it
+cannot be read or its JSON contradicts its columns. Rows are matched only against the store folder
+that holds the database, because another folder can hold a conversation with the same ID. New links
+must pass the same check before they are stored or count as missing; otherwise clearing and refreshes
+would undo each other for ever. A complete refresh removes rows whose database and session are both
+gone. While the session is indexed, its row can be the only evidence that ties its text to a listed
+conversation.
+
+With Antigravity refs on the list, a refresh also removes sessions it could not judge: those that an
+incomplete inventory left out, since they can be hidden, and those whose files could not be read
+consistently. If a reread loses a session's text or title because its ancestry is unreadable, the refs
+that were not on the list when the old text was read leave `exclusions.json`, so its postings are
+merged away.
 
 `src/index/scrub.rs` clears the index before `IndexSession::open` takes its shared lock. `tail`
 checks an existing index. `slimetrail forget` forces a rewrite for a nonempty list. `Clearing` runs
@@ -359,7 +386,11 @@ without breaking older v10 binaries (with a `secure_writes_rebuild` trigger clea
 of `secure_writes` (or `secure_writes` is cleared), so the next clearing copies the file once before
 in-place clearing resumes. An older binary can also stop while it clears sessions, before
 `refresh_seq` advances. The `secure_writes_guard` trigger covers that: it empties `secure_writes` when
-a connection without `secure_delete=ON` updates `refresh_runs`, which those binaries do first. The JSON protocol uses version 1. Schema,
+a connection without `secure_delete=ON` updates `refresh_runs`, which those binaries do first. The
+additive `conversation_links` table, created in the same two places as `policies`, is unknown to
+earlier v10 binaries. Its triggers remove the links of a session they add, change or delete, and this
+version checks every row itself before it reports an index as clear.
+The JSON protocol uses version 1. Schema,
 reader and search normalization changes that alter existing stored data require a new index
 version.
 

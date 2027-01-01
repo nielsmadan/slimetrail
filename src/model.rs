@@ -271,7 +271,7 @@ pub struct IndexStats {
 pub struct ForgetStats {
     pub removed: u64,
     pub indexes_removed: u64,
-    /// List entries that matched no indexed session.
+    /// List entries that matched no indexed session or stored parent link.
     pub unmatched: Vec<String>,
     /// Files in the index directory that slimetrail does not know, which it leaves alone.
     pub unrecognized_files: Vec<String>,

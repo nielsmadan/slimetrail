@@ -4,6 +4,8 @@ pub mod coverage;
 pub mod estimate;
 mod exact;
 mod hooks;
+mod lineage;
+mod links;
 mod live;
 mod lock;
 mod multi;
@@ -33,7 +35,7 @@ use crate::{
 use rusqlite::Connection;
 use std::{
     cell::{Cell, RefCell},
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs::File,
     time::{Duration, Instant},
 };
@@ -95,7 +97,7 @@ pub struct IndexSession {
     refreshed: BTreeSet<Agent>,
     stale: BTreeSet<Agent>,
     antigravity_refs: bool,
-    descendants: RefCell<Option<scrub::Descendants>>,
+    hidden: RefCell<Option<lineage::Hidden>>,
     deferred_antigravity: Option<BTreeSet<String>>,
 
     excluded: Cell<bool>,
@@ -203,7 +205,7 @@ impl IndexSession {
             refreshed: BTreeSet::new(),
             stale: BTreeSet::new(),
             antigravity_refs: scrub::lists_antigravity(&ctx.exclusions),
-            descendants: RefCell::new(None),
+            hidden: RefCell::new(None),
             deferred_antigravity: None,
             lease,
             keeps_lease: false,
@@ -242,6 +244,16 @@ impl IndexSession {
 
     fn checks_ancestry(&self, agent: Agent) -> bool {
         agent == Agent::Antigravity && self.antigravity_refs
+    }
+
+    /// The matcher that clearing uses for this session's Antigravity rows.
+    fn conversation_guards<'a>(
+        &self,
+        exclusions: &'a crate::Exclusions,
+    ) -> Result<BTreeMap<String, MultiMatcher<'a>>> {
+        let namespace = self.namespaces.stored(Agent::Antigravity);
+        let guard = scrub::guard_for(&namespace.roots_json, exclusions)?;
+        Ok(BTreeMap::from([(namespace.id.clone(), guard)]))
     }
 
     fn note_excluded(&self, excluded: bool) {
@@ -543,7 +555,7 @@ impl IndexSession {
     fn unpin(&self) -> Result<()> {
         if !self.connection.is_autocommit() {
             self.connection.execute_batch("ROLLBACK")?;
-            self.descendants.take();
+            self.hidden.take();
         }
         Ok(())
     }

@@ -147,8 +147,8 @@ slimetrail search 'connection refused' --exclude-file held.json
 ```
 
 `forget` clears the listed sessions from the index. List both the ref and the file path to keep
-a renamed transcript closed. For Antigravity, list descendants separately when the index lacks
-[parent links](docs/user/excluding.md#limits).
+a renamed transcript closed. If the index was filled without a list, also run `slimetrail index` with
+the list, so that Antigravity [descendants](docs/user/excluding.md#limits) are found.
 
 ## Scripts and exit codes
 

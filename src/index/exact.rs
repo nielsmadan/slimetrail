@@ -1,8 +1,8 @@
 use super::{IndexSession, lock, refresh, store};
 use crate::{
-    Diagnostic, DiscoveryCache, Entry, Envelope, Error, RawSession, Result, Session, SessionKey,
+    Diagnostic, Entry, Envelope, Error, RawSession, Result, Session, SessionKey,
     index::cache::Resume,
-    sources::{Inventory, PrefixCheck, Source},
+    sources::{DiscoveryLookup, Inventory, PrefixCheck, Source},
 };
 use std::{
     fs::File,
@@ -76,13 +76,13 @@ impl IndexSession {
         emit: &mut dyn FnMut(Entry) -> Result<()>,
     ) -> Result<Envelope<Session>> {
         let cached = store::cache(&self.connection, self, key.agent)?;
-        let previous = &cached.discovery;
+        let lookup = cached.lookup();
         self.mark_stale(key.agent);
         let (indexed_session, same_policy) = match self.session_with_policy(key)? {
             Some((session, same)) => (Some(session), same),
             None => (None, false),
         };
-        let mut found = self.discover(reader, key, Some(previous), indexed_session);
+        let mut found = self.discover(reader, key, Some(&lookup), indexed_session);
         let initial_complete = found.complete;
         let mut retries_used = 0;
         while found.enumeration_failed && retries_used < RETRY_DELAYS.len() {
@@ -249,16 +249,10 @@ impl IndexSession {
         &self,
         reader: &dyn Source,
         key: &SessionKey,
-        previous: Option<&DiscoveryCache>,
+        lookup: Option<&dyn DiscoveryLookup>,
         indexed: Option<Session>,
     ) -> ExactSource {
-        let found = super::inventory(
-            reader,
-            &self.context,
-            &self.matcher_roots,
-            previous.map(|p| p as &dyn crate::sources::DiscoveryLookup),
-            None,
-        );
+        let found = super::inventory(reader, &self.context, &self.matcher_roots, lookup, None);
         if let Ok(discovery) = &found {
             self.note_discovery(key.agent, discovery);
         }
@@ -539,7 +533,7 @@ pub(super) mod tests {
         .unwrap();
         let reader = source_for(&ctx.discovery(), Agent::Claude).unwrap();
         let found = reader
-            .discover_with(&ctx.discovery(), Some(&DiscoveryCache::default()))
+            .discover_with(&ctx.discovery(), Some(&crate::DiscoveryCache::default()))
             .unwrap();
         let raw = &found.sessions[0];
         let index = IndexSession::open(&ctx).unwrap();

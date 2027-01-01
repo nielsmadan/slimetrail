@@ -7,7 +7,8 @@ use std::{
 };
 
 pub(crate) struct MultiMatcher<'a> {
-    matchers: Vec<slugline::ExclusionMatcher<'a>>,
+    /// Each with its Antigravity folder.
+    matchers: Vec<(PathBuf, slugline::ExclusionMatcher<'a>)>,
 }
 
 impl<'a> MultiMatcher<'a> {
@@ -17,7 +18,10 @@ impl<'a> MultiMatcher<'a> {
                 .iter()
                 .map(|root| {
                     let safe = crate::roots::safe_matcher_root(root);
-                    exclusions.matcher(&safe, cwd)
+                    (
+                        root.antigravity_data.clone(),
+                        exclusions.matcher(&safe, cwd),
+                    )
                 })
                 .collect(),
         }
@@ -26,15 +30,40 @@ impl<'a> MultiMatcher<'a> {
     pub(crate) fn matching(&self, key: &SessionKey, dependencies: &[PathBuf]) -> Exclusions {
         self.matchers
             .iter()
-            .fold(Exclusions::default(), |acc, matcher| {
+            .fold(Exclusions::default(), |acc, (_, matcher)| {
                 acc.union(matcher.matching(key, dependencies))
+            })
+    }
+
+    /// The innermost Antigravity folder that holds `path`.
+    pub(crate) fn antigravity_store(&self, path: &Path) -> Option<&Path> {
+        self.matchers
+            .iter()
+            .map(|(store, _)| store.as_path())
+            .filter(|store| !store.as_os_str().is_empty() && path.starts_with(store))
+            .max_by_key(|store| store.components().count())
+    }
+
+    /// The entries that cover the conversation in the folder that holds `source`. Another folder can
+    /// hold a conversation with the same ID. For a file outside every folder, any of them counts.
+    pub(crate) fn matching_beside(&self, source: &Path, key: &SessionKey) -> Exclusions {
+        self.matching_in(self.antigravity_store(source), key)
+    }
+
+    /// `None` stands for all folders.
+    pub(crate) fn matching_in(&self, store: Option<&Path>, key: &SessionKey) -> Exclusions {
+        self.matchers
+            .iter()
+            .filter(|(own, _)| store.is_none_or(|store| own == store))
+            .fold(Exclusions::default(), |acc, (_, matcher)| {
+                acc.union(matcher.matching(key, &[]))
             })
     }
 
     pub(crate) fn matching_path(&self, path: &Path) -> Exclusions {
         self.matchers
             .iter()
-            .fold(Exclusions::default(), |acc, matcher| {
+            .fold(Exclusions::default(), |acc, (_, matcher)| {
                 acc.union(matcher.matching_path(path))
             })
     }

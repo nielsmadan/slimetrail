@@ -1,9 +1,13 @@
 use crate::{
     AppendState, Fingerprint, SessionKey,
-    sources::{DiscoveryLookup, KnownSource, PrefixCheck},
+    sources::{ConversationLinks, DiscoveryLookup, KnownSource, PrefixCheck},
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{
+    cell::RefCell,
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 pub(super) struct Resume {
     pub state: AppendState,
     pub check: PrefixCheck,
@@ -51,5 +55,62 @@ impl DiscoveryLookup for DiscoveryCache {
     }
     fn verify_content(&self, source: &str, content_hash: &str) -> bool {
         matches!(self.by_source.get(source).and_then(|cached|cached.state.as_ref()),Some(SourceState::Content{sha256}) if sha256==content_hash)
+    }
+}
+
+/// A `DiscoveryCache` together with the stored conversation links.
+pub(super) struct Lookup<'a> {
+    cache: &'a DiscoveryCache,
+    links: &'a BTreeMap<PathBuf, ConversationLinks>,
+    new: Option<RefCell<Vec<ConversationLinks>>>,
+}
+
+impl<'a> Lookup<'a> {
+    pub(super) const fn new(
+        cache: &'a DiscoveryCache,
+        links: &'a BTreeMap<PathBuf, ConversationLinks>,
+    ) -> Self {
+        Self {
+            cache,
+            links,
+            new: None,
+        }
+    }
+
+    pub(super) fn collecting(self) -> Self {
+        Self {
+            new: Some(RefCell::default()),
+            ..self
+        }
+    }
+
+    pub(super) fn into_new_links(self) -> Vec<ConversationLinks> {
+        self.new.map(RefCell::into_inner).unwrap_or_default()
+    }
+}
+
+impl DiscoveryLookup for Lookup<'_> {
+    fn known(&self, source: &str) -> Option<KnownSource> {
+        self.cache.known(source)
+    }
+    fn reuse_snapshot(&self, source: &str, candidate: &KnownSource) -> bool {
+        self.cache.reuse_snapshot(source, candidate)
+    }
+    fn wants_content_verify(&self) -> bool {
+        self.cache.wants_content_verify()
+    }
+    fn verify_content(&self, source: &str, content_hash: &str) -> bool {
+        self.cache.verify_content(source, content_hash)
+    }
+    fn known_links(&self, database: &Path) -> Option<ConversationLinks> {
+        self.links.get(database).cloned()
+    }
+    fn wants_links(&self) -> bool {
+        self.new.is_some()
+    }
+    fn save_links(&self, links: ConversationLinks) {
+        if let Some(new) = &self.new {
+            new.borrow_mut().push(links);
+        }
     }
 }

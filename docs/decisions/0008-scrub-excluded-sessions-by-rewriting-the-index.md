@@ -3,7 +3,7 @@
 **Status:** accepted
 
 **Recorded:** 2026-12-25, from the exclusion list. Changed 2026-12-30: clearing goes on after a stop
-and copies the file only when it has to.
+and copies the file only when it has to. Changed 2026-12-31: Antigravity parent links are stored.
 
 ## Context
 
@@ -87,6 +87,39 @@ slimetrail 0.4.0 uses the same index file and knows nothing of the record, but i
 `refresh_seq` on every refresh. The record stores that number and counts only while it is still the
 index's own. This avoids an index version bump, which would make every user rebuild.
 
+**Antigravity parent links are stored, and cleared with the text.** With a list, Slugline has to know
+the parent and root in every conversation database, and opening them all dominated each search. The
+additive `conversation_links` table keeps these links per namespace and database. They name
+conversations, so they are listed content themselves: clearing deletes a row that names a listed
+conversation, and also uses the rows to find sessions that only their links tie to one. It follows
+Slugline's rule, per store folder. Matching a folder's rows against another folder's list entries
+would remove sessions that the next refresh adds again, and clearing would never end. In two rare
+cases it hides more than Slugline: below an ancestor whose files are listed by path, and beyond the 64
+ancestors that Slugline follows. Each is cleared once, because the rows in between go too.
+
+A session can be indexed without its links, by an older build or a run without a list. `forget --check`
+then answers `not_checked` until a run with the list has judged the session. What counts is the list
+the session was last read or kept under, not whether that run was complete. A run with the list
+removes what it cannot judge, so an unreadable session neither keeps its old text nor blocks the
+answer for ever. The price is that those sessions are read again later, all of them if the inventory
+of a whole folder fails half-way.
+
+Links are only evidence for the text they were read with. Any new version of a session therefore
+deletes its links, also when an older build writes it, and the next run with a list reads them again.
+
+Older builds do not know the table. Triggers do this for them. Three gaps remain, and all are accepted:
+
+- An older build that clears does not look into the table. If a visible session names a listed
+  conversation only as its root, that build reports the index as clear while the row still holds the
+  ID, and it keeps that session's text, as it always did. The next run of a current build finds and
+  clears both.
+- A child's row goes on naming a parent whose database is gone, as the child's own database and
+  session data do.
+- An older build that rereads a conversation whose database has become unreadable drops its text
+  without withdrawing the record in `exclusions.json`. Deleted postings of a listed conversation's
+  descendant can then remain while `forget --check` of a current build answers `clear`. The rows show
+  nothing of it, so only a `forget` removes them.
+
 A left-out session is reported by the informational `sessions_excluded` diagnostic. The same
 diagnostic names list entries that matched nothing, since a mistyped entry protects nothing. For the
 same reason a config file that was asked for by name but does not exist stops the run: a list must
@@ -104,6 +137,9 @@ Rejected alternatives:
   by swapping the binary alone.
 - Deleting the whole index, which costs a full rebuild for one session.
 - `VACUUM` in place, which needs a temporary copy and a log of the same size as well.
+- Letting the trigger on `conversation_links` also delete the rows that name the deleted conversation.
+  When an older build deletes a listed root, the child's row is the only evidence that the child's
+  text has to go. Without it, a later `forget` leaves the text.
 - Marking exclusions as incomplete results, which would make every run with a list exit 1.
 
 ## Consequences

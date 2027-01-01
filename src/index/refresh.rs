@@ -1,7 +1,7 @@
 use super::{
     IndexSession, Refreshed, Writer,
     estimate::{self, Gate, Work},
-    schema,
+    links, schema, scrub,
     store::{self, SourceStatus},
 };
 use crate::{
@@ -11,7 +11,7 @@ use crate::{
     SourceState,
     exclude::MultiMatcher,
     index::cache::Resume,
-    sources::{AppendObserver, PrefixCheck, Source},
+    sources::{AppendObserver, ConversationLinks, PrefixCheck, Source},
 };
 use rusqlite::Connection;
 use std::{
@@ -182,10 +182,11 @@ fn ingest_once(
     matcher: &mut Option<MultiMatcher<'_>>,
 ) -> Result<Outcome> {
     let coverage = writer.coverage;
+    let namespace = index.namespace_for(raw.key.agent);
     let transaction = writer.connection.savepoint()?;
     let resume = checkpoint.map(|resume| resume.state.entries);
     if resume.is_none() && writer.cleared.tracks_drops(&index.context) {
-        let replaced = store::replaced(&transaction, index.namespace_for(raw.key.agent), raw)?;
+        let replaced = store::replaced(&transaction, namespace, raw)?;
         if !replaced.is_empty() {
             let seen = BTreeSet::from([raw.source.clone()]);
             writer.cleared.record_drops(
@@ -197,15 +198,18 @@ fn ingest_once(
             )?;
         }
     }
+    let earlier = if resume.is_none()
+        && raw.key.agent == Agent::Antigravity
+        && writer.cleared.tracks_drops(&index.context)
+    {
+        let judged = store::judged_under(&transaction, namespace, raw)?;
+        Some((store::text(&transaction, namespace, raw)?, judged))
+    } else {
+        None
+    };
     prepare_rows(&transaction, index, raw, resume, generation)?;
     let Some(parsed) = parse_verified(source, raw, checkpoint, true, &mut |entry| {
-        store::entry(
-            &transaction,
-            index.namespace_for(raw.key.agent),
-            raw,
-            &entry,
-            coverage,
-        )
+        store::entry(&transaction, namespace, raw, &entry, coverage)
     })?
     else {
         return Ok(if source.drifted(raw) {
@@ -216,10 +220,20 @@ fn ingest_once(
             Outcome::Failed
         });
     };
+    if let Some((text, judged)) = earlier
+        && !parsed.parsed.complete
+        && text.is_lost_in(&store::text(&transaction, namespace, raw)?)
+    {
+        writer.cleared.admit_unjudged(matcher, judged.as_ref())?;
+    }
     if let Some(parent) = &parsed.parsed.session.parent {
-        writer
-            .cleared
-            .admit_parent(&index.context, &index.matcher_roots, matcher, parent)?;
+        writer.cleared.admit_parent(
+            &index.context,
+            &index.matcher_roots,
+            matcher,
+            parent,
+            &raw.source,
+        )?;
     }
     let outcome = record(
         &transaction,
@@ -253,7 +267,7 @@ fn prepare_rows(
     )?;
     let namespace = index.namespace_for(raw.key.agent);
     resume.map_or_else(
-        || store::delete_session(connection, namespace, raw),
+        || store::delete_session(connection, namespace, raw).map(drop),
         |entries| store::truncate(connection, namespace, raw, entries),
     )
 }
@@ -370,6 +384,7 @@ enum Inventory {
 pub(super) struct Planned {
     source: Box<dyn Source>,
     inventory: Inventory,
+    links: Vec<ConversationLinks>,
     pub(super) estimate: AgentEstimate,
 }
 
@@ -517,11 +532,12 @@ fn plan_agent(
     let mut cached = store::cache(connection, index, agent)?;
     cached.discovery.verify = mode == RefreshMode::Full;
     let recheck = store::rechecked(connection, index, agent)?;
+    let lookup = cached.collecting_lookup();
     let inventory = super::inventory(
         source.as_ref(),
         &index.context,
         &index.matcher_roots,
-        Some(&cached.discovery),
+        Some(&lookup),
         None,
     )
     .map_or(Inventory::Unavailable, |inventory| {
@@ -551,9 +567,11 @@ fn plan_agent(
             Coverage::Full => full,
         },
     );
+    let links = lookup.into_new_links();
     Ok(Planned {
         source,
         inventory,
+        links,
         estimate,
     })
 }
@@ -722,7 +740,7 @@ fn refresh_agent(
     let run = ingest_agent(
         index, writer, source, *discovery, steps, generation, tracker,
     )?;
-    publish_agent(index, writer, agent, (generation, seq), run)
+    publish_agent(index, writer, agent, (generation, seq), run, planned.links)
 }
 
 const fn combined(total: &IndexStats, run: &IndexStats) -> IndexStats {
@@ -796,10 +814,11 @@ impl AgentRun {
 
     fn record(
         &mut self,
-        connection: &Connection,
+        writer: &mut Writer,
         index: &IndexSession,
         raw: &RawSession,
         generation: i64,
+        matcher: &mut Option<MultiMatcher<'_>>,
         (work, result): (Work, Attempt),
     ) -> Result<()> {
         match result.outcome {
@@ -827,8 +846,12 @@ impl AgentRun {
                     "source_unavailable",
                     "Source could not be parsed consistently; previous entries are excluded",
                 );
+                let transaction = writer.connection.savepoint()?;
+                if index.checks_ancestry(raw.key.agent) {
+                    drop_unread(index, &transaction, &mut writer.cleared, raw, matcher)?;
+                }
                 store::source(
-                    connection,
+                    &transaction,
                     index,
                     raw,
                     SourceStatus::Failed,
@@ -836,6 +859,7 @@ impl AgentRun {
                     generation,
                     None,
                 )?;
+                transaction.commit()?;
                 extend_diagnostics(&mut self.diagnostics, [failed]);
             }
         }
@@ -1048,15 +1072,90 @@ fn ingest_agent(
             run.seen.insert(settled.raw.source.clone());
         }
         run.record(
-            &writer.connection,
+            writer,
             index,
             &settled.raw,
             generation,
+            &mut matcher,
             (work, settled.attempt),
         )?;
         tracker.advance(work.parsed());
     }
     Ok(run)
+}
+
+/// Removes the old text of a session that could not be read. Nothing serves it any more, and it can
+/// belong to a conversation that is hidden by now.
+fn drop_unread(
+    index: &IndexSession,
+    connection: &Connection,
+    cleared: &mut scrub::Cleared,
+    raw: &RawSession,
+    matcher: &mut Option<MultiMatcher<'_>>,
+) -> Result<()> {
+    let namespace = index.namespace_for(raw.key.agent);
+    if store::delete_session(connection, namespace, raw)? == 0 {
+        return Ok(());
+    }
+    let judged = store::judged_under(connection, namespace, raw)?;
+    cleared.admit_unjudged(matcher, judged.as_ref())?;
+    if !scrub::path_present(Path::new(&raw.source)) {
+        let gone = store::DroppedRow {
+            key: raw.key.clone(),
+            dependencies: raw.dependencies.clone(),
+            unseen_source: None,
+        };
+        cleared.record_drops(
+            &index.context,
+            &index.matcher_roots,
+            Some(matcher),
+            &[gone],
+            &BTreeSet::new(),
+        )?;
+    }
+    Ok(())
+}
+
+fn remove_vanished_links(
+    index: &IndexSession,
+    connection: &Connection,
+    cleared: &mut scrub::Cleared,
+) -> Result<()> {
+    let namespace = index.namespace_for(Agent::Antigravity);
+    let vanished = links::vanished(connection, namespace, scrub::path_present)?;
+    let dropped: Vec<_> = vanished
+        .iter()
+        .map(|(database, key)| store::DroppedRow {
+            key: key.clone(),
+            dependencies: vec![database.into()],
+            unseen_source: None,
+        })
+        .collect();
+    cleared.record_drops(
+        &index.context,
+        &index.matcher_roots,
+        None,
+        &dropped,
+        &BTreeSet::new(),
+    )?;
+    links::remove(
+        connection,
+        vanished
+            .keys()
+            .map(|database| [namespace, database.as_str()]),
+    )
+}
+
+fn store_links(
+    index: &IndexSession,
+    connection: &Connection,
+    cleared: &mut scrub::Cleared,
+    new: Vec<ConversationLinks>,
+) -> Result<()> {
+    let current = new.into_iter().filter(links::current).collect();
+    let storable = scrub::storable(connection, index, current)?;
+    cleared.admit_links(index, &storable)?;
+    links::save(connection, &storable)
 }
 
 fn publish_agent(
@@ -1065,6 +1164,7 @@ fn publish_agent(
     agent: Agent,
     (generation, seq): (i64, i64),
     run: AgentRun,
+    links: Vec<ConversationLinks>,
 ) -> Result<(Vec<Diagnostic>, IndexStats)> {
     let namespace = index.namespace_for(agent);
     let coverage = writer.coverage;
@@ -1077,7 +1177,8 @@ fn publish_agent(
         generation,
         &run.reused,
     )?;
-    let removed = if run.enumeration_complete {
+    // What an incomplete run left out can be hidden, and is not served under this list anyway.
+    let removed = if run.enumeration_complete || index.checks_ancestry(agent) {
         if writer.cleared.tracks_drops(&index.context) {
             let dropped = store::unlisted(&transaction, namespace, agent, generation)?;
             if dropped.is_empty() {
@@ -1096,11 +1197,15 @@ fn publish_agent(
             store::remove_unlisted(&transaction, namespace, agent, generation)?
         }
     } else {
-        if !index.checks_ancestry(agent) {
-            store::carry_forward(&transaction, namespace, agent, generation, &run.seen)?;
-        }
+        store::carry_forward(&transaction, namespace, agent, generation, &run.seen)?;
         0
     };
+    if agent == Agent::Antigravity {
+        if run.enumeration_complete {
+            remove_vanished_links(index, &transaction, &mut writer.cleared)?;
+        }
+        store_links(index, &transaction, &mut writer.cleared, links)?;
+    }
     let complete = run.enumeration_complete && run.diagnostics.is_empty();
     store::publish_run(
         &transaction,
@@ -1147,7 +1252,7 @@ mod tests {
 
     impl Source for ChangingSource {
         fn agent(&self) -> Agent {
-            Agent::Claude
+            self.reader.agent()
         }
         fn discover_with(
             &self,
@@ -1155,6 +1260,14 @@ mod tests {
             previous: Option<&dyn slugline::sources::DiscoveryLookup>,
         ) -> slugline::Result<Discovery> {
             self.reader.discover_with(ctx, previous)
+        }
+        fn inventory(
+            &self,
+            ctx: &slugline::DiscoveryContext,
+            lookup: Option<&dyn slugline::sources::DiscoveryLookup>,
+            key: Option<&SessionKey>,
+        ) -> slugline::Result<slugline::Inventory> {
+            self.reader.inventory(ctx, lookup, key)
         }
         fn parse(
             &self,
@@ -1203,6 +1316,14 @@ mod tests {
             previous: Option<&dyn slugline::sources::DiscoveryLookup>,
         ) -> slugline::Result<Discovery> {
             self.reader.discover_with(ctx, previous)
+        }
+        fn inventory(
+            &self,
+            ctx: &slugline::DiscoveryContext,
+            lookup: Option<&dyn slugline::sources::DiscoveryLookup>,
+            key: Option<&SessionKey>,
+        ) -> slugline::Result<slugline::Inventory> {
+            self.reader.inventory(ctx, lookup, key)
         }
         fn parse(
             &self,
@@ -1412,6 +1533,98 @@ mod tests {
                 .is_none()
         );
         index.verify_integrity().unwrap();
+    }
+
+    #[test]
+    fn old_text_that_was_not_judged_is_cleared_after_a_failed_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, _) = crate::index::exact::tests::antigravity_store(dir.path());
+        let path = ctx.roots.antigravity_data.join("conversations/child.db");
+        let agents = BTreeSet::from([Agent::Antigravity]);
+        let plain = ctx.clone().with_exclusions(crate::Exclusions::default());
+        let mut index = IndexSession::open(&plain).unwrap();
+        index.refresh(&agents, &RefreshOptions::QUERY).unwrap();
+        drop(index);
+        let mut index = IndexSession::open(&ctx).unwrap();
+        let held = |index: &IndexSession| {
+            index
+                .connection
+                .query_row("SELECT count(*) FROM entries", [], |r| r.get::<_, i64>(0))
+                .unwrap()
+        };
+        assert_eq!(held(&index), 1);
+        let file = fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH).unwrap();
+        let reader = ChangingSource {
+            reader: sources::source_for_in(
+                &ctx.discovery(),
+                Agent::Antigravity,
+                &index.staging.path,
+            )
+            .unwrap(),
+            path,
+            changes: 0,
+            calls: Arc::new(AtomicUsize::new(0)),
+            fail: true,
+        };
+
+        let failed = run_sources(&mut index, &agents, vec![Box::new(reader)]).unwrap();
+
+        assert_eq!(failed.data.unwrap().failed, 1, "{:?}", failed.diagnostics);
+        assert_eq!(held(&index), 0);
+        assert!(!crate::index::postings::holds_deleted(&index.connection).unwrap());
+    }
+
+    #[test]
+    fn old_text_of_a_file_that_moved_to_a_listed_path_is_cleared() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, summaries) = crate::index::exact::tests::antigravity_store(dir.path());
+        // The conversation is then gone for the second attempt, not found from its summary.
+        Connection::open(summaries)
+            .unwrap()
+            .execute("DELETE FROM conversation_summaries", [])
+            .unwrap();
+        let path = ctx.roots.antigravity_data.join("conversations/child.db");
+        let moved = dir.path().join("moved.db");
+        let list = crate::Exclusions::new(BTreeSet::new(), [moved.clone()]).unwrap();
+        let list = list.union(ctx.exclusions.clone());
+        let ctx = ctx.with_exclusions(list);
+        let agents = BTreeSet::from([Agent::Antigravity]);
+        let mut index = IndexSession::open(&ctx).unwrap();
+        index.refresh(&agents, &RefreshOptions::QUERY).unwrap();
+        let file = fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH).unwrap();
+        let reader = HookedSource {
+            reader: sources::source_for_in(
+                &ctx.discovery(),
+                Agent::Antigravity,
+                &index.staging.path,
+            )
+            .unwrap(),
+            hook: Box::new({
+                let path = path.clone();
+                move || fs::rename(&path, &moved).unwrap()
+            }),
+            calls: Arc::new(AtomicUsize::new(0)),
+        };
+        let reader = ChangingSource {
+            reader: Box::new(reader),
+            path,
+            changes: 0,
+            calls: Arc::new(AtomicUsize::new(0)),
+            fail: true,
+        };
+
+        let failed = run_sources(&mut index, &agents, vec![Box::new(reader)]).unwrap();
+
+        assert_eq!(failed.data.unwrap().failed, 1, "{:?}", failed.diagnostics);
+
+        let held: i64 = index
+            .connection
+            .query_row("SELECT count(*) FROM entries", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(held, 0);
+        assert!(!crate::index::postings::holds_deleted(&index.connection).unwrap());
     }
 
     struct RejectedResume {

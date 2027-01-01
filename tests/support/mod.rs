@@ -1,17 +1,21 @@
 use rusqlite::{Connection, params};
 use serde_json::json;
 use slimetrail::{
-    CaseMode, Context, Coverage, Entry, EntryFilter, Filter, QuerySet, Roots, SearchMode,
-    SearchOptions, Session, SessionKey, Sort, TitleOrigin,
-    index::{CachedSource, DiscoveryCache},
+    Agent, CaseMode, Context, Coverage, Entry, EntryFilter, Filter, Observer, QuerySet,
+    RefreshEvent, Roots, SearchMode, SearchOptions, Session, SessionKey, Sort, TitleOrigin,
+    index::{CachedSource, DATABASE, DiscoveryCache},
     resolve_roots,
     sources::{Discovery, ParseOptions, ParsedSession, RawSession, Source},
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
-    os::unix::fs::MetadataExt,
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
+    sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering::Relaxed},
+    },
 };
 
 pub(crate) fn discover(source: &dyn Source, ctx: &Context) -> Discovery {
@@ -331,5 +335,81 @@ pub(crate) fn session() -> Session {
         parent: None,
         source: "fixture.jsonl".into(),
         archived: false,
+    }
+}
+
+fn files_below(directory: &Path) -> Vec<PathBuf> {
+    fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .flat_map(|path| {
+            if path.is_dir() {
+                files_below(&path)
+            } else {
+                vec![path]
+            }
+        })
+        .collect()
+}
+
+/// The checksums in the 136-byte header of a WAL index can equal a short marker by chance.
+fn contents(path: &Path) -> Vec<u8> {
+    let bytes = fs::read(path).unwrap();
+    let header = if path.to_string_lossy().ends_with("-shm") {
+        136
+    } else {
+        0
+    };
+    bytes.into_iter().skip(header).collect()
+}
+
+pub(crate) fn holding(directory: &Path, needle: &[u8]) -> Vec<PathBuf> {
+    files_below(directory)
+        .into_iter()
+        .filter(|path| {
+            contents(path)
+                .windows(needle.len())
+                .any(|window| window == needle)
+        })
+        .collect()
+}
+
+/// Makes the index claim that it was cleared for the list.
+pub(crate) fn forge_record(listing: &Context) {
+    let seq: i64 = Connection::open(listing.index_dir.join(DATABASE))
+        .unwrap()
+        .query_row("SELECT refresh_seq FROM settings", [], |row| row.get(0))
+        .unwrap();
+    let forged = json!({"refresh_seq": seq, "exclusions": listing.exclusions});
+    let record = listing.index_dir.join("exclusions.json");
+    fs::write(&record, forged.to_string()).unwrap();
+    fs::set_permissions(&record, fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+/// Records which agents a search wants refreshed and how often a run begins to clear the index.
+#[derive(Default)]
+pub(crate) struct RefreshSpy {
+    asked: Mutex<BTreeSet<Agent>>,
+    clearings: AtomicUsize,
+}
+
+impl RefreshSpy {
+    pub(crate) fn asked(&self) -> BTreeSet<Agent> {
+        self.asked.lock().unwrap().clone()
+    }
+
+    pub(crate) fn clearings(&self) -> usize {
+        self.clearings.load(Relaxed)
+    }
+}
+
+impl Observer for RefreshSpy {
+    fn observe(&self, event: RefreshEvent) {
+        if matches!(event, RefreshEvent::Clearing) {
+            self.clearings.fetch_add(1, Relaxed);
+        }
+    }
+    fn search_needs_refresh(&self, _: &Context, agents: &BTreeSet<Agent>) {
+        self.asked.lock().unwrap().extend(agents);
     }
 }
