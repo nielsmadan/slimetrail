@@ -7,6 +7,21 @@ land in a minor release and are called out explicitly.
 Don't edit this file by hand or add an `Unreleased` section; `curtains` refuses to release while
 one is present.
 
+## 0.8.0 - 2027-01-01
+
+### Features
+
+- Searches with an exclusion list reuse stored Antigravity links (#38)
+- Searches answer while a deleted session is cleared from the index (#40)
+- Partly read Antigravity sessions are read again when the reader improves (#41)
+
+### Fixes
+
+- Clean deleted sessions in place when the exclusion list has paths (#31)
+- Search large session databases faster on macOS with an exclusion list and say why an Antigravity session is partial (#32)
+- Keep the progress of clearing excluded sessions when a command is stopped (#34)
+- A shorter exclusion list no longer makes every session be read again (#39)
+
 ## 0.7.0 - 2026-12-29
 
 ### Features
