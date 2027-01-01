@@ -23,6 +23,10 @@ tail. Leave fuzzy search, embeddings, a daemon and file watching out of scope.
   overlap with stores.
 - Parser, schema or search-normalization changes can require a new index version, and old versions
   are pruned only once the new one has published data.
+- Amended on 2027-01-01: a Slugline update that reads more of partial Antigravity sessions raises a
+  reader number stored with those rows instead of the index version. Only they are read again, older
+  builds can keep sharing the index, and nobody waits for a full rebuild. This is safe only if the new
+  reader returns the same for every session stored as complete, so check that before raising the number.
 - Indexing costs time and disk on first use, which [0004](0004-never-silently-miss-a-session.md)
   bounds without hiding sessions.
 - Superseded in part by [0006](0006-search-reconciles-live-sources.md), which moved search from

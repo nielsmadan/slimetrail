@@ -44,7 +44,13 @@ separate line between retained prefix and suffix text.
   leave the result incomplete.
 - An interrupted tool can have native status `CANCELED` even when its earlier export still says
   `RUNNING`. Native statuses observed were 2 (`RUNNING`), 3 (`DONE`), 6 (`CANCELED`) and 7
-  (`ERROR`).
+  (`ERROR`), and in long conversations also 5 (`CLEARED`).
+- In a long conversation Antigravity can remove the content of old steps from the database. They keep
+  their type, metadata and status 5. Slugline restores such a step from an export record with the
+  same step, type, source and time that is finished, has content, is not clipped and does not
+  contradict what the database still holds. The time must match exactly or both exports must agree.
+  Otherwise the conversation is partial, and the diagnostic counts the step as `content cleared by
+  Antigravity`. Slugline then returns what is left, such as a prompt or an unfinished export record.
 - While a session is being written, a `RUNNING` step with no content yet and native rows beyond the
   summary's `step_count` leave the result complete. Fewer rows than `step_count` do not.
 
@@ -88,7 +94,7 @@ the separate metadata column.
 
 | Step | Type number | Text or call fields |
 | --- | ---: | --- |
-| `USER_INPUT` | 14 | `19.2` |
+| `USER_INPUT` | 14 | `19.2`, otherwise the text items `19.3.1` |
 | `PLANNER_RESPONSE` | 15 | `20.1`, `20.8`, reasoning `20.3`, repeated calls `20.7` |
 | `GENERIC` | 132 | `140.2.1` |
 | `RUN_COMMAND` | 21 | `28.2`, `28.21.1` |
@@ -106,7 +112,8 @@ the separate metadata column.
 
 **Coverage and recovery.** Missing summaries, damaged logs, unexpected step counts and
 unverifiable supplements can give exit 1. A native step with a malformed payload produces
-`malformed_records`. Other valid steps remain readable. A conversation with no decodable steps
+`malformed_records`. The diagnostics count steps and export lines per reason and name unknown step
+types, formats and statuses by number. Other valid steps remain readable. A conversation with no decodable steps
 can return its metadata and an empty transcript.
 
 If the native database cannot be opened, Slugline reports `source_unavailable` and can recover
@@ -118,7 +125,8 @@ available text. Binary media and internal trajectories fall outside explicit con
 **Change detection.** Fingerprints cover the conversation files, database sidecars, both exports,
 annotations and resolved metadata. A changed conversation gets a full read. Slugline checks
 dependencies again during parsing. A change to an unrelated summary can leave the conversation
-reusable.
+reusable. A conversation that an older reader stored as partial is [read once
+more](../architecture.md#partial-sessions-of-an-older-reader).
 
 **Exclusions.** Listing a conversation ref hides it and its descendants. Listing a conversation
 file hides that conversation. Listing the summary database, history or
@@ -137,6 +145,9 @@ workspace URI escaping, fork, compaction, rename, rewind, interruption and archi
 child conversations established recorded parent links. The synthetic expected entries and coverage
 checks live in `tests/readers_antigravity.rs` and `tests/fixtures/antigravity-entries.golden.json`.
 No fixture contains a real conversation.
+
+Status 5 and the restoration rules follow the reader of Slugline 0.10.0. The probes above did not
+cover them.
 
 The original smoke run discovered all 87 explicit conversations, including the four probes. It
 returned complete coverage for 81 modern conversations and partial coverage for one modern

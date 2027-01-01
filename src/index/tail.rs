@@ -374,7 +374,7 @@ mod tests {
     #[test]
     fn transient_enumeration_failures_recover_within_shared_retry_budget() {
         let dir = tempfile::tempdir().unwrap();
-        let (ctx, summaries) = super::super::exact::tests::antigravity_store(dir.path());
+        let (ctx, summaries) = crate::testing::antigravity_store(dir.path());
         let key = SessionKey {
             agent: Agent::Antigravity,
             id: "child".into(),
@@ -396,7 +396,7 @@ mod tests {
     #[test]
     fn a_retry_that_discovers_a_listed_antigravity_ancestor_refuses() {
         let dir = tempfile::tempdir().unwrap();
-        let (ctx, summaries) = super::super::exact::tests::antigravity_store(dir.path());
+        let (ctx, summaries) = crate::testing::antigravity_store(dir.path());
         let key = SessionKey {
             agent: Agent::Antigravity,
             id: "child".into(),

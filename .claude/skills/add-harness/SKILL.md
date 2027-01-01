@@ -6,7 +6,7 @@ description: Add a coding-agent store to Slimetrail. Check Slugline support, sur
 # Add a harness to slimetrail
 
 [Slugline](https://github.com/nielsmadan/slugline) owns native readers and the normalized model.
-Slimetrail uses Slugline 0.9.0 from crates.io and owns indexing, search and the CLI. Check the
+Slimetrail uses Slugline 0.10.0 from crates.io and owns indexing, search and the CLI. Check the
 version in [Cargo.lock](../../../Cargo.lock) for an existing Rust reader. Use its evidence to fill the
 [probe matrix](references/probes.md), and probe gaps. Record each feature or cite the source
 showing it is unsupported. If the reader is missing, implement it in Slugline first.
@@ -151,7 +151,8 @@ rg -iw 'pi|eight' README.md AGENTS.md docs/user docs/reference scripts tests
   shows in neither dependencies nor fingerprint needs its own rule in `store::cache`.
 - **Timeline.** Check child inclusion in `src/timeline.rs` against the mapping.
 - **Version.** Bump `VERSION` and `DATABASE` in `src/index/schema.rs` when a new root changes the
-  namespace or reader changes affect stored data. Test pruning and [index upgrades](../../../docs/user/index.md#upgrades-and-disk-space).
+  namespace or reader changes affect stored data. For a reader that only improves partial Antigravity
+  sessions, raise `ANTIGRAVITY_READER_VERSION` in `src/index/store.rs` instead. Test pruning and [index upgrades](../../../docs/user/index.md#upgrades-and-disk-space).
 - **Tests.** Extend agent lists, root assertions and `tests/exclusions.rs`. Use synthetic stores
   to check search, reads, tail, timeline, reuse and partial results. Review [CLI goldens](../../../tests/fixtures/cli-goldens/README.md)
   against the mapping. Preserve JSON v1.

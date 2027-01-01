@@ -73,7 +73,8 @@ at most 3 MiB of the indexed prefix, covering the first 1 MiB chunk and the chun
 last 1 MiB. `slimetrail index` hashes the whole prefix on resume. The estimate counts bytes hashed
 separately from the appended text. Cursor transcripts, compressed Codex rollouts and rejected
 checkpoints require a full read. An unchanged malformed file is reused with its stored diagnostics
-and stays incomplete. A source stored for recheck, such as a final line being written or an unreadable
+and stays incomplete. After an update to a better Antigravity reader, its partial sessions are [read
+once more](architecture.md#partial-sessions-of-an-older-reader). A source stored for recheck, such as a final line being written or an unreadable
 Codex title index or Cursor database, is reread on every refresh. A warm run over live or unhealthy
 stores may therefore still parse data. Queries sharing one index read concurrently. Refreshes
 serialize under an exclusive writer lock, and synchronous query commands that wait more than 5 s for

@@ -39,6 +39,7 @@ struct LiveRead<'a> {
     diagnostics: Vec<Diagnostic>,
     resume: Option<&'a Resume>,
     retries: &'a [Duration],
+    stored: Option<store::StoredResult>,
 }
 
 pub(super) struct ExactSource {
@@ -111,15 +112,7 @@ impl IndexSession {
                 |raw| cached.reusable(raw, allow_cross_policy),
             )
         {
-            refresh::extend_diagnostics(
-                &mut diagnostics,
-                cached
-                    .diagnostics
-                    .get(&session.source)
-                    .into_iter()
-                    .flatten()
-                    .cloned(),
-            );
+            refresh::extend_diagnostics(&mut diagnostics, cached.diagnostics_of(&session.source));
             self.visit_entries_in(key, bounds, emit)?;
             return self.exact(indexed, diagnostics);
         }
@@ -137,6 +130,8 @@ impl IndexSession {
         } else {
             None
         };
+        let stored =
+            indexed.and_then(|session| cached.stored_result(&raw, session, allow_cross_policy));
         self.visit_live_exact(
             reader,
             LiveRead {
@@ -144,6 +139,7 @@ impl IndexSession {
                 diagnostics,
                 resume: resume.as_ref(),
                 retries: &RETRY_DELAYS[retries_used..],
+                stored,
             },
             bounds,
             emit,
@@ -162,9 +158,16 @@ impl IndexSession {
             diagnostics: initial_diagnostics,
             resume,
             retries,
+            stored,
         } = live;
+        let unchecked = refresh::keeps_unchecked(self);
+        let mut stored = stored.filter(|_| unchecked || !retries.is_empty());
         let mut diagnostics = initial_diagnostics.clone();
-        let mut staged = match self.stage_exact(reader, &raw, resume, bounds)? {
+        let found_first = RawSession {
+            snapshot: None,
+            ..raw.clone()
+        };
+        let mut staged = match self.stage_exact(reader, &raw, resume, bounds, stored.is_some())? {
             StageOutcome::Staged(staged) => Some(staged),
             StageOutcome::Excluded => {
                 self.note_excluded(true);
@@ -172,10 +175,11 @@ impl IndexSession {
             }
             StageOutcome::Inconsistent => None,
         };
-        if staged.is_none() {
+        if staged.is_none() && !(stored.is_some() && unchecked) {
             for &delay in retries {
                 thread::sleep(delay);
                 let found = self.discover_target(reader, &raw.key, None);
+                stored = stored.filter(|_| refresh::keeps_stored(&found_first, found.raw.as_ref()));
                 diagnostics.clone_from(&initial_diagnostics);
                 refresh::extend_diagnostics(&mut diagnostics, found.diagnostics);
                 if found.enumeration_failed {
@@ -188,7 +192,7 @@ impl IndexSession {
                     break;
                 };
                 raw = fresh;
-                match self.stage_exact(reader, &raw, None, bounds)? {
+                match self.stage_exact(reader, &raw, None, bounds, stored.is_some())? {
                     StageOutcome::Staged(done) => {
                         staged = Some(done);
                         break;
@@ -197,11 +201,18 @@ impl IndexSession {
                         self.note_excluded(true);
                         return self.exact(None, Vec::new());
                     }
+                    StageOutcome::Inconsistent if stored.is_some() => break,
                     StageOutcome::Inconsistent => {}
                 }
             }
         }
         let Some(staged) = staged else {
+            if let Some(mut stored) = stored {
+                stored.diagnostics.push(refresh::earlier_result_used(&raw));
+                refresh::extend_diagnostics(&mut diagnostics, stored.diagnostics);
+                self.visit_entries_in(&raw.key, bounds, emit)?;
+                return self.exact(Some(stored.session), diagnostics);
+            }
             diagnostics.push(refresh::diagnostic(
                 raw.key.agent,
                 Some(raw.source),
@@ -285,6 +296,7 @@ impl IndexSession {
         raw: &RawSession,
         resume: Option<&Resume>,
         bounds: Option<&RangeInclusive<u64>>,
+        hold: bool,
     ) -> Result<StageOutcome> {
         // Keep entries private until parsing and the stability check both succeed.
         let file = tempfile::tempfile_in(&self.staging.path)
@@ -297,7 +309,9 @@ impl IndexSession {
                     return Ok(());
                 }
                 serde_json::to_writer(&mut writer, &entry).map_err(Error::from)
-            })? {
+            })?
+            .holding(hold)
+            {
                 refresh::ParseCheck::Verified(verified) => *verified,
                 refresh::ParseCheck::Inconsistent => return Ok(StageOutcome::Inconsistent),
                 refresh::ParseCheck::Excluded => return Ok(StageOutcome::Excluded),
@@ -408,7 +422,7 @@ pub(super) mod tests {
     use crate::{
         Agent,
         sources::{Discovery, ParsedSession, source_for},
-        testing::context,
+        testing::{FAULTY_READS, antigravity_store, context, tells_of_kept_result},
     };
     use rusqlite::Connection;
     use std::{
@@ -488,31 +502,64 @@ pub(super) mod tests {
         }
     }
 
-    pub(in crate::index) fn antigravity_store(dir: &Path) -> (crate::Context, PathBuf) {
-        let top = SessionKey {
-            agent: Agent::Antigravity,
-            id: "top".into(),
-        };
-        let ctx = context(dir)
-            .with_exclusions(crate::Exclusions::new(BTreeSet::from([top]), []).unwrap());
-        let root = &ctx.roots.antigravity_data;
-        fs::create_dir_all(root.join("conversations")).unwrap();
-        let summaries = root.join("conversation_summaries.db");
-        Connection::open(&summaries)
-            .unwrap()
-            .execute_batch(
-                "CREATE TABLE conversation_summaries(conversation_id TEXT PRIMARY KEY, title TEXT, step_count INTEGER, workspace_uris TEXT, last_modified_time TEXT, parent_conversation_id TEXT);
-                 INSERT INTO conversation_summaries VALUES('child','Child',1,'','2026-08-10 10:00:00+00:00',NULL);",
-            )
-            .unwrap();
-        Connection::open(root.join("conversations/child.db"))
-            .unwrap()
-            .execute_batch(
-                "CREATE TABLE steps(idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, metadata BLOB, error_details BLOB, step_payload BLOB, step_format INTEGER);
-                 INSERT INTO steps VALUES(0,14,3,NULL,NULL,X'080e20032a080a0608a0c2e6d3069a010f120d6e61746976652070726f6d7074',0);",
-            )
-            .unwrap();
-        (ctx, summaries)
+    #[test]
+    fn an_exact_read_takes_an_outdated_result_if_its_session_cannot_be_read() {
+        for case in FAULTY_READS {
+            let (name, kept) = (case.name, case.kept);
+            let dir = tempfile::tempdir().unwrap();
+            let key: SessionKey = "antigravity:child".parse().unwrap();
+            let (mut index, reader) = case.prepare(dir.path());
+            index.pin().unwrap();
+            let mut texts = Vec::new();
+            let found = index.exact_entries_with(&reader, &key, None, &mut |entry| {
+                texts.push(entry.text);
+                Ok(())
+            });
+
+            if kept {
+                let found = found.unwrap();
+                assert!(found.incomplete, "{name}");
+                assert_eq!(found.data.unwrap().key, key, "{name}");
+                assert!(tells_of_kept_result(&found.diagnostics), "{name}");
+                assert_eq!(texts, ["native prompt"], "{name}");
+            } else {
+                assert!(found.is_err() || found.unwrap().data.is_none(), "{name}");
+                assert_eq!(texts, [] as [&str; 0], "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_new_result_is_taken_if_no_retry_is_left_to_check_the_outdated_one() {
+        for (name, read) in [
+            ("fails, folder listed", false),
+            ("recheck, folder listed", true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let case = FAULTY_READS.iter().find(|case| case.name == name).unwrap();
+            let (mut index, reader) = case.prepare(dir.path());
+            index.pin().unwrap();
+            let hook = AntigravityRetryHook {
+                reader: Box::new(reader),
+                summaries: PathBuf::new(),
+                enum_faults_left: Mutex::new(RETRY_DELAYS.len()),
+                faults_left: Mutex::new(0),
+                link_parent: None,
+                targets: Mutex::new(Vec::new()),
+            };
+            let key = "antigravity:child".parse().unwrap();
+            let mut texts = Vec::new();
+
+            let found = index
+                .exact_entries_with(&hook, &key, None, &mut |entry| {
+                    texts.push(entry.text);
+                    Ok(())
+                })
+                .unwrap();
+
+            assert_eq!(found.data.is_some(), read, "{name}");
+            assert_eq!(texts, [] as [&str; 0], "{name}");
+        }
     }
 
     #[test]
@@ -537,7 +584,7 @@ pub(super) mod tests {
         let raw = &found.sessions[0];
         let index = IndexSession::open(&ctx).unwrap();
         let StageOutcome::Staged(staged) = index
-            .stage_exact(reader.as_ref(), raw, None, Some(&(1..=1)))
+            .stage_exact(reader.as_ref(), raw, None, Some(&(1..=1)), false)
             .unwrap()
         else {
             panic!("expected staged live read");
@@ -590,6 +637,7 @@ pub(super) mod tests {
                     diagnostics: initial_diags,
                     resume: None,
                     retries: &RETRY_DELAYS,
+                    stored: None,
                 },
                 None,
                 &mut |entry| {
@@ -633,6 +681,7 @@ pub(super) mod tests {
                     diagnostics: first.diagnostics,
                     resume: None,
                     retries: &RETRY_DELAYS,
+                    stored: None,
                 },
                 None,
                 &mut |_| panic!("emitted excluded descendant"),

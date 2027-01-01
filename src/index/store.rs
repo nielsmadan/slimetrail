@@ -45,6 +45,29 @@ impl SourceStatus {
 
 const STATE_VERSION: u32 = 2;
 
+/// Raise it when a Slugline update can read more of the Antigravity sessions stored as partial.
+const ANTIGRAVITY_READER_VERSION: u32 = 1;
+
+/// Marks an Antigravity session that stays partial, so that only a newer reader reads it again. Older
+/// builds replace the mark whenever they write the row.
+pub(super) fn partial_state(agent: Agent, status: SourceStatus) -> Option<SourceState> {
+    (agent == Agent::Antigravity && status == SourceStatus::Partial).then_some(
+        SourceState::PartialAntigravity {
+            reader: ANTIGRAVITY_READER_VERSION,
+        },
+    )
+}
+
+/// The counterpart of `partial_state`: whether a newer reader could read more of a stored session.
+fn read_by_older_reader(row: &CachedSource, partial: bool) -> bool {
+    row.key.agent == Agent::Antigravity
+        && partial
+        && !matches!(
+            row.state,
+            Some(SourceState::PartialAntigravity { reader }) if reader >= ANTIGRAVITY_READER_VERSION
+        )
+}
+
 #[derive(Serialize, Deserialize)]
 struct StoredState<T> {
     version: u32,
@@ -251,11 +274,19 @@ fn decode<T: serde::de::DeserializeOwned>(value: &str) -> Result<T> {
     Ok(serde_json::from_str(value)?)
 }
 
+/// Answers if the session cannot be read now.
+pub(super) struct StoredResult {
+    pub(super) session: Session,
+    pub(super) diagnostics: Vec<Diagnostic>,
+}
+
 #[derive(Default)]
 pub(super) struct Cached {
     pub discovery: DiscoveryCache,
     pub links: BTreeMap<PathBuf, ConversationLinks>,
-    pub diagnostics: BTreeMap<String, Vec<Diagnostic>>,
+    diagnostics: BTreeMap<String, Vec<Diagnostic>>,
+    /// Rows that an older reader stored as partial. They stay until they have been read again.
+    outdated: BTreeMap<String, CachedSource>,
     /// Rows of another list that need a complete inventory.
     cross_policy: BTreeSet<String>,
     /// Rows of a list with entries that the active one lacks.
@@ -286,6 +317,40 @@ impl Cached {
     pub(super) fn reusable(&self, raw: &RawSession, complete: bool) -> bool {
         self.allows_cross_policy(&raw.source, complete)
             && super::refresh::reusable(raw, &self.discovery)
+    }
+
+    fn insert(&mut self, source: String, row: CachedSource, partial: bool) {
+        let rows = if read_by_older_reader(&row, partial) {
+            &mut self.outdated
+        } else {
+            &mut self.discovery.by_source
+        };
+        rows.insert(source, row);
+    }
+
+    /// Whether only the older reader keeps the row from being reused.
+    pub(super) fn is_outdated(&self, raw: &RawSession, complete: bool) -> bool {
+        self.allows_cross_policy(&raw.source, complete)
+            && self
+                .outdated
+                .get(&raw.source)
+                .is_some_and(|cached| super::refresh::unchanged(raw, cached))
+    }
+
+    pub(super) fn stored_result(
+        &self,
+        raw: &RawSession,
+        session: Session,
+        complete: bool,
+    ) -> Option<StoredResult> {
+        self.is_outdated(raw, complete).then(|| StoredResult {
+            session,
+            diagnostics: self.diagnostics_of(&raw.source),
+        })
+    }
+
+    pub(super) fn diagnostics_of(&self, source: &str) -> Vec<Diagnostic> {
+        self.diagnostics.get(source).cloned().unwrap_or_default()
     }
 
     pub(super) fn resume_state(
@@ -492,7 +557,8 @@ fn decode_cached_source(
 const PARSED_SOURCES: &str = "FROM sources s JOIN sessions t ON t.namespace=s.namespace AND t.agent=s.agent AND t.id=s.id AND t.source=s.source \
      WHERE s.namespace=?1 AND s.agent=?2 AND s.status IN (?3,?4)";
 
-/// The last two columns are the parent and `AntigravityRow::textless`, for rows of another list only.
+/// The last two columns are for Antigravity rows of another list: the parent and
+/// `AntigravityRow::textless`.
 fn cache_sql(agent: Agent) -> String {
     let antigravity = if agent == Agent::Antigravity {
         "CASE WHEN s.policy<>?5 THEN json_extract(t.metadata,'$.parent.id') END,\
@@ -501,7 +567,7 @@ fn cache_sql(agent: Agent) -> String {
         "NULL,0"
     };
     format!(
-        "SELECT s.id,s.source,s.dependencies,s.fingerprint,s.state,s.diagnostics,s.policy,s.policy<>?5,{antigravity} \
+        "SELECT s.id,s.source,s.dependencies,s.fingerprint,s.state,s.diagnostics,s.policy,s.policy<>?5,s.status=?4,{antigravity} \
          {PARSED_SOURCES} AND s.recheck=0"
     )
 }
@@ -558,12 +624,12 @@ pub(super) fn cache(connection: &Connection, index: &IndexSession, agent: Agent)
                         Some(namespace),
                     )?)),
                 };
-                let parent: Option<String> = row.get(8)?;
+                let parent: Option<String> = row.get(9)?;
                 let stored = AntigravityRow {
                     source: &source,
                     dependencies: &dependencies,
                     parent: parent.as_deref(),
-                    textless: row.get(9)?,
+                    textless: row.get(10)?,
                 };
                 if stored.has_hidden_parent(matcher.as_ref(), &index.staging.path)
                     || !stored.independent_of(change, links)
@@ -602,7 +668,7 @@ pub(super) fn cache(connection: &Connection, index: &IndexSession, agent: Agent)
         if other_list && agent == Agent::Antigravity && matcher.is_some() {
             cached.cross_policy.insert(source.clone());
         }
-        cached.discovery.by_source.insert(source, entry);
+        cached.insert(source, entry, row.get(8)?);
     }
     cached.links = links.unwrap_or_default();
     Ok(cached)
@@ -2073,6 +2139,24 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn an_outdated_row_of_another_list_needs_a_complete_inventory() {
+        let dir = tempfile::tempdir().unwrap();
+        let (listing, _) = crate::testing::antigravity_store(dir.path());
+        let earlier = listing
+            .clone()
+            .with_exclusions(crate::Exclusions::default());
+        drop(crate::testing::index_with_older_reader(&earlier));
+        let index = IndexSession::open(&listing).unwrap();
+        let reader = crate::sources::source_for(&listing.discovery(), Agent::Antigravity).unwrap();
+        let found = reader.discover_with(&listing.discovery(), None).unwrap();
+
+        let cached = cache(&index.connection, &index, Agent::Antigravity).unwrap();
+
+        assert!(cached.is_outdated(&found.sessions[0], true));
+        assert!(!cached.is_outdated(&found.sessions[0], false));
     }
 
     #[test]
