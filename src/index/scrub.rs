@@ -350,14 +350,17 @@ impl Cleared {
     }
 
     /// For lost text of an Antigravity conversation that can descend from a listed one: takes out the
-    /// refs that were not on the list it was last `judged` under.
+    /// refs that were not unconditionally judged under its previous list.
     pub(super) fn admit_unjudged(
         &mut self,
         matcher: &mut Option<MultiMatcher<'_>>,
-        judged: Option<&Exclusions>,
+        judged: Option<&store::Judged>,
     ) -> Result<()> {
-        let ids = antigravity_ids(&self.tracked())?;
-        let open = judged.map_or_else(|| ids.clone(), |list| ids.without(list));
+        let drop = antigravity_keys(&self.tracked())?
+            .into_iter()
+            .filter(|key| !judged.is_some_and(|judged| judged.judges_unconditionally(key)))
+            .collect();
+        let open = Exclusions::new(drop, [])?;
         self.take_out(matcher, &open)
     }
 
@@ -1271,11 +1274,14 @@ fn antigravity_entries(exclusions: &Exclusions) -> impl Iterator<Item = String> 
     entries.filter(|entry| entry_matches_agent(entry, Agent::Antigravity))
 }
 
-fn antigravity_ids(exclusions: &Exclusions) -> Result<Exclusions> {
-    let listed = antigravity_entries(exclusions)
+fn antigravity_keys(exclusions: &Exclusions) -> Result<BTreeSet<SessionKey>> {
+    Ok(antigravity_entries(exclusions)
         .map(|entry| entry.parse())
-        .collect::<slugline::Result<_>>()?;
-    Ok(Exclusions::new(listed, [])?)
+        .collect::<slugline::Result<_>>()?)
+}
+
+fn antigravity_ids(exclusions: &Exclusions) -> Result<Exclusions> {
+    Ok(Exclusions::new(antigravity_keys(exclusions)?, [])?)
 }
 
 /// What the list says about Antigravity conversations. Each is matched once.
@@ -1518,9 +1524,31 @@ fn listed(
     Ok(found)
 }
 
+fn policy_judges(
+    connection: &Connection,
+    namespace: &str,
+    policy: &str,
+    complete: bool,
+    exclusions: &Exclusions,
+    ids: &Exclusions,
+) -> Result<bool> {
+    if policy.is_empty() {
+        return Ok(false);
+    }
+    if complete && policy == store::empty_policy() {
+        return Ok(true);
+    }
+    let Some(list) = store::stored_policy(connection, policy)? else {
+        return Ok(false);
+    };
+    let matched = store::policy_matched(connection, namespace, policy, &list)?;
+    Ok((complete || list.covers(ids)) && store::policy_covers(exclusions, &matched))
+}
+
 /// Whether the index holds an Antigravity session that can have a listed ancestor unknown to it: its
-/// stored links do not lead to the top, and it was last read under a list without these IDs. A failed
-/// read judges nothing.
+/// stored links do not lead to the top and its last list did not cover these IDs, or a matched entry
+/// of its last list is absent from `exclusions` and could have hidden an intermediate ancestor. A
+/// failed read judges nothing.
 fn unjudged(
     connection: &Connection,
     exclusions: &Exclusions,
@@ -1536,29 +1564,30 @@ fn unjudged(
         folder(namespace, path).map(Path::to_path_buf)
     })?;
     let mut statement = connection.prepare(
-        "SELECT s.namespace,s.id,s.source,CASE s.status WHEN ?2 THEN '' ELSE s.policy END FROM sources s
-         JOIN sessions t ON t.namespace=s.namespace AND t.agent=s.agent AND t.id=s.id AND t.source=s.source
-         WHERE s.agent=?1",
+        "SELECT t.namespace,t.id,t.source,CASE WHEN s.status IN (?2,?3) THEN s.policy ELSE '' END
+         FROM sessions t
+         LEFT JOIN sources s ON s.namespace=t.namespace AND s.agent=t.agent AND s.id=t.id AND s.source=t.source
+         WHERE t.agent=?1",
     )?;
     let sessions = statement
         .query_map(
             [
                 Agent::Antigravity.as_str(),
-                store::SourceStatus::Failed.as_str(),
+                store::SourceStatus::Fresh.as_str(),
+                store::SourceStatus::Partial.as_str(),
             ],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )?
         .collect::<rusqlite::Result<Vec<(String, String, String, String)>>>()?;
     let policies: BTreeSet<_> = sessions
         .iter()
-        .filter(|(namespace, id, source, _)| {
-            !lineages.complete(namespace, folder(namespace, Path::new(source)), id)
+        .map(|(namespace, id, source, policy)| {
+            let complete = lineages.complete(namespace, folder(namespace, Path::new(source)), id);
+            (namespace.as_str(), policy.as_str(), complete)
         })
-        .map(|(.., policy)| policy)
         .collect();
-    for policy in policies {
-        let list = store::stored_policy(connection, policy)?;
-        if !list.is_some_and(|list| list.covers(&ids)) {
+    for (namespace, policy, complete) in policies {
+        if !policy_judges(connection, namespace, policy, complete, exclusions, &ids)? {
             return Ok(true);
         }
     }
@@ -1586,6 +1615,7 @@ fn remove_listed(
     let transaction = connection.transaction()?;
     schema::ensure_policies(&transaction)?;
     schema::ensure_conversation_links(&transaction)?;
+    schema::ensure_policy_matches(&transaction)?;
     store::record_policy(&transaction, known)?;
     for row in &listed.rows {
         store::delete_source(&transaction, &row.namespace, row.key.agent, &row.source)?;
@@ -1615,6 +1645,7 @@ fn remove_listed(
             && !names_one(&diagnostic.message))
     })?;
     store::prune_policies(&transaction)?;
+    store::prune_policy_matches(&transaction)?;
     transaction.commit()?;
     Ok(())
 }

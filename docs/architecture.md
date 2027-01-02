@@ -246,8 +246,20 @@ conversation.
 With Antigravity refs on the list, a refresh also removes sessions it could not judge: those that an
 incomplete inventory left out, since they can be hidden, and those whose files could not be read
 consistently. If a reread loses a session's text or title because its ancestry is unreadable, the refs
-that were not on the list when the old text was read leave `exclusions.json`, so its postings are
-merged away.
+that were not unconditionally judged under the previous list leave `exclusions.json`, so its
+postings are merged away. `policy_matches(namespace, policy, matched)` records the subset of a
+list that matched during a complete Antigravity inventory (without a drifted Antigravity parse),
+including absent paths and IDs checked against ancestors. Triggers delete it whenever an Antigravity
+`sources` row is inserted or updated under that `(namespace, policy)` (including by older binaries)
+or when the parent row in `policies` is deleted, and pruning deletes rows with no Antigravity
+`sources` row left for that `(namespace, policy)`. An incomplete inventory or drifted parse never
+writes a row, so any write falls back to the full list in `policies`. When the active list contains
+Antigravity refs, `forget --check` reports `not_cleared` unless every Antigravity session has a
+fresh or partial `sources` policy known in `policies` (except the empty list on a complete lineage),
+the active list covers that policy's matched subset (or full list when no valid `policy_matches` row
+exists), and for incomplete lineages the previous list also covers every Antigravity ref on the
+active list, because absent matched entries could have hidden an intermediate ancestor and erased
+its parent link from both `sessions` and `conversation_links`.
 
 `src/index/scrub.rs` clears the index before `IndexSession::open` takes its shared lock. `tail`
 checks an existing index. `slimetrail forget` forces a rewrite for a nonempty list. `Clearing` runs
@@ -328,10 +340,12 @@ content show in what reuse compares anyway:
 The dependencies of an archived Antigravity copy name only the copy, so there the parent does not
 show. `AntigravityRow` in `src/index/store.rs` handles this and two more effects without a trace:
 
-- **A parent from the conversation's own database** is left out when an entry hides it. A session ID
-  can do that too, also one of another agent, if the parent's file name contains it. A row without a
-  parent is read again when entries are gone, unless `conversation_links` says that the database names
-  no parent.
+- **A parent from the conversation's own database or shared summaries** is left out without a trace
+  when an entry hides it. A session ID can do that too, also one of another agent, if the parent's
+  file name contains it. A live row without a stored parent is read again when any matched entry of
+  its earlier list (or the full earlier list when no valid `policy_matches` row exists) is absent
+  from the active list, so the earlier list cannot be overwritten with a narrower one while an
+  erased parent link remains hidden.
 - **Withheld text.** With a list, a conversation whose ancestry cannot be established is stored as
   partial and without text. It is read again whenever the list changes.
 - **The parent of an archived copy** comes from the shared summaries, and only while a list is set. A
@@ -491,7 +505,11 @@ additive `conversation_links` table, created in the same two places as `policies
 earlier v10 binaries. Its triggers remove the links of a session they add, change or delete, and this
 version checks every row itself before it reports an index as clear. The additive `pending_drops` table
 holds at most one row and is made void by any write that does not know it, because it names the
-`refresh_seq` and the exact text of `exclusions.json`.
+`refresh_seq` and the exact text of `exclusions.json`. The additive `policy_matches` table records,
+per `(namespace, policy)`, the subset of exclusions that matched during a complete Antigravity
+inventory; triggers delete the row whenever an Antigravity `sources` row is inserted or updated
+under that `(namespace, policy)` or its `policies` row is deleted, so writes from older builds fall
+back to the full list in `policies`.
 The JSON protocol uses version 1. Schema,
 reader and search normalization changes that alter existing stored data require a new index
 version.

@@ -180,14 +180,34 @@ fn only_the_sessions_that_come_back_are_read() {
             }
             let entry = |id: &str| format!("{agent}:{id}");
             let (back, kept) = (entry("back-0001"), entry("kept-0002"));
+            let (reread, reused) = if agent == Agent::Antigravity {
+                (3, 0)
+            } else {
+                (1, 2)
+            };
             Change {
                 longer: list(&[&back, &kept], &[]),
                 shorter: list(&[&kept], &[]),
-                reread: 1,
-                reused: 2,
+                reread,
+                reused,
             }
         });
     }
+}
+
+#[test]
+fn an_antigravity_row_with_absent_entries_is_reused_when_the_list_shortens() {
+    check("absent", |ctx| {
+        for id in ["kept-0002", "open-0003"] {
+            place(ctx, Agent::Antigravity, id, "words");
+        }
+        Change {
+            longer: list(&["antigravity:absent-0001", "antigravity:kept-0002"], &[]),
+            shorter: list(&["antigravity:kept-0002"], &[]),
+            reread: 0,
+            reused: 1,
+        }
+    });
 }
 
 #[test]
@@ -259,8 +279,8 @@ fn a_parent_that_was_hidden_without_its_child_comes_back() {
         Change {
             longer: hiding.union(shorter.clone()),
             shorter,
-            reread: 2,
-            reused: 3,
+            reread: 4,
+            reused: 1,
         }
     };
     for by in [Hiding::Path, Hiding::ForeignId] {
@@ -284,8 +304,8 @@ fn text_that_a_list_withheld_for_want_of_ancestry_comes_back() {
         Change {
             longer: list(&["antigravity:absent-0009"], &[]),
             shorter: Exclusions::default(),
-            reread: 2,
-            reused: 1,
+            reread: 3,
+            reused: 0,
         }
     });
 }
@@ -300,8 +320,8 @@ fn a_child_of_an_unreadable_conversation_comes_back_with_its_text() {
         Change {
             longer: list(&["antigravity:absent-0009"], &[]),
             shorter: Exclusions::default(),
-            reread: 2,
-            reused: 1,
+            reread: 3,
+            reused: 0,
         }
     });
 }
@@ -352,8 +372,8 @@ fn an_archived_copy_has_the_parent_that_the_current_list_gives_it() {
         Change {
             longer: list(&["antigravity:absent-0008"], &[parent]),
             shorter: list(&["antigravity:absent-0008"], &[]),
-            reread: 2,
-            reused: 1,
+            reread: 3,
+            reused: 0,
         }
     });
     check("another list that hides the summaries", |ctx| {

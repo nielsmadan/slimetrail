@@ -412,6 +412,8 @@ pub(super) struct Planned {
     source: Box<dyn Source>,
     inventory: Inventory,
     links: Vec<ConversationLinks>,
+    matched: crate::Exclusions,
+    reused_matched: store::ReusedMatches,
     pub(super) estimate: AgentEstimate,
 }
 
@@ -587,6 +589,7 @@ fn plan_agent(
     cached.discovery.verify = mode == RefreshMode::Full;
     let recheck = store::rechecked(connection, index, agent)?;
     let lookup = cached.collecting_lookup();
+    let mut matched = crate::Exclusions::default();
     let inventory = super::inventory(
         source.as_ref(),
         &index.context,
@@ -596,6 +599,7 @@ fn plan_agent(
     )
     .map_or(Inventory::Unavailable, |inventory| {
         index.note_discovery(agent, &inventory);
+        matched = inventory.matches.entries;
         let discovery = inventory.discovery;
         let steps = steps(source.as_ref(), &discovery, &cached, &recheck, mode);
         Inventory::Ready(Box::new(discovery), steps)
@@ -622,10 +626,13 @@ fn plan_agent(
         },
     );
     let links = lookup.into_new_links();
+    let reused_matched = std::mem::take(&mut cached.reused_matched);
     Ok(Planned {
         source,
         inventory,
         links,
+        matched,
+        reused_matched,
         estimate,
     })
 }
@@ -794,6 +801,7 @@ pub(super) fn write(
         index.mark_refreshed(agent);
     }
     store::prune_policies(&writer.connection)?;
+    store::prune_policy_matches(&writer.connection)?;
     if !writer.must_clear(&index.context) {
         schema::reclaim(&writer.connection)?;
     }
@@ -836,7 +844,16 @@ fn refresh_agent(
     };
     let generation = store::next_generation(&writer.connection, namespace, agent)?;
     let run = ingest_agent(
-        index, writer, source, *discovery, steps, generation, tracker,
+        index,
+        writer,
+        source,
+        (*discovery, steps),
+        generation,
+        CarriedMatches {
+            hits: planned.matched,
+            reused: planned.reused_matched,
+        },
+        tracker,
     )?;
     publish_agent(index, writer, agent, (generation, seq), run, planned.links)
 }
@@ -889,6 +906,9 @@ pub(super) fn note_inventory(
 struct AgentRun {
     diagnostics: Vec<Diagnostic>,
     enumeration_complete: bool,
+    drifted_parse: bool,
+    matched: crate::Exclusions,
+    reused_matched: store::ReusedMatches,
     retries: BTreeMap<SessionKey, RawSession>,
     seen: BTreeSet<String>,
     reused: BTreeSet<String>,
@@ -902,6 +922,9 @@ impl AgentRun {
     }
 
     fn reuse(&mut self, source: String, diagnostics: Vec<Diagnostic>) {
+        if let Some(carried) = self.reused_matched.take_for(&source) {
+            self.matched = std::mem::take(&mut self.matched).union(carried);
+        }
         self.reused.insert(source);
         self.stats.reused += 1;
         if !diagnostics.is_empty() {
@@ -1001,7 +1024,18 @@ pub(super) fn rediscover(
     source: &dyn Source,
     raw: &RawSession,
     diagnostics: &mut Vec<Diagnostic>,
+    retries: Option<&mut BTreeMap<SessionKey, RawSession>>,
+) -> (Option<RawSession>, bool) {
+    rediscover_with(index, source, raw, diagnostics, retries, None)
+}
+
+fn rediscover_with(
+    index: &IndexSession,
+    source: &dyn Source,
+    raw: &RawSession,
+    diagnostics: &mut Vec<Diagnostic>,
     mut retries: Option<&mut BTreeMap<SessionKey, RawSession>>,
+    matched: Option<&mut crate::Exclusions>,
 ) -> (Option<RawSession>, bool) {
     if let Some(candidates) = retries.as_deref_mut() {
         if let Some(live) = candidates.remove(&raw.key)
@@ -1017,6 +1051,9 @@ pub(super) fn rediscover(
         return (None, false);
     };
     index.note_discovery(source.agent(), &inventory);
+    if let Some(matched) = matched {
+        *matched = std::mem::take(matched).union(inventory.matches.entries);
+    }
     let mut discovery = inventory.discovery;
     let complete = note_inventory(source.agent(), &mut discovery, diagnostics);
     let found = discovery
@@ -1086,7 +1123,14 @@ fn settle(
         });
     }
     let retries = matches!(first.outcome, Outcome::Rejected).then_some(&mut run.retries);
-    let (live, complete) = rediscover(index, source, &raw, &mut run.diagnostics, retries);
+    let (live, complete) = rediscover_with(
+        index,
+        source,
+        &raw,
+        &mut run.diagnostics,
+        retries,
+        Some(&mut run.matched),
+    );
     run.enumeration_complete &= complete;
     let stored = stored.filter(|_| keeps_stored(&raw, live.as_ref()));
     Ok(match live {
@@ -1121,13 +1165,18 @@ fn settle(
     })
 }
 
+struct CarriedMatches {
+    hits: crate::Exclusions,
+    reused: store::ReusedMatches,
+}
+
 fn ingest_agent(
     index: &IndexSession,
     writer: &mut Writer,
     source: &dyn Source,
-    mut discovery: Discovery,
-    steps: Vec<Step>,
+    (mut discovery, steps): (Discovery, Vec<Step>),
     generation: i64,
+    carried: CarriedMatches,
     tracker: &mut Tracker<'_>,
 ) -> Result<AgentRun> {
     let agent = source.agent();
@@ -1136,6 +1185,9 @@ fn ingest_agent(
     let mut run = AgentRun {
         diagnostics,
         enumeration_complete,
+        drifted_parse: false,
+        matched: carried.hits,
+        reused_matched: carried.reused,
         retries: BTreeMap::new(),
         seen: BTreeSet::new(),
         reused: BTreeSet::new(),
@@ -1202,6 +1254,12 @@ fn ingest_agent(
                 "Source changed during refresh; inventory will be reconciled again",
             ));
             run.seen.insert(settled.raw.source.clone());
+        }
+        if agent == Agent::Antigravity
+            && !index.context.exclusions.is_empty()
+            && matches!(settled.attempt.outcome, Outcome::Stable { .. })
+        {
+            run.drifted_parse |= source.drifted(&settled.raw);
         }
         if let Some(mut diagnostics) = settled.kept {
             diagnostics.push(earlier_result_used(&settled.raw));
@@ -1344,6 +1402,15 @@ fn publish_agent(
             remove_vanished_links(index, &transaction, &mut writer.cleared)?;
         }
         store_links(index, &transaction, &mut writer.cleared, links)?;
+        if run.enumeration_complete && !run.drifted_parse && !index.context.exclusions.is_empty() {
+            store::record_policy_matches(
+                &transaction,
+                namespace,
+                &index.policy,
+                &index.context.exclusions,
+                &run.matched,
+            )?;
+        }
     }
     let complete = run.enumeration_complete && run.diagnostics.is_empty();
     store::publish_run(

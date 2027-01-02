@@ -5,6 +5,8 @@
 **Recorded:** 2026-12-25, from the exclusion list. Changed 2026-12-30: clearing goes on after a stop
 and copies the file only when it has to. Changed 2026-12-31: Antigravity parent links are stored, and
 sessions are reused under a shorter list. Queries answer while a dropped session is cleared.
+Changed 2027-01-02: `policy_matches` records matched exclusions for complete Antigravity
+inventories so narrowed lists detect masked intermediate ancestors.
 
 ## Context
 
@@ -128,12 +130,14 @@ would remove sessions that the next refresh adds again, and clearing would never
 cases it hides more than Slugline: below an ancestor whose files are listed by path, and beyond the 64
 ancestors that Slugline follows. Each is cleared once, because the rows in between go too.
 
-A session can be indexed without its links, by an older build or a run without a list. `forget --check`
-then answers `not_checked` until a run with the list has judged the session. What counts is the list
-the session was last read or kept under, not whether that run was complete. A run with the list
-removes what it cannot judge, so an unreadable session neither keeps its old text nor blocks the
-answer for ever. The price is that those sessions are read again later, all of them if the inventory
-of a whole folder fails half-way.
+A session can be indexed without its links, by an older build or a run without a list, or with a
+parent link erased because an earlier list hid an intermediate ancestor. `forget --check` then
+answers `not_checked` until a run with the list has judged the session. What counts is the list the
+session was last read or kept under, and for Antigravity the matched subset recorded in
+`policy_matches` during a complete inventory without a drifted parse, not whether the run was
+complete. A run with the list removes what it cannot judge, so an unreadable session neither keeps
+its old text nor blocks the answer for ever. The price is that those sessions are read again later,
+all of them if the inventory of a whole folder fails half-way.
 
 Links are only evidence for the text they were read with. Any new version of a session therefore
 deletes its links, also when an older build writes it, and the next run with a list reads them again.

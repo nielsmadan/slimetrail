@@ -281,6 +281,29 @@ pub(super) struct StoredResult {
 }
 
 #[derive(Default)]
+pub(super) struct ReusedMatches {
+    by_source: BTreeMap<String, String>,
+    by_policy: BTreeMap<String, crate::Exclusions>,
+}
+
+impl ReusedMatches {
+    fn insert(
+        &mut self,
+        source: String,
+        policy: String,
+        matched: impl FnOnce() -> crate::Exclusions,
+    ) {
+        self.by_policy.entry(policy.clone()).or_insert_with(matched);
+        self.by_source.insert(source, policy);
+    }
+
+    pub(super) fn take_for(&mut self, source: &str) -> Option<crate::Exclusions> {
+        let policy = self.by_source.remove(source)?;
+        self.by_policy.remove(&policy)
+    }
+}
+
+#[derive(Default)]
 pub(super) struct Cached {
     pub discovery: DiscoveryCache,
     pub links: BTreeMap<PathBuf, ConversationLinks>,
@@ -291,6 +314,8 @@ pub(super) struct Cached {
     cross_policy: BTreeSet<String>,
     /// Rows of a list with entries that the active one lacks.
     uncovered: BTreeSet<String>,
+    /// Matched exclusions carried from reused parentless Antigravity rows.
+    pub(super) reused_matched: ReusedMatches,
 }
 
 impl Cached {
@@ -365,7 +390,7 @@ impl Cached {
     }
 }
 
-fn empty_policy() -> &'static str {
+pub(super) fn empty_policy() -> &'static str {
     static EMPTY: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
         super::policy_hash(&crate::Exclusions::default())
             .expect("serializing empty exclusions cannot fail")
@@ -373,11 +398,14 @@ fn empty_policy() -> &'static str {
     &EMPTY
 }
 
-fn policy_covers(current: &crate::Exclusions, previous: crate::Exclusions) -> bool {
-    current.covers(&previous)
+pub(super) fn policy_covers(current: &crate::Exclusions, previous: &crate::Exclusions) -> bool {
+    if previous.is_empty() {
+        return true;
+    }
+    current.covers(previous)
         && matches!(
             (
-                super::policy_hash(&current.clone().union(previous)),
+                super::policy_hash(&current.clone().union(previous.clone())),
                 super::policy_hash(current),
             ),
             (Ok(both), Ok(alone)) if both == alone
@@ -402,6 +430,62 @@ pub(super) fn prune_policies(connection: &Connection) -> Result<()> {
         [],
     )?;
     Ok(())
+}
+
+pub(super) fn record_policy_matches(
+    connection: &Connection,
+    namespace: &str,
+    policy: &str,
+    list: &crate::Exclusions,
+    matched: &crate::Exclusions,
+) -> Result<()> {
+    if list.is_empty() || !policy_covers(list, matched) {
+        return Ok(());
+    }
+    connection.execute(
+        "INSERT INTO policy_matches(namespace,policy,matched) VALUES(?1,?2,?3)
+         ON CONFLICT(namespace,policy) DO UPDATE SET matched=excluded.matched",
+        params![namespace, policy, encode(matched)?],
+    )?;
+    Ok(())
+}
+
+pub(super) fn prune_policy_matches(connection: &Connection) -> Result<()> {
+    if schema::has_table(connection, "policy_matches")? {
+        connection.execute(
+            "DELETE FROM policy_matches WHERE NOT EXISTS (
+                 SELECT 1 FROM sources
+                 WHERE sources.namespace = policy_matches.namespace
+                   AND sources.agent = ?1
+                   AND sources.policy = policy_matches.policy
+             )",
+            [Agent::Antigravity.as_str()],
+        )?;
+    }
+    Ok(())
+}
+
+pub(super) fn policy_matched(
+    connection: &Connection,
+    namespace: &str,
+    policy: &str,
+    list: &crate::Exclusions,
+) -> Result<crate::Exclusions> {
+    if !schema::has_table(connection, "policy_matches")? {
+        return Ok(list.clone());
+    }
+    let stored: Option<String> = connection
+        .query_row(
+            "SELECT matched FROM policy_matches WHERE namespace=?1 AND policy=?2",
+            params![namespace, policy],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(stored
+        .as_deref()
+        .and_then(|json| serde_json::from_str::<crate::Exclusions>(json).ok())
+        .filter(|matched| policy_covers(list, matched))
+        .unwrap_or_else(|| list.clone()))
 }
 
 pub(super) fn stored_policy(
@@ -435,10 +519,16 @@ enum ListChange {
     Cleared,
 }
 
+struct PolicyMatches {
+    matched: crate::Exclusions,
+    masked: bool,
+}
+
 struct EarlierLists<'a> {
     connection: &'a Connection,
     current: &'a crate::Exclusions,
     memo: BTreeMap<String, Option<ListChange>>,
+    matches: BTreeMap<(String, String), PolicyMatches>,
 }
 
 impl<'a> EarlierLists<'a> {
@@ -447,6 +537,7 @@ impl<'a> EarlierLists<'a> {
             connection,
             current,
             memo: BTreeMap::new(),
+            matches: BTreeMap::new(),
         }
     }
 
@@ -461,7 +552,7 @@ impl<'a> EarlierLists<'a> {
             stored_policy(self.connection, policy)?.map(|earlier| {
                 if self.current.is_empty() {
                     ListChange::Cleared
-                } else if policy_covers(self.current, earlier) {
+                } else if policy_covers(self.current, &earlier) {
                     ListChange::Grown
                 } else {
                     ListChange::Reduced
@@ -470,6 +561,37 @@ impl<'a> EarlierLists<'a> {
         };
         self.memo.insert(policy.to_owned(), change);
         Ok(change)
+    }
+
+    fn antigravity_matches(&mut self, namespace: &str, policy: &str) -> Result<&PolicyMatches> {
+        let key = (namespace.to_owned(), policy.to_owned());
+        if !self.matches.contains_key(&key) {
+            let entry = if policy == empty_policy() {
+                PolicyMatches {
+                    matched: crate::Exclusions::default(),
+                    masked: false,
+                }
+            } else {
+                let list = if policy == super::policy_hash(self.current)? {
+                    Some(self.current.clone())
+                } else {
+                    stored_policy(self.connection, policy)?
+                };
+                match list {
+                    Some(list) => {
+                        let matched = policy_matched(self.connection, namespace, policy, &list)?;
+                        let masked = !policy_covers(self.current, &matched);
+                        PolicyMatches { matched, masked }
+                    }
+                    None => PolicyMatches {
+                        matched: crate::Exclusions::default(),
+                        masked: true,
+                    },
+                }
+            };
+            self.matches.insert(key.clone(), entry);
+        }
+        Ok(self.matches.get(&key).expect("inserted above"))
     }
 }
 
@@ -500,12 +622,7 @@ impl AntigravityRow<'_> {
 
     /// Whether the change of the list has no effect that the dependencies and the fingerprint do not
     /// show. A hidden parent and an incomplete inventory are for the caller to check.
-    fn independent_of(
-        &self,
-        change: ListChange,
-        links: &BTreeMap<PathBuf, ConversationLinks>,
-    ) -> bool {
-        let source = Path::new(self.source);
+    fn independent_of(&self, change: ListChange, masked: bool) -> bool {
         // With a list, a conversation without readable ancestry is stored without its text.
         if self.textless && change != ListChange::First {
             return false;
@@ -519,13 +636,8 @@ impl AntigravityRow<'_> {
                 change != ListChange::Reduced
             };
         }
-        // Of all parents, only one from the conversation's own database is hidden without a trace.
-        self.parent.is_some()
-            || matches!(change, ListChange::First | ListChange::Grown)
-            || source.extension().is_none_or(|extension| extension != "db")
-            || links
-                .get(source)
-                .is_some_and(|links| links.parent.is_none())
+        // A parent from either the database or shared summaries is hidden without a trace.
+        self.parent.is_some() || !masked
     }
 }
 
@@ -561,7 +673,7 @@ const PARSED_SOURCES: &str = "FROM sources s JOIN sessions t ON t.namespace=s.na
 /// `AntigravityRow::textless`.
 fn cache_sql(agent: Agent) -> String {
     let antigravity = if agent == Agent::Antigravity {
-        "CASE WHEN s.policy<>?5 THEN json_extract(t.metadata,'$.parent.id') END,\
+        "json_extract(t.metadata,'$.parent.id'),\
          s.policy<>?5 AND s.status=?4 AND NOT EXISTS(SELECT 1 FROM entries e WHERE e.namespace=t.namespace AND e.agent=t.agent AND e.id=t.id AND e.source=t.source)"
     } else {
         "NULL,0"
@@ -579,16 +691,14 @@ pub(super) fn cache(connection: &Connection, index: &IndexSession, agent: Agent)
         .then(|| MultiMatcher::new(exclusions, &index.matcher_roots, &index.context.cwd));
     let mut lists = EarlierLists::new(connection, exclusions);
     let mut hidden = Hidden::default();
-    let mut links = if let Some(matcher) = matcher.as_ref().filter(|_| agent == Agent::Antigravity)
-    {
-        let stored = links::rows(connection, Some(namespace))?;
-        if index.checks_ancestry(agent) {
-            hidden = hidden_conversations(connection, namespace, exclusions, matcher, &stored)?;
-        }
-        Some(links::by_database(stored))
-    } else {
-        None
-    };
+    let links = load_cache_links(
+        connection,
+        index,
+        agent,
+        namespace,
+        matcher.as_ref(),
+        &mut hidden,
+    )?;
     let mut statement = connection.prepare(&cache_sql(agent))?;
     let mut rows = statement.query(params![
         namespace,
@@ -602,40 +712,33 @@ pub(super) fn cache(connection: &Connection, index: &IndexSession, agent: Agent)
         let source: String = row.get(1)?;
         let dependencies: Vec<PathBuf> = decode(&row.get::<_, String>(2)?)?;
         let diagnostics: Vec<Diagnostic> = decode(&row.get::<_, String>(5)?)?;
+        let policy: String = row.get(6)?;
         let other_list: bool = row.get(7)?;
+        let parent: Option<String> = (agent == Agent::Antigravity)
+            .then(|| row.get(9))
+            .transpose()?
+            .flatten();
         if other_list {
-            let Some(change) = lists.change_from(&row.get::<_, String>(6)?)? else {
+            let Some(change) = lists.change_from(&policy)? else {
                 continue;
             };
             if matches!(change, ListChange::Reduced | ListChange::Cleared) {
                 cached.uncovered.insert(source.clone());
             }
-            if diagnostics
-                .iter()
-                .any(|diagnostic| names_listed_file(diagnostic, matcher.as_ref()))
-            {
+            let stored = AntigravityRow {
+                source: &source,
+                dependencies: &dependencies,
+                parent: parent.as_deref(),
+                textless: agent == Agent::Antigravity && row.get(10)?,
+            };
+            if !admits_other_list(
+                index,
+                agent,
+                (&policy, change, stored, &diagnostics),
+                matcher.as_ref(),
+                &mut lists,
+            )? {
                 continue;
-            }
-            if agent == Agent::Antigravity {
-                let links = match &mut links {
-                    Some(links) => links,
-                    none => none.insert(links::by_database(links::rows(
-                        connection,
-                        Some(namespace),
-                    )?)),
-                };
-                let parent: Option<String> = row.get(9)?;
-                let stored = AntigravityRow {
-                    source: &source,
-                    dependencies: &dependencies,
-                    parent: parent.as_deref(),
-                    textless: row.get(10)?,
-                };
-                if stored.has_hidden_parent(matcher.as_ref(), &index.staging.path)
-                    || !stored.independent_of(change, links)
-                {
-                    continue;
-                }
             }
         }
         let key = SessionKey {
@@ -668,10 +771,65 @@ pub(super) fn cache(connection: &Connection, index: &IndexSession, agent: Agent)
         if other_list && agent == Agent::Antigravity && matcher.is_some() {
             cached.cross_policy.insert(source.clone());
         }
+        if agent == Agent::Antigravity && parent.is_none() && !exclusions.is_empty() {
+            let hits = &lists.antigravity_matches(namespace, &policy)?.matched;
+            if !hits.is_empty() {
+                cached
+                    .reused_matched
+                    .insert(source.clone(), policy, || hits.clone());
+            }
+        }
         cached.insert(source, entry, row.get(8)?);
     }
     cached.links = links.unwrap_or_default();
     Ok(cached)
+}
+
+fn load_cache_links(
+    connection: &Connection,
+    index: &IndexSession,
+    agent: Agent,
+    namespace: &str,
+    matcher: Option<&MultiMatcher<'_>>,
+    hidden: &mut Hidden,
+) -> Result<Option<BTreeMap<PathBuf, ConversationLinks>>> {
+    let Some(matcher) = matcher.filter(|_| agent == Agent::Antigravity) else {
+        return Ok(None);
+    };
+    let stored = links::rows(connection, Some(namespace))?;
+    if index.checks_ancestry(agent) {
+        *hidden = hidden_conversations(
+            connection,
+            namespace,
+            &index.context.exclusions,
+            matcher,
+            &stored,
+        )?;
+    }
+    Ok(Some(links::by_database(stored)))
+}
+
+fn admits_other_list(
+    index: &IndexSession,
+    agent: Agent,
+    (policy, change, stored, diagnostics): (&str, ListChange, AntigravityRow<'_>, &[Diagnostic]),
+    matcher: Option<&MultiMatcher<'_>>,
+    lists: &mut EarlierLists<'_>,
+) -> Result<bool> {
+    if diagnostics
+        .iter()
+        .any(|diagnostic| names_listed_file(diagnostic, matcher))
+    {
+        return Ok(false);
+    }
+    if agent != Agent::Antigravity {
+        return Ok(true);
+    }
+    let masked = lists
+        .antigravity_matches(index.namespace_for(agent), policy)?
+        .masked;
+    Ok(!stored.has_hidden_parent(matcher, &index.staging.path)
+        && stored.independent_of(change, masked))
 }
 
 fn names_listed_file(diagnostic: &Diagnostic, matcher: Option<&MultiMatcher<'_>>) -> bool {
@@ -1039,13 +1197,28 @@ pub(super) fn text(connection: &Connection, namespace: &str, raw: &RawSession) -
         )?)
 }
 
-/// The list under which the stored text of a session was last read or kept. A failed read replaces
-/// the policy, but not the text.
+pub(super) struct Judged {
+    list: crate::Exclusions,
+    matched: crate::Exclusions,
+}
+
+impl Judged {
+    pub(super) fn judges_unconditionally(&self, key: &SessionKey) -> bool {
+        let Ok(alone) = crate::Exclusions::new([key.clone()].into(), []) else {
+            return false;
+        };
+        self.list.lists(key) && self.matched.without(&alone).is_empty()
+    }
+}
+
+/// The list under which the stored text of a session was last read or kept, and the subset of it
+/// that matched during that complete Antigravity inventory. A failed read replaces the policy, but
+/// not the text.
 pub(super) fn judged_under(
     connection: &Connection,
     namespace: &str,
     raw: &RawSession,
-) -> Result<Option<crate::Exclusions>> {
+) -> Result<Option<Judged>> {
     let policy: Option<String> = connection
         .prepare_cached(
             "SELECT policy FROM sources
@@ -1063,7 +1236,14 @@ pub(super) fn judged_under(
             |row| row.get(0),
         )
         .optional()?;
-    policy.map_or(Ok(None), |policy| stored_policy(connection, &policy))
+    let Some(policy) = policy else {
+        return Ok(None);
+    };
+    let Some(list) = stored_policy(connection, &policy)? else {
+        return Ok(None);
+    };
+    let matched = policy_matched(connection, namespace, &policy, &list)?;
+    Ok(Some(Judged { list, matched }))
 }
 
 pub(super) fn delete_session(
@@ -2193,10 +2373,6 @@ mod tests {
     fn an_antigravity_row_is_reused_only_if_no_list_changed_it() {
         use ListChange::{Cleared, First, Grown, Reduced};
         let database = "/store/conversations/child.db";
-        let links = |parent: Option<&str>| {
-            let row = links::tests::row("/store/conversations", "child", parent, None);
-            links::by_database(vec![row])
-        };
         let native = AntigravityRow {
             source: database,
             dependencies: &[database.into(), "/store/history.jsonl".into()],
@@ -2224,45 +2400,39 @@ mod tests {
             parent: Some("top"),
             ..archived
         };
-        let unknown = BTreeMap::new();
-        for (name, row, links, reused) in [
-            ("links unknown", native, &unknown, &[First, Grown][..]),
+        for (name, row, masked, reused) in [
             (
-                "a parent in its links",
+                "no stored parent, unmasked",
                 native,
-                &links(Some("top")),
-                &[First, Grown],
+                false,
+                &[First, Grown, Reduced, Cleared][..],
             ),
-            (
-                "no parent in its links",
-                native,
-                &links(None),
-                &[First, Grown, Reduced, Cleared],
-            ),
+            ("no stored parent, masked", native, true, &[]),
             (
                 "a stored parent",
                 child,
-                &unknown,
+                true,
                 &[First, Grown, Reduced, Cleared],
             ),
             (
-                "no database",
+                "no database, unmasked",
                 legacy,
-                &unknown,
+                false,
                 &[First, Grown, Reduced, Cleared],
             ),
-            ("textless", textless, &unknown, &[First]),
-            ("archived", archived, &unknown, &[First, Grown, Cleared]),
+            ("no database, masked", legacy, true, &[]),
+            ("textless", textless, false, &[First]),
+            ("archived", archived, false, &[First, Grown, Cleared]),
             (
                 "archived child",
                 archived_child,
-                &unknown,
+                false,
                 &[First, Grown, Reduced],
             ),
         ] {
             let changes: Vec<_> = [First, Grown, Reduced, Cleared]
                 .into_iter()
-                .filter(|change| row.independent_of(*change, links))
+                .filter(|change| row.independent_of(*change, masked))
                 .collect();
             assert_eq!(changes, reused, "{name}");
         }
@@ -2601,5 +2771,157 @@ mod tests {
             })
             .unwrap();
         assert_eq!(events, [Some(1_794_787_200_000), Some(1_794_787_200_000)]);
+    }
+
+    #[test]
+    fn reused_matches_takes_shared_policy_once() {
+        let matched = crate::Exclusions::new(
+            [SessionKey {
+                agent: Agent::Antigravity,
+                id: "top-0003".into(),
+            }]
+            .into(),
+            [],
+        )
+        .unwrap();
+        let mut reused = ReusedMatches::default();
+        reused.insert("first".into(), "p1".into(), || matched.clone());
+        reused.insert("second".into(), "p1".into(), || matched.clone());
+
+        assert_eq!(reused.take_for("missing"), None);
+        assert_eq!(reused.take_for("second"), Some(matched));
+        assert_eq!(reused.take_for("first"), None);
+    }
+
+    #[test]
+    fn policy_matches_falls_back_to_full_list_when_invalid() {
+        let (_dir, index, _) = fixture(0);
+        let conn = Connection::open(index.context.index_dir.join(super::super::DATABASE)).unwrap();
+        let list = crate::Exclusions::new(
+            [
+                SessionKey {
+                    agent: Agent::Antigravity,
+                    id: "top-0003".into(),
+                },
+                SessionKey {
+                    agent: Agent::Antigravity,
+                    id: "absent-0008".into(),
+                },
+            ]
+            .into(),
+            [],
+        )
+        .unwrap();
+        let subset = crate::Exclusions::new(
+            [SessionKey {
+                agent: Agent::Antigravity,
+                id: "top-0003".into(),
+            }]
+            .into(),
+            [],
+        )
+        .unwrap();
+        let outside = crate::Exclusions::new(
+            [SessionKey {
+                agent: Agent::Antigravity,
+                id: "other-0009".into(),
+            }]
+            .into(),
+            [],
+        )
+        .unwrap();
+        let policy = super::super::policy_hash(&list).unwrap();
+        let count = || -> i64 {
+            conn.query_row("SELECT count(*) FROM policy_matches", [], |r| r.get(0))
+                .unwrap()
+        };
+
+        record_policy(&conn, &list).unwrap();
+        record_policy_matches(&conn, "ns", &policy, &list, &outside).unwrap();
+        assert_eq!(count(), 0);
+
+        record_policy_matches(&conn, "ns", &policy, &list, &subset).unwrap();
+        assert_eq!(policy_matched(&conn, "ns", &policy, &list).unwrap(), subset);
+
+        conn.execute(
+            "UPDATE policy_matches SET matched=?1 WHERE namespace='ns' AND policy=?2",
+            params![encode(&outside).unwrap(), policy],
+        )
+        .unwrap();
+        assert_eq!(policy_matched(&conn, "ns", &policy, &list).unwrap(), list);
+
+        conn.execute(
+            "UPDATE policy_matches SET matched='{' WHERE namespace='ns' AND policy=?1",
+            [&policy],
+        )
+        .unwrap();
+        assert_eq!(policy_matched(&conn, "ns", &policy, &list).unwrap(), list);
+
+        conn.execute("DROP TABLE policy_matches", []).unwrap();
+        assert_eq!(policy_matched(&conn, "ns", &policy, &list).unwrap(), list);
+    }
+
+    #[test]
+    fn policy_matches_triggers_clear_stale_rows() {
+        let (_dir, index, _) = fixture(0);
+        let conn = Connection::open(index.context.index_dir.join(super::super::DATABASE)).unwrap();
+        let list = crate::Exclusions::new(
+            [SessionKey {
+                agent: Agent::Antigravity,
+                id: "top-0003".into(),
+            }]
+            .into(),
+            [],
+        )
+        .unwrap();
+        let policy = super::super::policy_hash(&list).unwrap();
+        let count = || -> i64 {
+            conn.query_row("SELECT count(*) FROM policy_matches", [], |r| r.get(0))
+                .unwrap()
+        };
+
+        record_policy(&conn, &list).unwrap();
+        conn.execute_batch(
+            "INSERT INTO meta(namespace,version,roots) VALUES('ns',10,'{}');
+             INSERT INTO refresh_runs(namespace,agent,generation,status,diagnostics)
+             VALUES('ns','claude',1,'complete','[]'),('ns','antigravity',1,'complete','[]');",
+        )
+        .unwrap();
+
+        record_policy_matches(&conn, "ns", &policy, &list, &list).unwrap();
+        conn.execute(
+            "INSERT INTO sources(namespace,agent,id,source,dependencies,fingerprint,status,generation,state,diagnostics,policy)
+             VALUES('ns','claude','c1','/c1','[]','fp','fresh',1,NULL,'[]',?1)",
+            [&policy],
+        )
+        .unwrap();
+        assert_eq!(count(), 1);
+        conn.execute(
+            "UPDATE sources SET generation=2 WHERE namespace='ns' AND agent='claude' AND id='c1'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(count(), 1);
+
+        conn.execute(
+            "INSERT INTO sources(namespace,agent,id,source,dependencies,fingerprint,status,generation,state,diagnostics,policy)
+             VALUES('ns','antigravity','a1','/a1','[]','fp','fresh',1,NULL,'[]',?1)",
+            [&policy],
+        )
+        .unwrap();
+        assert_eq!(count(), 0);
+
+        record_policy_matches(&conn, "ns", &policy, &list, &list).unwrap();
+        conn.execute(
+            "UPDATE sources SET generation=2 WHERE namespace='ns' AND agent='antigravity' AND id='a1'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(count(), 0);
+
+        record_policy_matches(&conn, "ns", &policy, &list, &list).unwrap();
+        conn.execute("DELETE FROM policies WHERE policy=?1", [&policy])
+            .unwrap();
+        assert_eq!(count(), 0);
     }
 }
