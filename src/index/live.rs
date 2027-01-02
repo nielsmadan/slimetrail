@@ -65,8 +65,13 @@ impl IndexSession {
             return Ok(inventory);
         }
         let answered = rows == Some(super::Rows::Indexed);
+        let mut matcher = if (!rebuilding || answered) || !agents.is_empty() {
+            self.matcher()?
+        } else {
+            None
+        };
         if !rebuilding || answered {
-            self.visit_sessions(&mut |session| {
+            self.visit_sessions_with(matcher.as_ref(), &mut |session| {
                 inventory.sessions.insert(session.key.clone(), session);
                 Ok(())
             })?;
@@ -83,7 +88,8 @@ impl IndexSession {
         };
         let mut files = Vec::new();
         for (i, reader) in readers.iter().enumerate() {
-            let changed = inventory.reconcile(self, reader.as_ref(), rebuilding)?;
+            let changed =
+                inventory.reconcile(self, reader.as_ref(), rebuilding, matcher.as_ref())?;
             let cold = !indexed_agents.contains(&reader.agent());
             let (mut snapshots, transcripts): (Vec<_>, Vec<_>) = changed
                 .into_iter()
@@ -95,6 +101,9 @@ impl IndexSession {
             }
             for pending in snapshots {
                 inventory.scan(self, reader.as_ref(), pending, cold, &collect, &mut admit)?;
+            }
+            if matcher.is_some() && self.match_cache.borrow().is_none() {
+                matcher = self.matcher()?;
             }
         }
         if files.iter().any(|(_, cold, _)| *cold) {
@@ -235,6 +244,7 @@ impl<T: Default> Inventory<T> {
         index: &IndexSession,
         reader: &dyn Source,
         rebuilding: bool,
+        matcher: Option<&crate::exclude::MultiMatcher<'_>>,
     ) -> Result<Vec<Pending>> {
         let mut pending = Vec::new();
         let agent = reader.agent();
@@ -242,7 +252,7 @@ impl<T: Default> Inventory<T> {
             Default::default()
         } else {
             (
-                store::cache(&index.connection, index, agent)?,
+                store::cache_with(&index.connection, index, agent, matcher)?,
                 store::rechecked(&index.connection, index, agent)?,
             )
         };
@@ -251,6 +261,7 @@ impl<T: Default> Inventory<T> {
             reader,
             &index.context,
             &index.matcher_roots,
+            matcher,
             Some(&lookup),
             None,
         ) else {
@@ -289,7 +300,7 @@ impl<T: Default> Inventory<T> {
             let reusable = cached.reusable(&raw, complete);
             let outdated = cached.is_outdated(&raw, complete);
             if reusable || outdated {
-                self.take_keepable(index, &raw)?;
+                self.take_keepable(index, &raw, matcher)?;
             }
             let indexed = self
                 .sessions
@@ -338,9 +349,14 @@ impl<T: Default> Inventory<T> {
 
     /// Takes a row that was last kept under another list. Only a refresh brings that stamp up to date,
     /// which `forget --check` reads.
-    fn take_keepable(&mut self, index: &IndexSession, raw: &RawSession) -> Result<()> {
+    fn take_keepable(
+        &mut self,
+        index: &IndexSession,
+        raw: &RawSession,
+        matcher: Option<&crate::exclude::MultiMatcher<'_>>,
+    ) -> Result<()> {
         if !self.sessions.contains_key(&raw.key)
-            && let Some(session) = index.keepable(raw)?
+            && let Some(session) = index.keepable(raw, matcher)?
         {
             self.sessions.insert(raw.key.clone(), session);
             self.dirty_agents.insert(raw.key.agent);
@@ -455,7 +471,7 @@ mod tests {
                 dirty_agents: BTreeSet::new(),
                 retries: BTreeMap::new(),
             };
-            let mut pending = inventory.reconcile(&index, &reader, false).unwrap();
+            let mut pending = inventory.reconcile(&index, &reader, false, None).unwrap();
             inventory
                 .scan(
                     &index,
@@ -501,7 +517,9 @@ mod tests {
         .unwrap();
         fs::write(&ctx.roots.codex_archived_sessions, "invalid archive").unwrap();
         let reader = source_for(&ctx.discovery(), Agent::Codex).unwrap();
-        let mut pending = inventory.reconcile(&index, reader.as_ref(), false).unwrap();
+        let mut pending = inventory
+            .reconcile(&index, reader.as_ref(), false, None)
+            .unwrap();
         fs::write(&ctx.roots.codex_session_index, "malformed\n").unwrap();
         inventory
             .scan(

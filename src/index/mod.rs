@@ -38,6 +38,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
     fs::File,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -122,6 +123,8 @@ pub struct IndexSession {
     stale: BTreeSet<Agent>,
     antigravity_refs: bool,
     hidden: RefCell<Option<lineage::Hidden>>,
+    match_cache: RefCell<Option<Arc<exclude::MatchCache>>>,
+    match_cache_seq: Cell<Option<i64>>,
     deferred_antigravity: Option<BTreeSet<String>>,
     /// Sources whose rows a refresh would keep under this list, although another one is their stamp.
     keepable: RefCell<BTreeSet<String>>,
@@ -165,21 +168,26 @@ fn inventory(
     reader: &dyn Source,
     ctx: &Context,
     matcher_roots: &[Roots],
+    matcher: Option<&MultiMatcher<'_>>,
     lookup: Option<&dyn crate::sources::DiscoveryLookup>,
     key: Option<&crate::SessionKey>,
 ) -> slugline::Result<Inventory> {
     let mut found = reader.inventory(&ctx.discovery(), lookup, key)?;
     if !ctx.exclusions.is_empty() {
-        let matcher = MultiMatcher::new(&ctx.exclusions, matcher_roots, &ctx.cwd);
-        found.discovery.sessions.retain(|raw| {
-            let entries = matcher.matching(&raw.key, &raw.dependencies);
-            if entries.is_empty() {
-                return true;
-            }
-            found.matches.left_out = true;
-            found.matches.entries = std::mem::take(&mut found.matches.entries).union(entries);
-            false
-        });
+        let local = matcher
+            .is_none()
+            .then(|| MultiMatcher::new(&ctx.exclusions, matcher_roots, &ctx.cwd));
+        if let Some(matcher) = matcher.or(local.as_ref()) {
+            found.discovery.sessions.retain(|raw| {
+                let entries = matcher.matching(&raw.key, &raw.dependencies);
+                if entries.is_empty() {
+                    return true;
+                }
+                found.matches.left_out = true;
+                found.matches.entries = std::mem::take(&mut found.matches.entries).union(entries);
+                false
+            });
+        }
     }
     Ok(found)
 }
@@ -220,7 +228,7 @@ impl IndexSession {
             lock::directory(&staging)?;
         }
         let mut matches = Matches::default();
-        let (lease, clearing) = loop {
+        let (lease, clearing, match_caches) = loop {
             let started = Instant::now();
             let ensured = scrub::ensure(ctx, &resolved, &directory, limits, observer, drops)?;
             matches.add_entries(&ensured.matching);
@@ -233,7 +241,7 @@ impl IndexSession {
             limits = limits.after(started.elapsed());
             // Others could write until the lease was taken.
             if !ensured.in_background || scrub::only_drops(&ctx.exclusions, &directory)? {
-                break (lease, ensured.in_background);
+                break (lease, ensured.in_background, ensured.caches);
             }
             drops = drops.within(limits);
         };
@@ -244,6 +252,17 @@ impl IndexSession {
         context.roots = ctx.reader_roots();
         context.index_dir = directory;
         let matcher_roots = resolved.matcher_roots(&context);
+        let (match_cache, match_cache_seq) = match_caches
+            .and_then(|(seq, caches)| {
+                (schema::refresh_seq(&connection).ok() == Some(seq))
+                    .then_some(caches)?
+                    .into_iter()
+                    .find(|cache| {
+                        cache.matches_scope(&context.exclusions, &matcher_roots, &context.cwd)
+                    })
+                    .map(|cache| (Some(cache), Some(seq)))
+            })
+            .unwrap_or((None, None));
 
         Ok(Self {
             connection,
@@ -260,6 +279,8 @@ impl IndexSession {
             stale: BTreeSet::new(),
             antigravity_refs: scrub::lists_antigravity(&ctx.exclusions),
             hidden: RefCell::new(None),
+            match_cache: RefCell::new(match_cache),
+            match_cache_seq: Cell::new(match_cache_seq),
             deferred_antigravity: None,
             keepable: RefCell::new(BTreeSet::new()),
             lease,
@@ -384,19 +405,23 @@ impl IndexSession {
         self.unpin()?;
         // A clearing that timed out may have left the lease unlocked.
         self.take_lease(Instant::now(), Duration::ZERO)?;
-        match options.mode {
+        let result = match options.mode {
             RefreshMode::Query => {
                 let since = self.current_seq()?;
                 self.prepare_since(agents, options, readers, since, drops)
             }
             RefreshMode::Full => refresh::full(self, agents, options, readers),
-        }
+        };
+        self.clear_match_cache();
+        result
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn estimate(&self, agents: &BTreeSet<Agent>) -> Result<crate::JobEstimate> {
         let readers = multi::registry(&self.context, &self.resolved, agents, &self.staging.path)?;
-        let planned = refresh::plan(self, &self.connection, agents, readers, RefreshMode::Query)?;
+        let planned = refresh::plan(self, &self.connection, agents, readers, RefreshMode::Query);
+        self.clear_match_cache();
+        let planned = planned?;
         let effective = schema::effective_coverage(&self.connection, self.context.coverage)?;
         Ok(crate::JobEstimate {
             agents: planned
@@ -529,6 +554,7 @@ impl IndexSession {
     /// Sets `clearing` if another process takes it on. Returns what to do if drops are left again.
     /// Afterwards the connection is closed.
     fn leave_clearing_to<'a>(&mut self, observer: &'a dyn Observer) -> Result<Drops<'a>> {
+        self.clear_match_cache();
         let directory = self.context.index_dir.clone();
         self.connection = Connection::open_in_memory()?;
         let started = Instant::now();
@@ -579,13 +605,17 @@ impl IndexSession {
                 observer.observe(RefreshEvent::Waiting);
             }
         };
-        if self.keeps_lease || wait.is_zero() {
-            return lock::writer(&directory, wait, waiting).map(Turn::from);
-        }
         if let Some(lock) = lock::writer(&directory, Duration::ZERO, || ())? {
             return Ok(Turn::Locked(lock));
         }
         waiting();
+        if wait.is_zero() {
+            return Ok(Turn::Busy);
+        }
+        self.clear_match_cache();
+        if self.keeps_lease {
+            return lock::writer(&directory, wait, || ()).map(Turn::from);
+        }
         let started = Instant::now();
         self.connection = Connection::open_in_memory()?;
         self.lease.release(&directory)?;
@@ -652,6 +682,7 @@ impl IndexSession {
             &self.namespaces,
             self.context.coverage,
         )?;
+        self.validate_match_cache_on(&connection);
         let effective = schema::effective_coverage(&connection, self.context.coverage)?;
         let cleared = scrub::Cleared::open(&self.context, &connection)?;
         Ok(Some(Writer {
@@ -694,6 +725,7 @@ impl IndexSession {
 
     /// Returns whether it left drops for another process to clear.
     fn clear_again(&mut self, observer: Option<&dyn Observer>, drops: Drops<'_>) -> Result<bool> {
+        self.clear_match_cache();
         self.connection = Connection::open_in_memory()?;
         let started = Instant::now();
         let cleared = scrub::again(
@@ -745,22 +777,50 @@ impl IndexSession {
 
     fn reopen(&mut self) -> Result<()> {
         self.connection = schema::read(&self.context.index_dir, &self.namespaces)?;
+        self.validate_match_cache();
         Ok(())
     }
 
     pub(crate) fn pin(&self) -> Result<()> {
         if self.connection.is_autocommit() {
             self.connection.execute_batch("BEGIN")?;
-            self.connection
-                .query_row("SELECT count(*) FROM sqlite_schema", [], |_| Ok(()))?;
+            if let Err(error) =
+                self.connection
+                    .query_row("SELECT count(*) FROM sqlite_schema", [], |_| Ok(()))
+            {
+                let _ = self.connection.execute_batch("ROLLBACK");
+                self.clear_match_cache();
+                return Err(error.into());
+            }
+            self.validate_match_cache();
         }
         Ok(())
+    }
+
+    fn validate_match_cache(&self) {
+        self.validate_match_cache_on(&self.connection);
+    }
+
+    fn validate_match_cache_on(&self, connection: &Connection) {
+        if self
+            .match_cache_seq
+            .get()
+            .is_none_or(|seq| schema::refresh_seq(connection).ok() != Some(seq))
+        {
+            self.clear_match_cache();
+        }
+    }
+
+    pub(super) fn clear_match_cache(&self) {
+        self.match_cache_seq.set(None);
+        self.match_cache.borrow_mut().take();
     }
 
     fn unpin(&self) -> Result<()> {
         if !self.connection.is_autocommit() {
             self.connection.execute_batch("ROLLBACK")?;
             self.hidden.take();
+            self.clear_match_cache();
         }
         Ok(())
     }
@@ -889,6 +949,31 @@ mod tests {
         let second = index.refresh(&agents, &RefreshOptions::QUERY).unwrap();
         assert_eq!(second.data.unwrap().discovered, 2);
         assert!(!index.connection.is_autocommit());
+    }
+
+    #[test]
+    fn standing_clear_cache_is_reused_and_cleared_on_refresh_and_unpin() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let (ctx, _) = devin_fixture(&root);
+        let list = br#"{"version": 1, "sessions": ["claude:hidden"], "paths": []}"#;
+        let ctx = ctx.with_exclusions(crate::Exclusions::parse(list).unwrap());
+        let agents = BTreeSet::from([Agent::Devin]);
+        let mut initial = IndexSession::open(&ctx).unwrap();
+        assert!(initial.match_cache.borrow().is_none());
+        initial.refresh(&agents, &RefreshOptions::QUERY).unwrap();
+        assert!(initial.match_cache.borrow().is_none());
+        drop(initial);
+
+        let mut reopened = IndexSession::open(&ctx).unwrap();
+        assert!(reopened.match_cache.borrow().is_some());
+        assert!(reopened.unpinned_matcher().is_some());
+        reopened.refresh(&agents, &RefreshOptions::QUERY).unwrap();
+        assert!(reopened.match_cache.borrow().is_none());
+        assert!(reopened.matcher().unwrap().is_some());
+        assert!(reopened.match_cache.borrow().is_some());
+        reopened.unpin().unwrap();
+        assert!(reopened.match_cache.borrow().is_none());
     }
 
     #[test]
@@ -1360,8 +1445,8 @@ mod guarded_tests {
         };
         let roots = [ctx.reader_roots()];
         for found in [
-            inventory(&Forgetful, &ctx, &roots, None, None).unwrap(),
-            inventory(&Forgetful, &ctx, &roots, None, Some(&key)).unwrap(),
+            inventory(&Forgetful, &ctx, &roots, None, None, None).unwrap(),
+            inventory(&Forgetful, &ctx, &roots, None, None, Some(&key)).unwrap(),
         ] {
             assert!(found.matches.left_out);
             let kept: Vec<_> = found

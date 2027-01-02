@@ -3,38 +3,241 @@ use crate::{
 };
 pub use slugline::Exclusions;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     fs,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
 };
+
+fn roots_are_absolute(roots: &[Roots]) -> bool {
+    let ok = |path: &Path| path.as_os_str().is_empty() || path.is_absolute();
+    roots.iter().all(|root| {
+        let Roots {
+            claude_projects,
+            codex_sessions,
+            codex_archived_sessions,
+            codex_session_index,
+            cursor_projects,
+            cursor_chats,
+            devin_sessions_db,
+            droid_sessions,
+            opencode_db,
+            opencode_legacy_storage,
+            pi_sessions,
+            archive,
+            antigravity_data,
+        } = root;
+        [
+            claude_projects.as_path(),
+            codex_sessions.as_path(),
+            codex_archived_sessions.as_path(),
+            codex_session_index.as_path(),
+            cursor_projects.as_path(),
+            cursor_chats.as_path(),
+            devin_sessions_db.as_path(),
+            droid_sessions.as_path(),
+            opencode_db.as_path(),
+            opencode_legacy_storage.as_path(),
+            pi_sessions.as_path(),
+            antigravity_data.as_path(),
+        ]
+        .into_iter()
+        .all(ok)
+            && archive.as_deref().is_none_or(ok)
+    })
+}
+
+type CachedMatches = HashMap<SessionKey, Vec<(Vec<PathBuf>, Exclusions)>>;
+
+pub(crate) struct MatchCache {
+    exclusions: Exclusions,
+    roots: Vec<Roots>,
+    cwd: PathBuf,
+    roots_absolute: bool,
+    matched: Mutex<CachedMatches>,
+}
+
+enum CacheBinding {
+    SameCwd(Arc<MatchCache>),
+    AbsoluteDepsOnly(Arc<MatchCache>),
+}
+
+impl CacheBinding {
+    fn cache(&self) -> Arc<MatchCache> {
+        match self {
+            Self::SameCwd(cache) | Self::AbsoluteDepsOnly(cache) => Arc::clone(cache),
+        }
+    }
+
+    fn applies(&self, dependencies: &[PathBuf]) -> Option<&MatchCache> {
+        match self {
+            Self::SameCwd(cache) => Some(cache),
+            Self::AbsoluteDepsOnly(cache) => dependencies
+                .iter()
+                .all(|path| path.is_absolute())
+                .then_some(cache),
+        }
+    }
+}
+
+impl MatchCache {
+    fn new(exclusions: &Exclusions, roots: Vec<Roots>, cwd: &Path) -> Self {
+        let roots_absolute = roots_are_absolute(&roots);
+        Self {
+            exclusions: exclusions.clone(),
+            roots,
+            cwd: cwd.to_path_buf(),
+            roots_absolute,
+            matched: Mutex::default(),
+        }
+    }
+
+    pub(crate) fn matches_scope(
+        &self,
+        exclusions: &Exclusions,
+        roots: &[Roots],
+        cwd: &Path,
+    ) -> bool {
+        self.exclusions == *exclusions
+            && self.roots.len() == roots.len()
+            && self
+                .roots
+                .iter()
+                .zip(roots)
+                .all(|(cached, active)| *cached == crate::roots::safe_matcher_root(active))
+            && (self.cwd == cwd || self.roots_absolute)
+    }
+
+    fn bind(
+        self: &Arc<Self>,
+        exclusions: &Exclusions,
+        roots: &[Roots],
+        cwd: &Path,
+    ) -> Option<CacheBinding> {
+        if self.exclusions != *exclusions || self.roots != roots {
+            return None;
+        }
+        if self.cwd == cwd {
+            Some(CacheBinding::SameCwd(Arc::clone(self)))
+        } else if self.roots_absolute {
+            Some(CacheBinding::AbsoluteDepsOnly(Arc::clone(self)))
+        } else {
+            None
+        }
+    }
+
+    fn get(&self, key: &SessionKey, dependencies: &[PathBuf]) -> Option<Exclusions> {
+        self.matched
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(key)?
+            .iter()
+            .find(|(deps, _)| deps.as_slice() == dependencies)
+            .map(|(_, found)| found.clone())
+    }
+
+    fn insert(&self, key: &SessionKey, dependencies: &[PathBuf], found: &Exclusions) {
+        let mut matched = self
+            .matched
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entries = matched.entry(key.clone()).or_default();
+        if let Some((_, existing)) = entries
+            .iter_mut()
+            .find(|(deps, _)| deps.as_slice() == dependencies)
+        {
+            existing.clone_from(found);
+        } else {
+            entries.push((dependencies.to_vec(), found.clone()));
+        }
+        drop(matched);
+    }
+}
 
 pub(crate) struct MultiMatcher<'a> {
     /// Each with its Antigravity folder.
     matchers: Vec<(PathBuf, slugline::ExclusionMatcher<'a>)>,
+    cache: Option<CacheBinding>,
 }
 
 impl<'a> MultiMatcher<'a> {
     pub(crate) fn new(exclusions: &'a Exclusions, roots: &[Roots], cwd: &Path) -> Self {
-        Self {
-            matchers: roots
-                .iter()
-                .map(|root| {
-                    let safe = crate::roots::safe_matcher_root(root);
-                    (
-                        root.antigravity_data.clone(),
-                        exclusions.matcher(&safe, cwd),
-                    )
-                })
-                .collect(),
-        }
+        Self::build(exclusions, roots, cwd, None)
+    }
+
+    pub(crate) fn cached(exclusions: &'a Exclusions, roots: &[Roots], cwd: &Path) -> Self {
+        let safe: Vec<Roots> = roots.iter().map(crate::roots::safe_matcher_root).collect();
+        let cache = CacheBinding::SameCwd(Arc::new(MatchCache::new(exclusions, safe.clone(), cwd)));
+        Self::build_safe(exclusions, &safe, cwd, Some(cache))
+    }
+
+    pub(crate) fn with_cache(
+        exclusions: &'a Exclusions,
+        roots: &[Roots],
+        cwd: &Path,
+        cache: &Arc<MatchCache>,
+    ) -> Self {
+        let safe: Vec<Roots> = roots.iter().map(crate::roots::safe_matcher_root).collect();
+        let binding = cache.bind(exclusions, &safe, cwd);
+        Self::build_safe(exclusions, &safe, cwd, binding)
+    }
+
+    fn build(
+        exclusions: &'a Exclusions,
+        roots: &[Roots],
+        cwd: &Path,
+        cache: Option<CacheBinding>,
+    ) -> Self {
+        let matchers = roots
+            .iter()
+            .map(|root| {
+                let safe = crate::roots::safe_matcher_root(root);
+                (
+                    safe.antigravity_data.clone(),
+                    exclusions.matcher(&safe, cwd),
+                )
+            })
+            .collect();
+        Self { matchers, cache }
+    }
+
+    fn build_safe(
+        exclusions: &'a Exclusions,
+        roots: &[Roots],
+        cwd: &Path,
+        cache: Option<CacheBinding>,
+    ) -> Self {
+        let matchers = roots
+            .iter()
+            .map(|safe| (safe.antigravity_data.clone(), exclusions.matcher(safe, cwd)))
+            .collect();
+        Self { matchers, cache }
+    }
+
+    pub(crate) fn cache(&self) -> Option<Arc<MatchCache>> {
+        self.cache.as_ref().map(CacheBinding::cache)
     }
 
     pub(crate) fn matching(&self, key: &SessionKey, dependencies: &[PathBuf]) -> Exclusions {
-        self.matchers
+        let cache = self
+            .cache
+            .as_ref()
+            .and_then(|binding| binding.applies(dependencies));
+        if let Some(cache) = cache
+            && let Some(found) = cache.get(key, dependencies)
+        {
+            return found;
+        }
+        let found = self
+            .matchers
             .iter()
             .fold(Exclusions::default(), |acc, (_, matcher)| {
                 acc.union(matcher.matching(key, dependencies))
-            })
+            });
+        if let Some(cache) = cache {
+            cache.insert(key, dependencies, &found);
+        }
+        found
     }
 
     /// The innermost Antigravity folder that holds `path`.
@@ -153,7 +356,6 @@ impl Matches {
         resolved: &crate::roots::ResolvedStores,
     ) -> Option<String> {
         let rest = ctx.exclusions.without(&self.entries);
-        let matched = MultiMatcher::new(&self.entries, matcher_roots, &ctx.cwd);
         let (paths, sessions): (Vec<_>, Vec<_>) = rest
             .entries()
             .into_iter()
@@ -183,8 +385,16 @@ impl Matches {
                         .iter()
                         .any(|store| Path::new(s).starts_with(store))
             })
+            .collect();
+        let matched = (!paths.is_empty() && !self.entries.is_empty())
+            .then(|| MultiMatcher::new(&self.entries, matcher_roots, &ctx.cwd));
+        let paths: Vec<_> = paths
+            .into_iter()
             .filter(|s| {
-                matched.matching_path(Path::new(s)).is_empty() || fs::symlink_metadata(s).is_err()
+                matched
+                    .as_ref()
+                    .is_none_or(|matched| matched.matching_path(Path::new(s)).is_empty())
+                    || fs::symlink_metadata(s).is_err()
             })
             .collect();
         // A skipped folder may contain a session with an otherwise unmatched ID.
@@ -478,5 +688,229 @@ mod tests {
         assert!(parent.lists(&key("one")) && parent.lists(&key("one/child")));
         let child = list(&["devin:one/child"], &[]);
         assert!(child.lists(&key("one/child")) && !child.lists(&key("one")));
+    }
+
+    fn claude_fixture(dir: &Path, name: &str) -> (Vec<Roots>, PathBuf, PathBuf) {
+        let store = dir.join(name);
+        let file = store.join(".claude/projects/app/abc-1.jsonl");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "{}\n").unwrap();
+        (vec![context(&store).roots], store, file)
+    }
+
+    fn one_key() -> SessionKey {
+        SessionKey {
+            agent: Agent::Claude,
+            id: "one".into(),
+        }
+    }
+
+    #[test]
+    fn a_shared_match_cache_never_answers_for_a_different_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let (roots, store, file) = claude_fixture(dir.path(), "store-a");
+        let key = one_key();
+        let empty = list(&[], &[]);
+        let id_list = list(&["claude:one"], &[]);
+        let path_list = list(&[], &[&file]);
+        let warm = MultiMatcher::cached(&empty, &roots, &store);
+        assert!(warm.matching(&key, std::slice::from_ref(&file)).is_empty());
+        let cache = warm.cache().unwrap();
+
+        let other_id = MultiMatcher::with_cache(&id_list, &roots, &store, &cache);
+        assert_eq!(
+            other_id.matching(&key, std::slice::from_ref(&file)),
+            id_list
+        );
+        let other_path = MultiMatcher::with_cache(&path_list, &roots, &store, &cache);
+        assert!(
+            !other_path
+                .matching(&key, std::slice::from_ref(&file))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_shared_match_cache_distinguishes_recorded_inode_identities() {
+        let dir = tempfile::tempdir().unwrap();
+        let (roots, store, _) = claude_fixture(dir.path(), "store-a");
+        let key = one_key();
+        let replaced = dir.path().join("replaced.jsonl");
+        let next = dir.path().join("next.jsonl");
+        fs::write(&replaced, "first\n").unwrap();
+        let listed_before =
+            Exclusions::load(&write_exclude_file(dir.path(), "before.json", &replaced)).unwrap();
+        fs::write(&next, "second\n").unwrap();
+        fs::rename(&next, &replaced).unwrap();
+        let listed_after =
+            Exclusions::load(&write_exclude_file(dir.path(), "after.json", &replaced)).unwrap();
+        assert_ne!(listed_before, listed_after);
+        let hardlink = dir.path().join("hardlink.jsonl");
+        fs::hard_link(&replaced, &hardlink).unwrap();
+
+        let warm = MultiMatcher::cached(&listed_before, &roots, &store);
+        assert!(
+            warm.matching(&key, std::slice::from_ref(&hardlink))
+                .is_empty()
+        );
+        let after = MultiMatcher::with_cache(&listed_after, &roots, &store, &warm.cache().unwrap());
+        assert!(
+            !after
+                .matching(&key, std::slice::from_ref(&hardlink))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_shared_match_cache_never_answers_for_a_different_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let (roots_a, store_a, _) = claude_fixture(dir.path(), "store-a");
+        let (roots_b, store_b, file_b) = claude_fixture(dir.path(), "store-b");
+        let key = one_key();
+        let id_in_path = list(&["claude:abc-1"], &[]);
+        let warm_store = MultiMatcher::cached(&id_in_path, &roots_a, &store_a);
+        assert!(
+            warm_store
+                .matching(&key, std::slice::from_ref(&file_b))
+                .is_empty()
+        );
+        let other_store = MultiMatcher::with_cache(
+            &id_in_path,
+            &roots_b,
+            &store_b,
+            &warm_store.cache().unwrap(),
+        );
+        assert_eq!(
+            other_store.matching(&key, std::slice::from_ref(&file_b)),
+            id_in_path
+        );
+    }
+
+    #[test]
+    fn a_shared_match_cache_never_answers_for_a_different_dependency_slice() {
+        let dir = tempfile::tempdir().unwrap();
+        let (roots_a, store_a, file_a) = claude_fixture(dir.path(), "store-a");
+        let file_b = roots_a[0].claude_projects.join("app/b.jsonl");
+        let key = one_key();
+        let path_list = list(&[], &[&file_b]);
+        let matcher = MultiMatcher::cached(&path_list, &roots_a, &store_a);
+        assert!(
+            matcher
+                .matching(&key, std::slice::from_ref(&file_a))
+                .is_empty()
+        );
+        assert_eq!(matcher.matching(&key, &[file_a, file_b]), path_list);
+    }
+
+    #[test]
+    fn a_shared_match_cache_reuses_hits_with_absolute_roots_and_dependencies() {
+        let dir = tempfile::tempdir().unwrap();
+        let (roots, store, _) = claude_fixture(dir.path(), "store-a");
+        let target_a = dir.path().join("target-a.jsonl");
+        let target_b = dir.path().join("target-b.jsonl");
+        fs::write(&target_a, "{}\n").unwrap();
+        fs::write(&target_b, "{}\n").unwrap();
+        let link = dir.path().join("link.jsonl");
+        symlink(&target_a, &link).unwrap();
+        let path_list = list(&[], &[&target_b]);
+        let key = one_key();
+
+        let warm = MultiMatcher::cached(&path_list, &roots, Path::new("/"));
+        assert!(warm.matching(&key, std::slice::from_ref(&link)).is_empty());
+        let cache = warm.cache().unwrap();
+        assert!(cache.matches_scope(&path_list, &roots, &store));
+
+        // Flip symlink after seeding: cached matcher serves the hit, uncached sees the new target.
+        fs::remove_file(&link).unwrap();
+        symlink(&target_b, &link).unwrap();
+        let reused = MultiMatcher::with_cache(&path_list, &roots, &store, &cache);
+        assert!(
+            reused
+                .matching(&key, std::slice::from_ref(&link))
+                .is_empty()
+        );
+        let fresh = MultiMatcher::new(&path_list, &roots, &store);
+        assert!(!fresh.matching(&key, std::slice::from_ref(&link)).is_empty());
+    }
+
+    #[test]
+    fn a_shared_match_cache_checks_cwd_for_relative_dependencies() {
+        let dir = tempfile::tempdir().unwrap();
+        let (roots_a, store_a, file_a) = claude_fixture(dir.path(), "store-a");
+        let (_, store_b, _) = claude_fixture(dir.path(), "store-b");
+        let key = one_key();
+        let path_list = list(&[], &[&file_a]);
+        let rel = PathBuf::from(".claude/projects/app/abc-1.jsonl");
+        let warm_rel = MultiMatcher::cached(&path_list, &roots_a, &store_b);
+        assert!(
+            warm_rel
+                .matching(&key, std::slice::from_ref(&rel))
+                .is_empty()
+        );
+        let other_cwd =
+            MultiMatcher::with_cache(&path_list, &roots_a, &store_a, &warm_rel.cache().unwrap());
+        assert!(
+            !other_cwd
+                .matching(&key, std::slice::from_ref(&rel))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_shared_match_cache_checks_cwd_for_relative_roots_even_with_absolute_dependencies() {
+        let dir = tempfile::tempdir().unwrap();
+        let rel_root = Path::new("rel-store");
+        let roots = [context(rel_root).roots];
+        let dir_a = dir.path().join("a");
+        let dir_b = dir.path().join("b");
+        let file = dir_a.join("rel-store/.claude/projects/app/abc-1.jsonl");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+        fs::write(&file, "{}\n").unwrap();
+        let id_list = list(&["claude:abc-1"], &[]);
+        let key = one_key();
+
+        let warm = MultiMatcher::cached(&id_list, &roots, &dir_b);
+        assert!(warm.matching(&key, std::slice::from_ref(&file)).is_empty());
+        let other = MultiMatcher::with_cache(&id_list, &roots, &dir_a, &warm.cache().unwrap());
+        assert_eq!(other.matching(&key, std::slice::from_ref(&file)), id_list);
+    }
+
+    #[test]
+    fn a_shared_match_cache_checks_all_roots_and_updates_existing_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut roots_a, store_a, file_a) = claude_fixture(dir.path(), "store-a");
+        let (mut roots_b, _, file_b) = claude_fixture(dir.path(), "store-b");
+        roots_b[0].archive = Some(PathBuf::from("rel-archive"));
+        roots_a.push(roots_b[0].clone());
+        let key = one_key();
+        let list_a = list(&["claude:abc-1"], &[]);
+        let cache = MultiMatcher::cached(&list_a, &roots_a, &store_a)
+            .cache()
+            .unwrap();
+        assert!(!cache.matches_scope(&list_a, &roots_a, Path::new("/")));
+        assert!(!cache.matches_scope(&list_a, &roots_a[..1], &store_a));
+        cache.insert(&key, std::slice::from_ref(&file_a), &Exclusions::default());
+        cache.insert(&key, std::slice::from_ref(&file_a), &list_a);
+        assert_eq!(cache.get(&key, std::slice::from_ref(&file_a)), Some(list_a));
+        assert_eq!(cache.get(&key, std::slice::from_ref(&file_b)), None);
+    }
+
+    fn write_exclude_file(dir: &Path, name: &str, path: &Path) -> PathBuf {
+        let file = dir.join(name);
+        let body = serde_json::json!({"version": 1, "sessions": [], "paths": [path]});
+        fs::write(&file, body.to_string()).unwrap();
+        file
+    }
+
+    #[test]
+    fn matches_scope_rejects_relative_roots_with_different_cwd() {
+        let roots = [context(Path::new("rel-store")).roots];
+        let policy = list(&["claude:one"], &[]);
+        let cache = MultiMatcher::cached(&policy, &roots, Path::new("/a"))
+            .cache()
+            .unwrap();
+        assert!(cache.matches_scope(&policy, &roots, Path::new("/a")));
+        assert!(!cache.matches_scope(&policy, &roots, Path::new("/b")));
     }
 }

@@ -684,21 +684,22 @@ fn cache_sql(agent: Agent) -> String {
     )
 }
 
+#[cfg(test)]
 pub(super) fn cache(connection: &Connection, index: &IndexSession, agent: Agent) -> Result<Cached> {
+    cache_with(connection, index, agent, index.unpinned_matcher().as_ref())
+}
+
+pub(super) fn cache_with(
+    connection: &Connection,
+    index: &IndexSession,
+    agent: Agent,
+    matcher: Option<&MultiMatcher<'_>>,
+) -> Result<Cached> {
     let namespace = index.namespace_for(agent);
     let exclusions = &index.context.exclusions;
-    let matcher = (!exclusions.is_empty())
-        .then(|| MultiMatcher::new(exclusions, &index.matcher_roots, &index.context.cwd));
     let mut lists = EarlierLists::new(connection, exclusions);
     let mut hidden = Hidden::default();
-    let links = load_cache_links(
-        connection,
-        index,
-        agent,
-        namespace,
-        matcher.as_ref(),
-        &mut hidden,
-    )?;
+    let links = load_cache_links(connection, index, agent, namespace, matcher, &mut hidden)?;
     let mut statement = connection.prepare(&cache_sql(agent))?;
     let mut rows = statement.query(params![
         namespace,
@@ -735,7 +736,7 @@ pub(super) fn cache(connection: &Connection, index: &IndexSession, agent: Agent)
                 index,
                 agent,
                 (&policy, change, stored, &diagnostics),
-                matcher.as_ref(),
+                matcher,
                 &mut lists,
             )? {
                 continue;
@@ -745,16 +746,11 @@ pub(super) fn cache(connection: &Connection, index: &IndexSession, agent: Agent)
             agent,
             id: row.get(0)?,
         };
-        if matcher
-            .as_ref()
-            .is_some_and(|m| !m.matching(&key, &dependencies).is_empty())
-        {
+        if matcher.is_some_and(|m| !m.matching(&key, &dependencies).is_empty()) {
             continue;
         }
         if index.checks_ancestry(agent) {
-            let store = matcher
-                .as_ref()
-                .and_then(|matcher| matcher.antigravity_store(Path::new(&source)));
+            let store = matcher.and_then(|matcher| matcher.antigravity_store(Path::new(&source)));
             if !hidden.matching(namespace, store, &key.id)?.is_empty() {
                 continue;
             }
@@ -1591,12 +1587,19 @@ impl IndexSession {
     }
 
     pub fn visit_sessions(&self, emit: &mut dyn FnMut(Session) -> Result<()>) -> Result<()> {
+        self.visit_sessions_with(self.matcher()?.as_ref(), emit)
+    }
+
+    pub(crate) fn visit_sessions_with(
+        &self,
+        matcher: Option<&MultiMatcher<'_>>,
+        emit: &mut dyn FnMut(Session) -> Result<()>,
+    ) -> Result<()> {
         if self.refreshed.is_empty() && self.stale.is_empty() {
             return Err(Error::InvalidArgument(
                 "index must be refreshed by this index session before querying".into(),
             ));
         }
-        let matcher = self.matcher()?;
         let sql = format!(
             "SELECT x.metadata,s.dependencies,s.policy FROM sessions x {VISIBLE} AND x.agent=?2 ORDER BY x.id"
         );
@@ -1608,7 +1611,7 @@ impl IndexSession {
             let mut rows = statement.query((self.namespace_for(agent), agent.as_str()))?;
             while let Some(row) = rows.next()? {
                 let session: Session = decode(&row.get::<_, String>(0)?)?;
-                if !self.withholds(&session, row, matcher.as_ref())? {
+                if !self.withholds(&session, row, matcher)? {
                     emit(session)?;
                 }
             }
@@ -1622,11 +1625,11 @@ impl IndexSession {
             .map(|(session, _)| session))
     }
 
-    pub(super) fn session_with_policy(&self, key: &SessionKey) -> Result<Option<(Session, bool)>> {
+    fn session_with_policy(&self, key: &SessionKey) -> Result<Option<(Session, bool)>> {
         self.session_with(key, self.matcher()?.as_ref())
     }
 
-    fn session_with(
+    pub(super) fn session_with(
         &self,
         key: &SessionKey,
         matcher: Option<&MultiMatcher<'_>>,
@@ -1653,16 +1656,33 @@ impl IndexSession {
     }
 
     pub(crate) fn matcher(&self) -> Result<Option<MultiMatcher<'_>>> {
-        let ctx = &self.context;
-        if ctx.exclusions.is_empty() {
+        if self.context.exclusions.is_empty() {
             return Ok(None);
         }
         self.pin()?;
-        Ok(Some(MultiMatcher::new(
-            &ctx.exclusions,
-            &self.matcher_roots,
-            &ctx.cwd,
-        )))
+        Ok(self.unpinned_matcher())
+    }
+
+    pub(super) fn unpinned_matcher(&self) -> Option<MultiMatcher<'_>> {
+        let ctx = &self.context;
+        if ctx.exclusions.is_empty() {
+            return None;
+        }
+        let mut cached = self.match_cache.borrow_mut();
+        if let Some(cache) = cached
+            .as_ref()
+            .filter(|cache| cache.matches_scope(&ctx.exclusions, &self.matcher_roots, &ctx.cwd))
+        {
+            return Some(MultiMatcher::with_cache(
+                &ctx.exclusions,
+                &self.matcher_roots,
+                &ctx.cwd,
+                cache,
+            ));
+        }
+        let matcher = MultiMatcher::cached(&ctx.exclusions, &self.matcher_roots, &ctx.cwd);
+        *cached = matcher.cache();
+        Some(matcher)
     }
 
     fn matching_ancestor(
@@ -1685,12 +1705,16 @@ impl IndexSession {
     }
 
     /// The stored session of a source that a refresh would keep under this list as it is.
-    pub(super) fn keepable(&self, raw: &RawSession) -> Result<Option<Session>> {
+    pub(super) fn keepable(
+        &self,
+        raw: &RawSession,
+        matcher: Option<&MultiMatcher<'_>>,
+    ) -> Result<Option<Session>> {
         if !self.checks_ancestry(raw.key.agent) || !self.readable(raw.key.agent) {
             return Ok(None);
         }
         self.keepable.borrow_mut().insert(raw.source.clone());
-        self.session(&raw.key)
+        Ok(self.session_with(&raw.key, matcher)?.map(|(s, _)| s))
     }
 
     /// Covers rows another process added without this session's exclusions.
@@ -1755,8 +1779,18 @@ impl IndexSession {
         bounds: Option<&RangeInclusive<u64>>,
         emit: &mut dyn FnMut(Entry) -> Result<()>,
     ) -> Result<()> {
+        self.visit_entries_with(key, bounds, None, emit)
+    }
+
+    pub(super) fn visit_entries_with(
+        &self,
+        key: &SessionKey,
+        bounds: Option<&RangeInclusive<u64>>,
+        matcher: Option<&MultiMatcher<'_>>,
+        emit: &mut dyn FnMut(Entry) -> Result<()>,
+    ) -> Result<()> {
         self.ready(key.agent)?;
-        if self.unreadable(key, None)? {
+        if self.unreadable(key, matcher)? {
             return Ok(());
         }
         let (predicate, sqlite_bounds) = if let Some(bounds) = bounds {

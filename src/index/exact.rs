@@ -76,20 +76,28 @@ impl IndexSession {
         bounds: Option<&RangeInclusive<u64>>,
         emit: &mut dyn FnMut(Entry) -> Result<()>,
     ) -> Result<Envelope<Session>> {
-        let cached = store::cache(&self.connection, self, key.agent)?;
-        let lookup = cached.lookup();
         self.mark_stale(key.agent);
-        let (indexed_session, same_policy) = match self.session_with_policy(key)? {
+        let matcher = self.unpinned_matcher();
+        let cached = store::cache_with(&self.connection, self, key.agent, matcher.as_ref())?;
+        let lookup = cached.lookup();
+        let (indexed_session, same_policy) = match self.session_with(key, matcher.as_ref())? {
             Some((session, same)) => (Some(session), same),
             None => (None, false),
         };
         let indexed_session = indexed_session.filter(|session| {
             !self.clearing || super::scrub::is_visible(&self.context.cwd, &session.source)
         });
-        let mut found = self.discover(reader, key, Some(&lookup), indexed_session);
+        let mut found = self.discover(
+            reader,
+            key,
+            matcher.as_ref(),
+            Some(&lookup),
+            indexed_session,
+        );
         let initial_complete = found.complete;
         let mut retries_used = 0;
         while found.enumeration_failed && retries_used < RETRY_DELAYS.len() {
+            self.clear_match_cache();
             thread::sleep(RETRY_DELAYS[retries_used]);
             retries_used += 1;
             let retry = self.discover_target(reader, key, found.indexed.clone());
@@ -100,11 +108,27 @@ impl IndexSession {
         }
         let ExactSource {
             raw,
-            indexed,
+            mut indexed,
             mut diagnostics,
             complete,
+            excluded,
             ..
         } = found;
+        let fresh_matcher = (retries_used > 0)
+            .then(|| self.unpinned_matcher())
+            .flatten();
+        let active_matcher = if retries_used > 0 {
+            if excluded {
+                indexed = None;
+            } else if indexed.is_some() {
+                indexed = self
+                    .session_with(key, fresh_matcher.as_ref())?
+                    .map(|(session, _)| session);
+            }
+            fresh_matcher.as_ref()
+        } else {
+            matcher.as_ref()
+        };
         let allow_cross_policy = initial_complete && complete && retries_used == 0;
         if let Some(session) = indexed.as_ref()
             && raw.as_ref().map_or_else(
@@ -113,7 +137,7 @@ impl IndexSession {
             )
         {
             refresh::extend_diagnostics(&mut diagnostics, cached.diagnostics_of(&session.source));
-            self.visit_entries_in(key, bounds, emit)?;
+            self.visit_entries_with(key, bounds, active_matcher, emit)?;
             return self.exact(indexed, diagnostics);
         }
         let Some(raw) = raw else {
@@ -177,6 +201,7 @@ impl IndexSession {
         };
         if staged.is_none() && !(stored.is_some() && unchecked) {
             for &delay in retries {
+                self.clear_match_cache();
                 thread::sleep(delay);
                 let found = self.discover_target(reader, &raw.key, None);
                 stored = stored.filter(|_| refresh::keeps_stored(&found_first, found.raw.as_ref()));
@@ -259,10 +284,18 @@ impl IndexSession {
         &self,
         reader: &dyn Source,
         key: &SessionKey,
+        matcher: Option<&crate::exclude::MultiMatcher<'_>>,
         lookup: Option<&dyn DiscoveryLookup>,
         indexed: Option<Session>,
     ) -> ExactSource {
-        let found = super::inventory(reader, &self.context, &self.matcher_roots, lookup, None);
+        let found = super::inventory(
+            reader,
+            &self.context,
+            &self.matcher_roots,
+            matcher,
+            lookup,
+            None,
+        );
         if let Ok(discovery) = &found {
             self.note_discovery(key.agent, discovery);
         }
@@ -279,7 +312,14 @@ impl IndexSession {
         key: &SessionKey,
         indexed: Option<Session>,
     ) -> ExactSource {
-        let found = super::inventory(reader, &self.context, &self.matcher_roots, None, Some(key));
+        let found = super::inventory(
+            reader,
+            &self.context,
+            &self.matcher_roots,
+            None,
+            None,
+            Some(key),
+        );
         if let Ok(discovery) = &found {
             self.note_target_discovery(discovery);
         }
@@ -619,7 +659,7 @@ pub(super) mod tests {
             link_parent: None,
             targets: Mutex::new(Vec::new()),
         };
-        let first = index.discover(&hook, &key, None, None);
+        let first = index.discover(&hook, &key, None, None, None);
         let raw = first.raw.unwrap();
         let mut initial_diags = first.diagnostics;
         initial_diags.push(refresh::diagnostic(
@@ -671,7 +711,7 @@ pub(super) mod tests {
             link_parent: Some("top"),
             targets: Mutex::new(Vec::new()),
         };
-        let first = index.discover(&hook, &key, None, None);
+        let first = index.discover(&hook, &key, None, None, None);
         let raw = first.raw.unwrap();
         let error = index
             .visit_live_exact(

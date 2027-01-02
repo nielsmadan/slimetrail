@@ -70,7 +70,7 @@ fn read(
 ) -> Result<Envelope<TailResult>> {
     let lookup = || {
         select(
-            super::inventory(reader, ctx, matcher_roots, None, Some(key)),
+            super::inventory(reader, ctx, matcher_roots, None, None, Some(key)),
             key,
             None,
         )
