@@ -6,6 +6,7 @@ use super::{
 use crate::{
     Agent, Context, Diagnostic, Error, Exclusions, ForgetCheck, ForgetCheckReason, ForgetOptions,
     ForgetStats, Observer, RefreshEvent, RefreshMode, RefreshOptions, Result, Roots, SessionKey,
+    exclude::MatchCache,
     exclude::MultiMatcher,
     roots::{AgentRoots, ResolvedStores},
     sources::ConversationLinks,
@@ -18,6 +19,7 @@ use std::{
     io::{ErrorKind, Write},
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -532,12 +534,15 @@ impl<'a> Drops<'a> {
     }
 }
 
+pub(super) type StandingCaches = Option<(i64, Vec<Arc<MatchCache>>)>;
+
 #[derive(Default)]
 pub(super) struct Ensured {
     /// The entries that matched something in the index.
     pub(super) matching: Exclusions,
     /// Another process clears what only drops left behind.
     pub(super) in_background: bool,
+    pub(super) caches: StandingCaches,
 }
 
 pub(super) fn ensure(
@@ -565,6 +570,7 @@ pub(super) fn ensure(
         }
         .run()?;
         ensured.matching = ensured.matching.union(found.matching);
+        ensured.caches = found.caches;
         let (true, Drops::HandOver(observer)) = (found.left_drops, drops) else {
             return Ok(ensured);
         };
@@ -729,35 +735,52 @@ pub(super) enum Standing {
 }
 
 pub(super) fn standing(exclusions: &Exclusions, directory: &Path) -> Result<Standing> {
+    standing_cached(exclusions, directory).map(|(state, _)| state)
+}
+
+fn standing_cached(
+    exclusions: &Exclusions,
+    directory: &Path,
+) -> Result<(Standing, StandingCaches)> {
     schema::preflight(directory)?;
     if !schema::others(directory)?.is_empty()
         || schema::outdated(&directory.join(schema::DATABASE))?
     {
-        return Ok(Standing::Unclear);
+        return Ok((Standing::Unclear, None));
     }
     let Some(connection) = schema::existing(directory)? else {
         let clear = !schema::leftover(directory)? && recorded(directory, 0)?.covers(exclusions);
-        return Ok(if clear {
-            Standing::Clear
-        } else {
-            Standing::Unclear
-        });
+        return Ok((
+            if clear {
+                Standing::Clear
+            } else {
+                Standing::Unclear
+            },
+            None,
+        ));
     };
     connection.execute_batch("BEGIN")?;
-    let Proof { known, dropped, .. } = proof(&connection, directory)?;
+    let Proof {
+        seq,
+        known,
+        dropped,
+    } = proof(&connection, directory)?;
     let standing = if known.covers(exclusions) {
         Standing::Clear
     } else if known.union(dropped).covers(exclusions) && schema::is_secure_written(&connection)? {
         Standing::OnlyDrops
     } else {
-        return Ok(Standing::Unclear);
+        return Ok((Standing::Unclear, None));
     };
     let guards = guards(&connection, exclusions)?;
-    Ok(if listed(&connection, exclusions, &guards)?.is_empty() {
-        standing
-    } else {
-        Standing::Unclear
-    })
+    let empty = listed(&connection, exclusions, &guards)?.is_empty();
+    let caches = (empty && standing == Standing::Clear).then(|| {
+        (
+            seq,
+            guards.values().filter_map(MultiMatcher::cache).collect(),
+        )
+    });
+    Ok((if empty { standing } else { Standing::Unclear }, caches))
 }
 
 /// Like [`standing`], but cheap while no drops are pending.
@@ -811,6 +834,7 @@ struct Found {
     matching: Exclusions,
     indexes_removed: u64,
     left_drops: bool,
+    caches: StandingCaches,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -891,8 +915,12 @@ impl<'a> Clearing<'a> {
     fn clear(&mut self) -> Result<()> {
         loop {
             if self.purpose != Purpose::Forget {
-                match standing(&self.ctx.exclusions, self.directory)? {
-                    Standing::Clear => return Ok(()),
+                let (state, caches) = standing_cached(&self.ctx.exclusions, self.directory)?;
+                match state {
+                    Standing::Clear => {
+                        self.found.caches = caches;
+                        return Ok(());
+                    }
                     Standing::OnlyDrops if self.leaves_drops => {
                         self.found.left_drops = true;
                         return Ok(());
@@ -1424,7 +1452,7 @@ fn guards<'a>(
 /// The matcher that clearing uses for a namespace, from the roots stored with it.
 pub(super) fn guard_for<'a>(roots: &str, exclusions: &'a Exclusions) -> Result<MultiMatcher<'a>> {
     let roots: StoredMetaRoots = serde_json::from_str(roots)?;
-    Ok(MultiMatcher::new(
+    Ok(MultiMatcher::cached(
         exclusions,
         &roots.to_matcher_roots(),
         Path::new("/"),

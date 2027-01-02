@@ -177,6 +177,48 @@ The load of the machine varied between the runs, so the numbers of sessions comp
 times. The turns include [clearing](#clearing-excluded-sessions) the sessions that the other list had
 left visible.
 
+## Matching with an exclusion list
+
+A warm search over unchanged sessions with an exclusion list checks rows against the list during
+`scrub::standing`, `visit_sessions`, `store::cache_with` and post-discovery filtering in
+`inventory`. Sharing one `MultiMatcher` and `MatchCache` across those passes cuts
+`MultiMatcher` constructions from 19 to 2 on a default single-store index (when no unmatched path
+entries remain) and reuses the `scrub`
+pass's `(SessionKey, dependencies)` results when the stored roots match literally (3,585 of 4,780
+calls hit the cache on 1,195 visible sessions).
+
+Interleaved median times for warm `search --scope all --max-snippets 0 --max-results 5` over
+synthetic canonical-path stores with unchanged indexes (2027-01-02; load average ~4; 5 runs at
+1,200 sessions, 3 runs at 5,000 sessions before moving scope checks to matcher construction):
+
+| Agent | Sessions | List | Before | After |
+|---|---:|---|---:|---:|
+| Antigravity | 1,200 | none | 78.8 ms | 76.4 ms |
+| Antigravity | 1,200 | 5 IDs | 502.4 ms | 269.9 ms |
+| Antigravity | 1,200 | 50 IDs | 520.2 ms | 291.7 ms |
+| Antigravity | 1,200 | 5 paths | 1,329.7 ms | 527.0 ms |
+| Antigravity | 1,200 | 50 paths | 1,322.6 ms | 516.2 ms |
+| Antigravity | 5,000 | none | 292.7 ms | 291.3 ms |
+| Antigravity | 5,000 | 5 IDs | 2,003.4 ms | 1,106.9 ms |
+| Antigravity | 5,000 | 50 IDs | 2,127.4 ms | 1,221.5 ms |
+| Antigravity | 5,000 | 5 paths | 6,614.3 ms | 2,550.6 ms |
+| Antigravity | 5,000 | 50 paths | 5,631.4 ms | 2,227.3 ms |
+| Claude | 1,200 | none | 21.2 ms | 21.8 ms |
+| Claude | 1,200 | 5 IDs | 51.4 ms | 36.3 ms |
+| Claude | 1,200 | 50 IDs | 52.6 ms | 36.2 ms |
+| Claude | 1,200 | 5 paths | 46.4 ms | 36.2 ms |
+| Claude | 1,200 | 50 paths | 50.2 ms | 39.7 ms |
+| Claude | 5,000 | none | 63.3 ms | 63.6 ms |
+| Claude | 5,000 | 5 IDs | 147.4 ms | 107.5 ms |
+| Claude | 5,000 | 50 IDs | 172.7 ms | 125.6 ms |
+| Claude | 5,000 | 5 paths | 161.9 ms | 126.9 ms |
+| Claude | 5,000 | 50 paths | 158.8 ms | 139.8 ms |
+
+What remains on Antigravity is the single `scrub::standing` matching pass (about 76 ms for 5 IDs
+and 273 ms for 5 paths at 1,200 sessions, dominated by `lstat` and companion checks inside
+Slugline's `ExclusionMatcher`) and Slugline's discovery pass (about 166 ms for 5 IDs and 206 ms
+for 5 paths, compared with ~83 ms without a list).
+
 ## Build estimates
 
 Before a synchronous query refreshes, it estimates each selected agent's pending work, and a size

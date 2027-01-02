@@ -184,7 +184,7 @@ Callback failures such as index write errors propagate directly.
 
 A new Slugline version can read more of an Antigravity session that an earlier one read in part,
 although none of its files changed. `sources.state` therefore holds the number of the reader,
-`ANTIGRAVITY_READER_VERSION`, for each Antigravity row that stays partial. `store::cache` withholds a partial
+`ANTIGRAVITY_READER_VERSION`, for each Antigravity row that stays partial. `store::cache_with` withholds a partial
 row without that number, or with a lower one, from reuse, so the session is read once more. If it
 stays partial, it gets the number and is reused from then on. Complete rows and rows of other agents
 carry no number and are not affected.
@@ -205,10 +205,25 @@ more.
 `Context::exclusions` holds the [exclusion list](user/excluding.md) parsed by Slugline. Readers
 check paths and companion files before opening them and filter listed session payloads in shared
 databases. `IndexSession` also applies `MultiMatcher` (combining Slugline's `ExclusionMatcher`
-across all resolved store roots) to discovered keys and dependencies. `Inventory.matches` reports
-omissions separately from coverage diagnostics. `src/exclude.rs` tracks which stores the run
-examined and which list entries matched. The API adds the informational `sessions_excluded` note
-after computing completeness.
+across all resolved store roots) to discovered keys and dependencies. Within one operation,
+`IndexSession` shares a single `MultiMatcher` across `visit_sessions_with`, `store::cache_with`,
+`keepable`, and `inventory` (and similarly across all agents during `refresh::plan`, plus across
+`timeline` event and session reads), backed by an in-memory `MatchCache` bound once per matcher
+construction to the full `Exclusions` (including recorded file identities), the
+`safe_matcher_root`-adjusted store roots, and the working directory (falling back to checking
+`dependencies` are all absolute when the roots are absolute and `cwd` differs). Each lookup checks
+the exact `(SessionKey, dependencies)` tuple. On the `Standing::Clear` fast path, `scrub::ensure`
+passes its `MatchCache` instances with their `refresh_seq` to `IndexSession`, which retains the
+one cache whose stored roots match `matcher_roots` literally (and whose `refresh_seq` has not
+advanced); non-canonical paths and per-agent `[stores]` namespaces miss that handoff and build a
+fresh cache for the operation. `IndexSession` clears `match_cache` on `unpin()`, when releasing its
+lease or reopening during lock waits, after `estimate()`, when `refresh_from` finishes, and before
+replanning `Inventory::Released` agents; `rediscover` and `exact` retries clear the cache and
+re-check uncached, and `Matches::describe` skips building a matcher when `self.entries` is empty or
+no unmatched path survives skipped-store filtering. `Inventory.matches` reports omissions separately
+from coverage diagnostics. `src/exclude.rs` tracks which stores the run examined and which list
+entries matched. The API adds the informational `sessions_excluded` note after computing
+completeness.
 
 Each `sources.policy` value is the SHA-256 digest of the serialized effective list, including path
 aliases. The `policies(policy, exclusions)` table stores the serialized `Exclusions` preimage for
@@ -325,7 +340,7 @@ exclusions publish sequence 0. A query with a list runs its own refresh. See
 
 ### Reuse under another list
 
-`store::cache` also admits rows whose `sources.policy` names another list, longer or shorter, if
+`store::cache_with` also admits rows whose `sources.policy` names another list, longer or shorter, if
 that list is empty or its preimage in `policies` matches the hash. Most effects of a list on stored
 content show in what reuse compares anyway:
 

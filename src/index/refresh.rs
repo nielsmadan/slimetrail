@@ -530,10 +530,11 @@ pub(super) fn plan(
     readers: Vec<Box<dyn Source>>,
     mode: RefreshMode,
 ) -> Result<Vec<Planned>> {
+    let matcher = index.unpinned_matcher();
     readers
         .into_iter()
         .filter(|s| agents.is_empty() || agents.contains(&s.agent()))
-        .map(|source| plan_agent(index, connection, source, mode))
+        .map(|source| plan_agent(index, connection, source, mode, matcher.as_ref()))
         .collect()
 }
 
@@ -583,23 +584,25 @@ fn plan_agent(
     connection: &Connection,
     source: Box<dyn Source>,
     mode: RefreshMode,
+    matcher: Option<&MultiMatcher<'_>>,
 ) -> Result<Planned> {
     let agent = source.agent();
-    let mut cached = store::cache(connection, index, agent)?;
+    let mut cached = store::cache_with(connection, index, agent, matcher)?;
     cached.discovery.verify = mode == RefreshMode::Full;
     let recheck = store::rechecked(connection, index, agent)?;
     let lookup = cached.collecting_lookup();
-    let mut matched = crate::Exclusions::default();
+    let mut hits = crate::Exclusions::default();
     let inventory = super::inventory(
         source.as_ref(),
         &index.context,
         &index.matcher_roots,
+        matcher,
         Some(&lookup),
         None,
     )
     .map_or(Inventory::Unavailable, |inventory| {
         index.note_discovery(agent, &inventory);
-        matched = inventory.matches.entries;
+        hits = inventory.matches.entries;
         let discovery = inventory.discovery;
         let steps = steps(source.as_ref(), &discovery, &cached, &recheck, mode);
         Inventory::Ready(Box::new(discovery), steps)
@@ -631,7 +634,7 @@ fn plan_agent(
         source,
         inventory,
         links,
-        matched,
+        matched: hits,
         reused_matched,
         estimate,
     })
@@ -789,7 +792,15 @@ pub(super) fn write(
         let agent = planned.source.agent();
         index.mark_refreshing(agent);
         let planned = if matches!(planned.inventory, Inventory::Released) {
-            let replanned = plan_agent(index, &writer.connection, planned.source, options.mode)?;
+            index.clear_match_cache();
+            let matcher = index.unpinned_matcher();
+            let replanned = plan_agent(
+                index,
+                &writer.connection,
+                planned.source,
+                options.mode,
+                matcher.as_ref(),
+            )?;
             tracker.replan(&planned.estimate, &replanned.estimate);
             replanned
         } else {
@@ -1046,8 +1057,15 @@ fn rediscover_with(
         }
         candidates.retain(|key, _| key.agent != source.agent());
     }
-    let Ok(inventory) = super::inventory(source, &index.context, &index.matcher_roots, None, None)
-    else {
+    index.clear_match_cache();
+    let Ok(inventory) = super::inventory(
+        source,
+        &index.context,
+        &index.matcher_roots,
+        None,
+        None,
+        None,
+    ) else {
         return (None, false);
     };
     index.note_discovery(source.agent(), &inventory);

@@ -74,7 +74,7 @@ pub(crate) fn run(
         Some(live) => live
             .into_iter()
             .try_for_each(|(session, changed)| add(session, changed))?,
-        None => index.visit_sessions(&mut |session| add(session, None))?,
+        None => index.visit_sessions_with(matcher.as_ref(), &mut |session| add(session, None))?,
     }
     sessions.sort_by(|a, b| {
         a.spans[0]
