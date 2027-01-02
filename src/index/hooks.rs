@@ -33,6 +33,12 @@ pub(super) fn reached(stage: &str) {
     let Ok(wanted) = std::env::var("SLIMETRAIL_TEST_KILL_AT") else {
         return;
     };
+    if let Ok(ppid) = std::env::var("SLIMETRAIL_TEST_KILL_PPID") {
+        let actual = rustix::process::getppid().map_or(0, |pid| pid.as_raw_nonzero().get());
+        if ppid.parse::<i32>().ok() != Some(actual) {
+            return;
+        }
+    }
     let (name, count) = wanted.split_once(':').unwrap_or((&wanted, "1"));
     if name == stage && SEEN.fetch_add(1, Ordering::Relaxed) + 1 == count.parse().unwrap_or(1) {
         let _ =

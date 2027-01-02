@@ -972,11 +972,11 @@ mod unfinished {
     fn the_worker_finishes_what_a_killed_query_began_on_a_large_index() {
         let (fixture, _) = filled();
         let list = fixture.list("list.json", &["claude:held-0001"], &[]);
-        // The worker inherits the kill and has fewer parts left than that.
         let status = fixture
             .command(&["sessions", "--exclude-file", &list])
             .env("SLIMETRAIL_TEST_LARGE_INDEX", "0")
-            .env("SLIMETRAIL_TEST_KILL_AT", "merging:20")
+            .env("SLIMETRAIL_TEST_KILL_AT", "merging:1")
+            .env("SLIMETRAIL_TEST_KILL_PPID", std::process::id().to_string())
             .env(SMALL_PARTS.0, SMALL_PARTS.1)
             .output()
             .unwrap()

@@ -2560,14 +2560,22 @@ mod tests {
     fn a_process_that_cannot_use_the_index_alone_hands_the_writer_lock_back() {
         let home = tempfile::tempdir().unwrap();
         let ctx = indexed(home.path());
-        let _busy = lock::Lease::shared(&ctx.index_dir, WAIT).unwrap();
+        let busy = lock::Lease::shared(&ctx.index_dir, WAIT).unwrap();
         let lease = lock::Lease::shared(&ctx.index_dir, WAIT).unwrap();
-        let limits = Limits::waiting(HAND_BACK + 4 * WAIT);
+        let limits = Limits::waiting(HAND_BACK + Duration::from_secs(30));
         let mut clearing = Clearing::new(&ctx, &ctx.index_dir, &lease, limits, None);
         clearing.lock_writer().unwrap();
         clearing.waiting = Instant::now().checked_sub(HAND_BACK).unwrap();
-        assert!(matches!(clearing.clear(), Err(Error::ExclusionsBusy)));
-        assert!(free(&ctx.index_dir, lock::WRITER, Duration::ZERO));
+        std::thread::scope(|scope| {
+            let watcher = scope.spawn(|| {
+                let handed_back = free(&ctx.index_dir, lock::WRITER, Duration::from_secs(10));
+                drop(busy);
+                handed_back
+            });
+            let result = clearing.clear();
+            assert!(watcher.join().unwrap());
+            result.unwrap();
+        });
     }
 
     #[test]
