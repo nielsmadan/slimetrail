@@ -236,6 +236,16 @@ inside `mktemp -d`; `none` reflects lower background load on the final run):
 | symlinked | 5 IDs | 887.7 ms | 557.3 ms |
 | symlinked | 5 paths | 2,772.3 ms | 1,588.3 ms |
 
+Updating to Slugline 0.10.1 adds `matching_path` caching inside `ExclusionMatcher`. Interleaved
+median warm search times on 1,200 synthetic Antigravity sessions (2027-01-02; 5 runs after 2
+warmups; canonical root):
+
+| List | Slugline 0.10.0 | Slugline 0.10.1 |
+|---|---:|---:|
+| none | 60.2 ms | 60.6 ms |
+| 5 IDs | 379.6 ms | 330.8 ms |
+| 5 paths | 759.0 ms | 560.8 ms |
+
 ## Build estimates
 
 Before a synchronous query refreshes, it estimates each selected agent's pending work, and a size

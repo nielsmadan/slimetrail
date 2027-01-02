@@ -47,7 +47,7 @@ impl SourceStatus {
 const STATE_VERSION: u32 = 2;
 
 /// Raise it when a Slugline update can read more of the Antigravity sessions stored as partial.
-const ANTIGRAVITY_READER_VERSION: u32 = 1;
+const ANTIGRAVITY_READER_VERSION: u32 = 2;
 
 /// Marks an Antigravity session that stays partial, so that only a newer reader reads it again. Older
 /// builds replace the mark whenever they write the row.
