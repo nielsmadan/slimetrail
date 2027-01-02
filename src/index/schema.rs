@@ -68,6 +68,16 @@ const POLICIES: &str =
 
 const PENDING_DROPS: &str = "CREATE TABLE IF NOT EXISTS pending_drops(id INTEGER PRIMARY KEY CHECK(id=1), refresh_seq INTEGER NOT NULL, record TEXT NOT NULL, exclusions TEXT NOT NULL);";
 
+const POLICY_MATCHES: &str = "
+CREATE TABLE IF NOT EXISTS policy_matches(namespace TEXT NOT NULL, policy TEXT NOT NULL, matched TEXT NOT NULL, PRIMARY KEY(namespace,policy)) WITHOUT ROWID;
+CREATE TRIGGER IF NOT EXISTS policy_matches_added AFTER INSERT ON sources WHEN new.agent='antigravity'
+ BEGIN DELETE FROM policy_matches WHERE namespace=new.namespace AND policy=new.policy; END;
+CREATE TRIGGER IF NOT EXISTS policy_matches_changed AFTER UPDATE ON sources WHEN new.agent='antigravity'
+ BEGIN DELETE FROM policy_matches WHERE namespace=new.namespace AND policy=new.policy; END;
+CREATE TRIGGER IF NOT EXISTS policy_matches_policy AFTER DELETE ON policies
+ BEGIN DELETE FROM policy_matches WHERE policy=old.policy; END;
+";
+
 // Links read before the indexed text say nothing about it. The triggers also serve builds that do not
 // know the table.
 const CONVERSATION_LINKS: &str = "
@@ -101,6 +111,7 @@ fn create(connection: &Connection) -> Result<()> {
     ensure_policies(connection)?;
     ensure_pending_drops(connection)?;
     ensure_conversation_links(connection)?;
+    ensure_policy_matches(connection)?;
     mark_secure_written(connection, 0)?;
     connection.execute_batch(SECURE_WRITES_GUARD)?;
     connection.execute_batch(DOCUMENTS_DELETE)?;
@@ -193,6 +204,7 @@ pub(super) fn open(
             ensure_policies(&transaction)?;
             ensure_pending_drops(&transaction)?;
             ensure_conversation_links(&transaction)?;
+            ensure_policy_matches(&transaction)?;
         }
         _ => {
             return Err(version_mismatch());
@@ -301,6 +313,11 @@ pub(super) fn remove_pending_drops(connection: &Connection) -> Result<()> {
 
 pub(super) fn ensure_conversation_links(connection: &Connection) -> Result<()> {
     connection.execute_batch(CONVERSATION_LINKS)?;
+    Ok(())
+}
+
+pub(super) fn ensure_policy_matches(connection: &Connection) -> Result<()> {
+    connection.execute_batch(POLICY_MATCHES)?;
     Ok(())
 }
 

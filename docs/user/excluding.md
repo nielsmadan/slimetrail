@@ -130,9 +130,10 @@ indexed session, descendant, dependency or stored parent link matches it. Check 
 as its path. If an earlier run was stopped or failed after it had removed a session, that session's
 entry appears there too. Use `forget --check` to see whether the index is clear.
 
-**If the index was filled without a list,** `forget` can miss Antigravity descendants of a listed
-conversation. Run `slimetrail index` with the list as well; [`forget --check`](#check-whether-the-index-holds-listed-sessions)
-says whether that is still needed.
+**If the index was filled without a list, or under a list with entries the current list lacks,**
+`forget` can miss Antigravity descendants of a listed conversation. Run `slimetrail index` with the
+list as well; [`forget --check`](#check-whether-the-index-holds-listed-sessions) says whether that
+is still needed.
 
 It rewrites the index file, so the text cannot be recovered from deleted search postings, free pages
 or the write-ahead log. It also deletes index files of other slimetrail versions and leftover
@@ -231,15 +232,18 @@ counts only, with no session IDs or paths:
 |---|---|
 | `status` | `"clear"`, `"holds"`, or `"not_checked"`. |
 | `sessions` | `0` when `"clear"`, the count of matching sessions (`>= 1`) when `"holds"`, counted like `removed`, and `null` when `"not_checked"` (distinct from `0`). |
-| `reason` | Present only when `status` is `"not_checked"`: `"not_cleared"` (no matching rows, but `exclusions.json` does not record that the current list was cleared, so deleted text may remain in search postings or free pages, or an Antigravity session was indexed before its ID or an ancestor's could be checked, see below), `"other_index_versions"` (index files from another slimetrail version or layout are present), `"index_busy"` (another process holds the index lock past the 5 s wait, an uncheckpointed WAL or journal exists, leftover sidecars exist without the database file, or staged snapshots are present), or `"index_unavailable"` (the index directory or files cannot be accessed, verified, or locked). |
+| `reason` | Present only when `status` is `"not_checked"`: `"not_cleared"` (no matching rows, but `exclusions.json` does not record that the current list was cleared, so deleted text may remain in search postings or free pages, or an Antigravity session was indexed before its ID or an ancestor's could be checked, or under a list with entries the current list lacks, see below), `"other_index_versions"` (index files from another slimetrail version or layout are present), `"index_busy"` (another process holds the index lock past the 5 s wait, an uncheckpointed WAL or journal exists, leftover sidecars exist without the database file, or staged snapshots are present), or `"index_unavailable"` (the index directory or files cannot be accessed, verified, or locked). |
 
-**Antigravity sessions indexed without a list.** A run without a list does not read the parent links
-in the conversation databases. If a listed conversation is an ancestor only according to such a link,
-`forget` cannot know it and leaves the descendant's text in the index. A search with the list never
-returns that text. While the index holds such a session, `forget --check` reports `"not_cleared"`,
-also right after `forget`. One `slimetrail index` with the list settles it: it reads the links and
-removes the text. It also removes sessions that it cannot check, for example because their database
-is unreadable, and reads them again once it can. If the index also holds sessions from other store
+**Antigravity sessions indexed without a list or under a different list.** A run without a list does
+not read the parent links in the conversation databases. Likewise, a run under another list can
+hide an intermediate conversation (by path, companion or summary path, or a filename ID match) and
+omit a descendant's parent link from the index. In either case, `forget` does not open agent
+databases or summaries, so it cannot discover the hidden link and leaves the descendant's text in
+the index. A search with the list never returns that text. While the index holds such a session,
+`forget --check` reports `"not_cleared"`, also right after `forget`. One `slimetrail index` with the
+list settles it: it reads the links and removes the text, including when other sessions are partly
+readable. It also removes sessions that it cannot check, for example because their database is
+unreadable, and reads them again once it can. If the index also holds sessions from other store
 folders, run it once with each configuration that uses the index. If the Antigravity folder as a
 whole cannot be read, the answer stays `"not_cleared"` until it can, or until you delete the index
 directory.
@@ -257,9 +261,10 @@ for all three statuses and `2` for invalid arguments (such as a missing or malfo
   dropped in memory and never written to output or the index. To avoid opening a Codex store's
   `session_index.jsonl` at all, list the file path or set `title_index = false` on that store in
   [`[stores]`](index.md#additional-session-folders).
-- Antigravity discovery can see a parent or root recorded only in the native database. `forget` and
-  reads from an existing index know it only after a run with a list. Until then, run
-  `slimetrail index` with the list or list the descendant's ref too.
+- Antigravity discovery can see a parent or root recorded only in the native database, or hidden by
+  an earlier list with entries the current list lacks. `forget` and reads from an existing index
+  know it only after a run with the current list. Until then, run `slimetrail index` with the list
+  or list the descendant's ref too.
 - With Antigravity refs on the list, a partial or failed inventory omits unseen Antigravity
   sessions, and a refresh, also one that a search starts, removes those that a partial one left out
   from the index. When a build is deferred, only observed sessions indexed under the same list can
@@ -277,11 +282,12 @@ for all three statuses and `2` for invalid arguments (such as a missing or malfo
   you move files into a quarantine folder.
 - A result that is incomplete because another process is refreshing the index may lack the
   `sessions_excluded` note. The sessions are left out all the same.
-- The index stores serialized prior exclusion lists in an internal `policies` table only while
-  indexed rows still reference them; entries are pruned once those rows are refreshed or forgotten.
+- The index stores serialized prior exclusion lists in an internal `policies` table (and the
+  matched subset for complete Antigravity inventories in `policy_matches`) only while indexed rows
+  still reference them; entries are pruned once those rows are refreshed or forgotten.
   While a deleted session is being cleared, an internal `pending_drops` table holds the entries that are
   not cleared again yet.
 - slimetrail 0.4.0 and older ignore the list.
-- slimetrail 0.7.0 and older can leave deleted search postings of an Antigravity descendant whose
+- slimetrail 0.8.0 and older can leave deleted search postings of an Antigravity descendant whose
   database became unreadable, and `forget --check` cannot see them. Run `slimetrail forget` with the
   list once after you update.

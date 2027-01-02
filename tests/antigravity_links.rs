@@ -1362,3 +1362,637 @@ fn a_search_during_a_pending_rebuild_does_not_ask_for_a_refresh() {
 
     assert!(!searched(&listing).asks_for_refresh);
 }
+
+#[derive(Debug, Clone, Copy)]
+enum LineageKind {
+    Native,
+    Summary,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum MaskKind {
+    Database,
+    Wal,
+    Annotation,
+    Brain,
+    ForeignId,
+    SubstringId,
+}
+
+fn check_masked_descendant(kind: LineageKind, mask: MaskKind) {
+    let list_of = |ctx: &Context, ids: &[&str], paths: &[&Path]| {
+        let keys = ids
+            .iter()
+            .map(|id| id.parse::<SessionKey>().unwrap())
+            .collect();
+        let paths = paths.iter().map(|path| (*path).to_owned());
+        ctx.clone()
+            .with_exclusions(Exclusions::new(keys, paths).unwrap())
+    };
+    let mid_id = "mid-sub-0002";
+    let (mid_conv, leaf_conv) = match kind {
+        LineageKind::Native => (
+            Conversation {
+                native: Some(parent("top-0003")),
+                ..conversation(mid_id)
+            },
+            Conversation {
+                text: MARKER,
+                native: Some(parent(mid_id)),
+                ..conversation("leaf-0001")
+            },
+        ),
+        LineageKind::Summary => (
+            Conversation {
+                indexed: Some("top-0003"),
+                ..conversation(mid_id)
+            },
+            Conversation {
+                text: MARKER,
+                indexed: Some(mid_id),
+                ..conversation("leaf-0001")
+            },
+        ),
+    };
+    let store = with(&[
+        conversation("open-0009"),
+        conversation("top-0003"),
+        mid_conv,
+        leaf_conv,
+    ]);
+    let mid_db = database(&store.ctx, mid_id);
+    let wal = PathBuf::from(format!("{}-wal", mid_db.display()));
+    let annotation = store
+        .ctx
+        .roots
+        .antigravity_data
+        .join(format!("annotations/{mid_id}.pbtxt"));
+    let brain = store
+        .ctx
+        .roots
+        .antigravity_data
+        .join(format!("brain/{mid_id}"));
+    let l1 = match mask {
+        MaskKind::Database => list_of(&store.ctx, &["antigravity:top-0003"], &[&mid_db]),
+        MaskKind::Wal => list_of(&store.ctx, &["antigravity:top-0003"], &[&wal]),
+        MaskKind::Annotation => list_of(&store.ctx, &["antigravity:top-0003"], &[&annotation]),
+        MaskKind::Brain => list_of(&store.ctx, &["antigravity:top-0003"], &[&brain]),
+        MaskKind::ForeignId => list_of(
+            &store.ctx,
+            &["antigravity:top-0003", "claude:mid-sub-0002"],
+            &[],
+        ),
+        MaskKind::SubstringId => list_of(
+            &store.ctx,
+            &["antigravity:top-0003", "antigravity:sub-0002"],
+            &[],
+        ),
+    };
+    let l2 = store.listing(&["top-0003"]);
+    index_all(&l1);
+    assert!(store.holds(RARE), "{kind:?}/{mask:?}");
+    assert_eq!(checked(&l1), ForgetCheck::clear(), "{kind:?}/{mask:?}");
+
+    assert_eq!(checked(&l2), NOT_CLEARED, "{kind:?}/{mask:?}");
+    assert_eq!(searched(&l2).ids, ids(&["open-0009"]), "{kind:?}/{mask:?}");
+    assert_eq!(forgotten(&l2).removed, 0, "{kind:?}/{mask:?}");
+    assert!(store.holds(RARE), "{kind:?}/{mask:?}");
+    assert_eq!(checked(&l2), NOT_CLEARED, "{kind:?}/{mask:?}");
+
+    index_all(&l2);
+    assert!(!store.holds(RARE), "{kind:?}/{mask:?}");
+    assert_eq!(store.ids("sessions"), ["open-0009"], "{kind:?}/{mask:?}");
+    assert_eq!(checked(&l2), ForgetCheck::clear(), "{kind:?}/{mask:?}");
+}
+
+#[test]
+fn a_descendant_hidden_behind_an_excluded_intermediate_is_not_reported_clear() {
+    for (kind, mask) in [
+        (LineageKind::Native, MaskKind::Database),
+        (LineageKind::Native, MaskKind::Wal),
+        (LineageKind::Native, MaskKind::Annotation),
+        (LineageKind::Native, MaskKind::Brain),
+        (LineageKind::Native, MaskKind::ForeignId),
+        (LineageKind::Native, MaskKind::SubstringId),
+        (LineageKind::Summary, MaskKind::Database),
+        (LineageKind::Summary, MaskKind::ForeignId),
+    ] {
+        check_masked_descendant(kind, mask);
+    }
+}
+
+#[test]
+fn a_masked_summary_parent_survives_an_unlisted_refresh_and_forget() {
+    let store = with(&[
+        conversation("open-0009"),
+        conversation("top-0003"),
+        Conversation {
+            indexed: Some("top-0003"),
+            ..conversation("mid-0002")
+        },
+        Conversation {
+            text: MARKER,
+            indexed: Some("mid-0002"),
+            ..conversation("leaf-0001")
+        },
+    ]);
+    let l1 = listing(&store.ctx, &[], &[&database(&store.ctx, "mid-0002")]);
+    let l2 = store.listing(&["top-0003"]);
+    index_all(&l1);
+    assert!(store.holds(RARE));
+    // Switching to an empty list must reread leaf-0001 instead of reusing its erased parent.
+    index_all(&store.ctx);
+    assert_eq!(forgotten(&l2).removed, 3);
+    assert!(!store.holds(RARE));
+    assert_eq!(store.ids("sessions"), ["open-0009"]);
+    assert_eq!(checked(&l2), ForgetCheck::clear());
+}
+
+#[test]
+fn a_masked_native_parent_survives_an_unlisted_refresh_and_forget() {
+    let store = with(&[
+        conversation("open-0009"),
+        conversation("top-0003"),
+        Conversation {
+            native: Some(parent("top-0003")),
+            ..conversation("mid-0002")
+        },
+        Conversation {
+            text: MARKER,
+            native: Some(parent("mid-0002")),
+            ..conversation("leaf-0001")
+        },
+    ]);
+    let l1 = listing(&store.ctx, &[], &[&database(&store.ctx, "mid-0002")]);
+    let l2 = store.listing(&["top-0003"]);
+    index_all(&l1);
+    assert!(store.holds(RARE));
+    index_all(&store.ctx);
+    assert_eq!(forgotten(&l2).removed, 3);
+    assert!(!store.holds(RARE));
+    assert_eq!(store.ids("sessions"), ["open-0009"]);
+    assert_eq!(checked(&l2), ForgetCheck::clear());
+}
+
+#[test]
+fn a_longer_chain_behind_an_excluded_intermediate_is_not_reported_clear() {
+    for excluded in ["mid-1", "mid-2"] {
+        let store = with(&[
+            conversation("open-0009"),
+            conversation("free-mid"),
+            Conversation {
+                native: Some(parent("free-mid")),
+                ..conversation("free-leaf")
+            },
+            conversation("top-0003"),
+            Conversation {
+                native: Some(parent("top-0003")),
+                ..conversation("mid-1")
+            },
+            Conversation {
+                indexed: Some("mid-1"),
+                ..conversation("mid-2")
+            },
+            Conversation {
+                text: MARKER,
+                native: Some(parent("mid-2")),
+                ..conversation("leaf-0001")
+            },
+        ]);
+        let l1 = listing(
+            &store.ctx,
+            &["top-0003"],
+            &[&database(&store.ctx, excluded)],
+        );
+        let l2 = store.listing(&["top-0003"]);
+        index_all(&l1);
+        assert!(store.holds(RARE), "{excluded}");
+        assert_eq!(checked(&l2), NOT_CLEARED, "{excluded}");
+
+        index_all(&l2);
+        assert!(!store.holds(RARE), "{excluded}");
+        assert_eq!(
+            store.ids("sessions"),
+            ["free-leaf", "free-mid", "open-0009"],
+            "{excluded}"
+        );
+        let free_parent: Option<String> = store
+            .index()
+            .query_row(
+                "SELECT json_extract(metadata,'$.parent.id') FROM sessions WHERE id='free-leaf'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(free_parent.as_deref(), Some("free-mid"), "{excluded}");
+        assert_eq!(checked(&l2), ForgetCheck::clear(), "{excluded}");
+    }
+}
+
+#[test]
+fn an_unreadable_descendant_from_a_masked_list_clears_its_deleted_postings() {
+    for recover_with_l1 in [true, false] {
+        let store = with(&[
+            conversation("open-0009"),
+            conversation("top-0003"),
+            Conversation {
+                native: Some(parent("top-0003")),
+                ..conversation("mid-0002")
+            },
+            Conversation {
+                text: MARKER,
+                native: Some(parent("mid-0002")),
+                ..conversation("leaf-0001")
+            },
+        ]);
+        let l1 = listing(
+            &store.ctx,
+            &["top-0003"],
+            &[&database(&store.ctx, "mid-0002")],
+        );
+        let l2 = store.listing(&["top-0003"]);
+        index_all(&l1);
+        assert!(store.holds(RARE));
+        break_database(&store.ctx, "leaf-0001");
+
+        let recovery = if recover_with_l1 { &l1 } else { &l2 };
+        assert!(refreshed(recovery).incomplete);
+        assert!(!store.holds(RARE), "{recover_with_l1}");
+        assert_eq!(store.rows(), ["open-0009"], "{recover_with_l1}");
+        if recover_with_l1 {
+            // open-0009 is still stamped with l1 until l2 refreshes it.
+            assert_eq!(checked(&l2), NOT_CLEARED);
+            assert!(refreshed(&l2).incomplete);
+        }
+        assert_eq!(checked(&l2), ForgetCheck::clear(), "{recover_with_l1}");
+    }
+}
+
+#[test]
+fn a_partly_readable_session_does_not_block_recovery_after_shortening_the_list() {
+    let store = with(&[
+        conversation("open-0009"),
+        conversation("top-0003"),
+        Conversation {
+            native: Some(parent("top-0003")),
+            ..conversation("mid-0002")
+        },
+        Conversation {
+            text: MARKER,
+            native: Some(parent("mid-0002")),
+            ..conversation("leaf-0001")
+        },
+    ]);
+    Connection::open(database(&store.ctx, "open-0009"))
+        .unwrap()
+        .execute(
+            "INSERT INTO steps(idx,step_type,status,metadata,step_payload,step_format)
+             SELECT 1,step_type,99,metadata,step_payload,step_format FROM steps",
+            [],
+        )
+        .unwrap();
+    set_mtime(
+        &database(&store.ctx, "open-0009"),
+        SystemTime::now() + Duration::from_secs(3600),
+    );
+    let l1 = listing(
+        &store.ctx,
+        &["top-0003"],
+        &[&database(&store.ctx, "mid-0002")],
+    );
+    let l2 = store.listing(&["top-0003"]);
+    assert!(refreshed(&l1).incomplete);
+    assert!(store.holds(RARE));
+    assert_eq!(checked(&l2), NOT_CLEARED);
+
+    assert!(refreshed(&l2).incomplete);
+    assert!(!store.holds(RARE));
+    assert_eq!(store.ids("sessions"), ["open-0009"]);
+    assert!(store.ids("entries").contains(&"open-0009".to_owned()));
+    assert_eq!(checked(&l2), ForgetCheck::clear());
+}
+
+#[test]
+fn policy_matches_tracks_absent_entries_and_invalidates_on_older_source_writes() {
+    let store = with(&[conversation("open-0009"), conversation("top-0003")]);
+    let l1 = store.listing(&["top-0003", "absent-0008"]);
+    let l2 = store.listing(&["top-0003"]);
+    index_all(&l1);
+    assert_eq!(checked(&l2), ForgetCheck::clear());
+
+    // Simulate an older binary updating an Antigravity source row under the same policy.
+    store.edit("UPDATE sources SET generation=generation+1 WHERE id='open-0009'");
+    assert_eq!(checked(&l2), NOT_CLEARED);
+
+    let matches: i64 = store
+        .index()
+        .query_row("SELECT count(*) FROM policy_matches", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(matches, 0);
+
+    index_all(&l2);
+    assert_eq!(checked(&l2), ForgetCheck::clear());
+}
+
+#[test]
+fn policy_matches_is_pruned_when_no_antigravity_source_uses_it() {
+    let store = with(&[conversation("open-0009"), conversation("top-0003")]);
+    support::claude(&store.ctx, "claude-0001", "words");
+    let l1 = store.listing(&["top-0003", "absent-0008"]);
+    let l2 = store.listing(&["top-0003"]);
+    let l1_hash = || -> String {
+        store
+            .index()
+            .query_row(
+                "SELECT policy FROM sources WHERE agent='antigravity' AND id='open-0009'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    let count_for = |policy: &str| -> i64 {
+        store
+            .index()
+            .query_row(
+                "SELECT count(*) FROM policy_matches WHERE policy=?1",
+                [policy],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+
+    index_all(&l1);
+    let old_policy = l1_hash();
+    assert_eq!(count_for(&old_policy), 1);
+
+    // Refreshing only Antigravity leaves the Claude row stamped with old_policy; pruning must
+    // still drop old_policy from policy_matches.
+    refreshed(&l2);
+    assert_eq!(count_for(&old_policy), 0);
+
+    index_all(&l1);
+    let current = l1_hash();
+    assert_eq!(count_for(&current), 1);
+    forgotten(&store.listing(&["open-0009"]));
+    assert_eq!(count_for(&current), 0);
+}
+
+#[test]
+fn policy_matches_is_not_recorded_for_an_incomplete_inventory() {
+    let store = with(&[conversation("open-0009"), conversation("top-0003")]);
+    let l1 = store.listing(&["top-0003", "absent-0008"]);
+    let l2 = store.listing(&["top-0003"]);
+    index_all(&l1);
+    assert_eq!(checked(&l2), ForgetCheck::clear());
+
+    // A damaged sibling makes the inventory incomplete; policy_matches must be cleared.
+    break_database(&store.ctx, "broken-0002");
+    assert!(refreshed(&l1).incomplete);
+    let matches: i64 = store
+        .index()
+        .query_row("SELECT count(*) FROM policy_matches", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(matches, 0);
+    assert_eq!(checked(&l2), NOT_CLEARED);
+}
+
+#[test]
+fn policy_matches_distinguishes_matched_intermediate_from_absent_entry() {
+    let store = with(&[
+        conversation("open-0009"),
+        conversation("top-0003"),
+        Conversation {
+            native: Some(parent("top-0003")),
+            ..conversation("mid-0002")
+        },
+        Conversation {
+            text: MARKER,
+            native: Some(parent("mid-0002")),
+            ..conversation("leaf-0001")
+        },
+    ]);
+    let mid_db = database(&store.ctx, "mid-0002");
+    let l1 = listing(&store.ctx, &["top-0003", "absent-0008"], &[&mid_db]);
+    let l2 = store.listing(&["top-0003"]);
+    let l3 = listing(&store.ctx, &["top-0003"], &[&mid_db]);
+    index_all(&l1);
+    assert!(store.holds(RARE));
+    assert_eq!(checked(&l2), NOT_CLEARED);
+    // Dropping only the absent entry keeps the exact matched set covered.
+    assert_eq!(checked(&l3), ForgetCheck::clear());
+
+    index_all(&l2);
+    assert!(!store.holds(RARE));
+    assert_eq!(checked(&l2), ForgetCheck::clear());
+}
+
+#[test]
+fn an_unreadable_intermediate_under_the_narrower_list_clears_the_descendant_text() {
+    let store = with(&[
+        conversation("open-0009"),
+        conversation("top-0003"),
+        Conversation {
+            native: Some(parent("top-0003")),
+            ..conversation("mid-0002")
+        },
+        Conversation {
+            text: MARKER,
+            native: Some(parent("mid-0002")),
+            ..conversation("leaf-0001")
+        },
+    ]);
+    let l1 = listing(
+        &store.ctx,
+        &["top-0003"],
+        &[&database(&store.ctx, "mid-0002")],
+    );
+    let l2 = store.listing(&["top-0003"]);
+    index_all(&l1);
+    assert!(store.holds(RARE));
+    break_database(&store.ctx, "mid-0002");
+
+    assert!(refreshed(&l2).incomplete);
+    assert!(!store.holds(RARE));
+    assert_eq!(store.rows(), ["open-0009"]);
+    assert_eq!(checked(&l2), ForgetCheck::clear());
+}
+
+#[test]
+fn policy_matches_is_isolated_per_namespace() {
+    let dir = tempfile::tempdir().unwrap();
+    let [a, b] = twins(dir.path());
+    add(&b, &conversation("top-0003"));
+    add(
+        &b,
+        &Conversation {
+            native: Some(parent("top-0003")),
+            ..conversation("mid-0002")
+        },
+    );
+    add(
+        &b,
+        &Conversation {
+            text: MARKER,
+            native: Some(parent("mid-0002")),
+            ..conversation("leaf-0001")
+        },
+    );
+    let mid_b = database(&b, "mid-0002");
+    let l1_a = listing(&a, &["top-0003"], &[&mid_b]);
+    let l1_b = listing(&b, &["top-0003"], &[&mid_b]);
+    let l2_b = listing(&b, &["top-0003"], &[]);
+    index_all(&l1_a);
+    index_all(&l1_b);
+
+    let conn = Connection::open(a.index_dir.join(DATABASE)).unwrap();
+    let ns_of = |id: &str| -> String {
+        conn.query_row("SELECT namespace FROM sources WHERE id=?1", [id], |r| {
+            r.get(0)
+        })
+        .unwrap()
+    };
+    let ns_b = ns_of("leaf-0001");
+    let ns_a: String = conn
+        .query_row(
+            "SELECT DISTINCT namespace FROM sources WHERE namespace!=?1",
+            [&ns_b],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let matched_of = |ns: &str| -> Option<String> {
+        conn.query_row(
+            "SELECT matched FROM policy_matches WHERE namespace=?1",
+            [ns],
+            |r| r.get(0),
+        )
+        .optional()
+        .unwrap()
+    };
+    let matched_a: Exclusions = serde_json::from_str(&matched_of(&ns_a).unwrap()).unwrap();
+    let matched_b: Exclusions = serde_json::from_str(&matched_of(&ns_b).unwrap()).unwrap();
+    assert!(matched_a.is_empty());
+    assert!(matched_b.covers(&Exclusions::new(BTreeSet::new(), [mid_b]).unwrap()));
+    assert_eq!(checked(&l2_b), NOT_CLEARED);
+
+    conn.execute(
+        "UPDATE sources SET generation=generation+1 WHERE namespace=?1",
+        [&ns_a],
+    )
+    .unwrap();
+    assert_eq!(matched_of(&ns_a), None);
+    assert!(matched_of(&ns_b).is_some());
+}
+
+#[test]
+fn a_matched_list_does_not_clear_for_an_unreadable_session_when_only_that_id_matched() {
+    let store = with(&[conversation("open-0009"), conversation("top-0003")]);
+    let l1 = store.listing(&["top-0003", "absent-0008"]);
+    let l2 = store.listing(&["top-0003"]);
+    index_all(&l1);
+    break_database(&store.ctx, "open-0009");
+
+    assert_eq!(clearings_of(&l2), 0);
+}
+
+#[test]
+fn a_reused_parentless_row_carries_its_matched_exclusions_across_list_changes() {
+    let store = with(&[conversation("open-0009"), conversation("top-0003")]);
+    let l1 = store.listing(&["top-0003", "absent-0007"]);
+    let l1_wider = store.listing(&["top-0003", "absent-0007", "absent-0008"]);
+    let without_0007 = store.listing(&["top-0003", "absent-0008"]);
+
+    index_all(&l1);
+    store.edit("UPDATE sources SET generation=generation+1 WHERE id='open-0009'");
+    index_all(&l1_wider);
+    assert_eq!(checked(&without_0007), NOT_CLEARED);
+}
+
+#[test]
+fn a_reused_child_row_keeps_its_parent_across_a_shortened_list() {
+    let store = with(&[
+        conversation("secret-0001"),
+        conversation("kept-0002"),
+        conversation("parent-0003"),
+        Conversation {
+            native: Some(parent("parent-0003")),
+            ..conversation("child-0004")
+        },
+    ]);
+    let l1 = store.listing(&["secret-0001", "kept-0002"]);
+    let l2 = store.listing(&["kept-0002", "absent-0008"]);
+    let l3 = store.listing(&["kept-0002"]);
+    index_all(&l1);
+    index_all(&l2);
+
+    assert_eq!(checked(&l3), ForgetCheck::clear());
+}
+
+#[test]
+fn same_policy_reuse_carries_matched_exclusions_into_policy_matches() {
+    let store = with(&[conversation("open-0009"), conversation("top-0003")]);
+    let l1 = store.listing(&["top-0003", "absent-0007"]);
+    let l2 = store.listing(&["top-0003"]);
+    index_all(&l1);
+    assert_eq!(checked(&l2), ForgetCheck::clear());
+
+    store.edit("UPDATE sources SET generation=generation+1 WHERE id='open-0009'");
+    assert_eq!(checked(&l2), NOT_CLEARED);
+    let done = refreshed(&l1);
+    assert!(!done.incomplete);
+    assert_eq!(checked(&l2), NOT_CLEARED);
+}
+
+struct MaskingDuringParse<'a>(&'a Store, Once);
+
+impl Observer for MaskingDuringParse<'_> {
+    fn observe(&self, event: RefreshEvent) {
+        if matches!(event, RefreshEvent::Started(_)) {
+            self.1.call_once(|| {
+                add(
+                    &self.0.ctx,
+                    &Conversation {
+                        native: Some(parent("top-0003")),
+                        ..conversation("mid-0002")
+                    },
+                );
+                remove(&self.0.ctx, "leaf-0001");
+                add(
+                    &self.0.ctx,
+                    &Conversation {
+                        text: MARKER,
+                        native: Some(parent("mid-0002")),
+                        ..conversation("leaf-0001")
+                    },
+                );
+            });
+        }
+    }
+}
+
+#[test]
+fn a_drifted_antigravity_parse_does_not_record_policy_matches() {
+    let store = with(&[conversation("open-0009"), conversation("leaf-0001")]);
+    let mid_db = database(&store.ctx, "mid-0002");
+    let l1 = listing(&store.ctx, &["top-0003"], &[&mid_db]);
+    let l2 = store.listing(&["top-0003"]);
+    let observer = MaskingDuringParse(&store, Once::new());
+    let options = RefreshOptions {
+        observer: Some(&observer),
+        ..RefreshOptions::FULL
+    };
+
+    refresh(&l1, &BTreeSet::from([Agent::Antigravity]), &options).unwrap();
+
+    assert!(observer.1.is_completed());
+    assert!(store.holds(RARE));
+    let matches: i64 = store
+        .index()
+        .query_row("SELECT count(*) FROM policy_matches", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(matches, 0);
+    assert_eq!(checked(&l2), NOT_CLEARED);
+
+    index_all(&l2);
+    assert!(!store.holds(RARE));
+    assert_eq!(checked(&l2), ForgetCheck::clear());
+}
