@@ -116,7 +116,7 @@ jobs:
       - run: just coverage
       - name: Upload coverage
         if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-        uses: codecov/codecov-action@v7.1.1
+        uses: codecov/codecov-action@v7.2.0
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
           files: .cache/coverage/lcov.info
