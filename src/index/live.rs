@@ -454,7 +454,7 @@ mod tests {
         sources::source_for,
         testing::{FAULTY_READS, context, tells_of_kept_result},
     };
-    use std::fs;
+    use std::{fs, sync::Mutex};
 
     #[test]
     fn a_search_takes_an_outdated_result_if_its_session_cannot_be_read() {
@@ -540,5 +540,299 @@ mod tests {
         let live = &inventory.changes[&key];
         assert_eq!(live.prefix, 0);
         assert!(live.tail.iter().any(|text| text == "replacement text"));
+    }
+
+    fn empty_inventory<T>() -> Inventory<T> {
+        Inventory {
+            sessions: BTreeMap::new(),
+            changes: BTreeMap::new(),
+            diagnostics: Vec::new(),
+            dirty_agents: BTreeSet::new(),
+            retries: BTreeMap::new(),
+        }
+    }
+
+    struct ParseActionSource {
+        reader: Box<dyn Source>,
+        action: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        targets: Mutex<Vec<Option<SessionKey>>>,
+        fail_targeted: bool,
+    }
+
+    impl Source for ParseActionSource {
+        fn agent(&self) -> Agent {
+            self.reader.agent()
+        }
+        fn discover_with(
+            &self,
+            ctx: &slugline::DiscoveryContext,
+            previous: Option<&dyn slugline::sources::DiscoveryLookup>,
+        ) -> slugline::Result<slugline::Discovery> {
+            self.reader.discover_with(ctx, previous)
+        }
+        fn inventory(
+            &self,
+            ctx: &slugline::DiscoveryContext,
+            lookup: Option<&dyn slugline::sources::DiscoveryLookup>,
+            key: Option<&SessionKey>,
+        ) -> slugline::Result<slugline::Inventory> {
+            self.targets.lock().unwrap().push(key.cloned());
+            if self.fail_targeted && key.is_some() {
+                return Err(slugline::Error::InvalidArgument(
+                    "synthetic targeted inventory failure".into(),
+                ));
+            }
+            self.reader.inventory(ctx, lookup, key)
+        }
+        fn transcript<'a>(&self, raw: &'a RawSession) -> Option<&'a std::path::Path> {
+            self.reader.transcript(raw)
+        }
+        fn parse(
+            &self,
+            raw: &RawSession,
+            options: &slugline::sources::ParseOptions,
+            observer: Option<&mut dyn slugline::sources::ParseObserver>,
+            emit: &mut dyn FnMut(Entry) -> slugline::Result<()>,
+        ) -> slugline::Result<ParsedSession> {
+            let action = self.action.lock().unwrap().take();
+            if let Some(action) = action {
+                action();
+                return Err(slugline::Error::InvalidArgument(
+                    "Antigravity source changed after discovery".into(),
+                ));
+            }
+            self.reader.parse(raw, options, observer, emit)
+        }
+    }
+
+    #[test]
+    fn drifted_antigravity_session_rediscovers_only_its_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, summaries) = crate::testing::antigravity_store(dir.path());
+        let key: SessionKey = "antigravity:child".parse().unwrap();
+        let index = IndexSession::open(&ctx).unwrap();
+        let hook = super::super::exact::tests::AntigravityRetryHook {
+            reader: source_for(&ctx.discovery(), Agent::Antigravity).unwrap(),
+            summaries,
+            enum_faults_left: std::sync::Mutex::new(0),
+            faults_left: std::sync::Mutex::new(1),
+            link_parent: None,
+            targets: std::sync::Mutex::new(Vec::new()),
+        };
+        let mut inventory = empty_inventory::<Vec<String>>();
+        let mut pending = inventory.reconcile(&index, &hook, false, None).unwrap();
+        inventory
+            .scan(
+                &index,
+                &hook,
+                pending.pop().unwrap(),
+                false,
+                &|tail, entry| tail.push(entry.text),
+                &mut |session, live, _| Some((session, live)),
+            )
+            .unwrap();
+
+        assert_eq!(*hook.targets.lock().unwrap(), [None, Some(key.clone())]);
+        assert!(
+            inventory.diagnostics.is_empty(),
+            "{:?}",
+            inventory.diagnostics
+        );
+        assert_eq!(inventory.changes[&key].tail, ["native prompt"]);
+    }
+
+    #[test]
+    fn targeted_search_rediscovery_drops_deleted_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, summaries) = crate::testing::antigravity_store(dir.path());
+        let key: SessionKey = "antigravity:child".parse().unwrap();
+        let mut index = crate::testing::index_with_older_reader(&ctx);
+        index.refreshed = BTreeSet::from([Agent::Antigravity]);
+        let db = ctx.roots.antigravity_data.join("conversations/child.db");
+        let hook = ParseActionSource {
+            reader: source_for(&ctx.discovery(), Agent::Antigravity).unwrap(),
+            action: Mutex::new(Some(Box::new(move || {
+                rusqlite::Connection::open(&summaries)
+                    .unwrap()
+                    .execute("DELETE FROM conversation_summaries", [])
+                    .unwrap();
+                fs::remove_file(&db).unwrap();
+            }))),
+            targets: Mutex::new(Vec::new()),
+            fail_targeted: false,
+        };
+        let mut inventory = empty_inventory::<Vec<String>>();
+        inventory
+            .sessions
+            .insert(key.clone(), index.session(&key).unwrap().unwrap());
+        let mut pending = inventory.reconcile(&index, &hook, false, None).unwrap();
+        inventory
+            .scan(
+                &index,
+                &hook,
+                pending.pop().unwrap(),
+                false,
+                &|tail, entry| tail.push(entry.text),
+                &mut |session, live, _| Some((session, live)),
+            )
+            .unwrap();
+
+        assert_eq!(*hook.targets.lock().unwrap(), [None, Some(key.clone())]);
+        assert!(!inventory.sessions.contains_key(&key));
+        assert!(inventory.changes.is_empty());
+        assert!(!tells_of_kept_result(&inventory.diagnostics));
+        assert!(
+            inventory
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "source_unavailable")
+        );
+    }
+
+    #[test]
+    fn targeted_search_rediscovery_omits_excluded_session_without_claiming_store_coverage() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base_ctx, summaries) = crate::testing::antigravity_store(dir.path());
+        let top: SessionKey = "antigravity:top".parse().unwrap();
+        let other: SessionKey = "antigravity:other".parse().unwrap();
+        let key: SessionKey = "antigravity:child".parse().unwrap();
+        let ctx = base_ctx
+            .with_exclusions(crate::Exclusions::new(BTreeSet::from([top, other]), []).unwrap());
+        let index = IndexSession::open(&ctx).unwrap();
+        let _ = index.matcher().unwrap();
+        assert!(index.match_cache.borrow().is_some());
+
+        let hook = super::super::exact::tests::AntigravityRetryHook {
+            reader: source_for(&ctx.discovery(), Agent::Antigravity).unwrap(),
+            summaries,
+            enum_faults_left: std::sync::Mutex::new(0),
+            faults_left: std::sync::Mutex::new(1),
+            link_parent: Some("top"),
+            targets: std::sync::Mutex::new(Vec::new()),
+        };
+        let raw = hook
+            .inventory(&ctx.discovery(), None, Some(&key))
+            .unwrap()
+            .discovery
+            .sessions
+            .pop()
+            .unwrap();
+        hook.targets.lock().unwrap().clear();
+
+        let mut inventory = empty_inventory::<Vec<String>>();
+        inventory
+            .scan(
+                &index,
+                &hook,
+                Pending {
+                    raw,
+                    resume: None,
+                    stored: None,
+                },
+                false,
+                &|tail, entry| tail.push(entry.text),
+                &mut |session, live, _| Some((session, live)),
+            )
+            .unwrap();
+
+        assert_eq!(*hook.targets.lock().unwrap(), [Some(key.clone())]);
+        assert!(index.match_cache.borrow().is_none());
+        assert!(index.left_out());
+        assert!(!inventory.sessions.contains_key(&key));
+        let noted = index.noting_exclusions(super::super::exact::found((), Vec::new()));
+        let messages: Vec<_> = noted
+            .diagnostics
+            .iter()
+            .map(|d| d.message.as_str())
+            .collect();
+        assert!(
+            messages.iter().any(|m| m.contains("exclusion list")),
+            "{messages:?}"
+        );
+        assert!(
+            !messages.iter().any(|m| m.contains("antigravity:other")),
+            "{messages:?}"
+        );
+    }
+
+    #[test]
+    fn targeted_search_rediscovery_clears_match_cache_for_new_exclusion_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base_ctx, _) = crate::testing::antigravity_store(dir.path());
+        let quarantined = dir.path().join("quarantine");
+        fs::create_dir_all(&quarantined).unwrap();
+        let moved = quarantined.join("child.db");
+        let target = base_ctx
+            .roots
+            .antigravity_data
+            .join("conversations/child.db");
+        let ctx = base_ctx
+            .with_exclusions(crate::Exclusions::new(BTreeSet::new(), [quarantined]).unwrap());
+        let key: SessionKey = "antigravity:child".parse().unwrap();
+        let index = IndexSession::open(&ctx).unwrap();
+        let _ = index.matcher().unwrap();
+        assert!(index.match_cache.borrow().is_some());
+
+        let hook = ParseActionSource {
+            reader: source_for(&ctx.discovery(), Agent::Antigravity).unwrap(),
+            action: Mutex::new(Some(Box::new(move || {
+                fs::rename(&target, &moved).unwrap();
+                std::os::unix::fs::symlink(&moved, &target).unwrap();
+            }))),
+            targets: Mutex::new(Vec::new()),
+            fail_targeted: false,
+        };
+        let mut inventory = empty_inventory::<Vec<String>>();
+        let mut pending = inventory.reconcile(&index, &hook, false, None).unwrap();
+        inventory
+            .scan(
+                &index,
+                &hook,
+                pending.pop().unwrap(),
+                false,
+                &|tail, entry| tail.push(entry.text),
+                &mut |session, live, _| Some((session, live)),
+            )
+            .unwrap();
+
+        assert_eq!(*hook.targets.lock().unwrap(), [None, Some(key.clone())]);
+        assert!(index.match_cache.borrow().is_none());
+        assert!(index.left_out());
+        assert!(!inventory.sessions.contains_key(&key));
+    }
+
+    #[test]
+    fn targeted_search_rediscovery_drops_stored_row_on_targeted_inventory_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, _) = crate::testing::antigravity_store(dir.path());
+        let key: SessionKey = "antigravity:child".parse().unwrap();
+        let mut index = crate::testing::index_with_older_reader(&ctx);
+        index.refreshed = BTreeSet::from([Agent::Antigravity]);
+        let hook = ParseActionSource {
+            reader: source_for(&ctx.discovery(), Agent::Antigravity).unwrap(),
+            action: Mutex::new(Some(Box::new(|| {}))),
+            targets: Mutex::new(Vec::new()),
+            fail_targeted: true,
+        };
+        let mut inventory = empty_inventory::<Vec<String>>();
+        inventory
+            .sessions
+            .insert(key.clone(), index.session(&key).unwrap().unwrap());
+        let mut pending = inventory.reconcile(&index, &hook, false, None).unwrap();
+        inventory
+            .scan(
+                &index,
+                &hook,
+                pending.pop().unwrap(),
+                false,
+                &|tail, entry| tail.push(entry.text),
+                &mut |session, live, _| Some((session, live)),
+            )
+            .unwrap();
+
+        assert_eq!(*hook.targets.lock().unwrap(), [None, Some(key.clone())]);
+        assert!(!inventory.sessions.contains_key(&key));
+        assert!(inventory.changes.is_empty());
+        assert!(!tells_of_kept_result(&inventory.diagnostics));
     }
 }

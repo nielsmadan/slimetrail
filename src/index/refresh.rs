@@ -1030,6 +1030,19 @@ fn attempt(
     })
 }
 
+enum RetryTarget<'a> {
+    Single(&'a SessionKey),
+    Batch(&'a mut BTreeMap<SessionKey, RawSession>),
+    Full,
+}
+
+const fn key_bound_to_source(agent: Agent) -> bool {
+    matches!(
+        agent,
+        Agent::Antigravity | Agent::Cursor | Agent::Devin | Agent::Opencode
+    )
+}
+
 pub(super) fn rediscover(
     index: &IndexSession,
     source: &dyn Source,
@@ -1037,7 +1050,8 @@ pub(super) fn rediscover(
     diagnostics: &mut Vec<Diagnostic>,
     retries: Option<&mut BTreeMap<SessionKey, RawSession>>,
 ) -> (Option<RawSession>, bool) {
-    rediscover_with(index, source, raw, diagnostics, retries, None)
+    let target = retries.map_or(RetryTarget::Single(&raw.key), RetryTarget::Batch);
+    rediscover_with(index, source, raw, diagnostics, target, None)
 }
 
 fn rediscover_with(
@@ -1045,10 +1059,10 @@ fn rediscover_with(
     source: &dyn Source,
     raw: &RawSession,
     diagnostics: &mut Vec<Diagnostic>,
-    mut retries: Option<&mut BTreeMap<SessionKey, RawSession>>,
+    mut target: RetryTarget<'_>,
     matched: Option<&mut crate::Exclusions>,
 ) -> (Option<RawSession>, bool) {
-    if let Some(candidates) = retries.as_deref_mut() {
+    if let RetryTarget::Batch(candidates) = &mut target {
         if let Some(live) = candidates.remove(&raw.key)
             && same_version(&live, raw)
             && !source.drifted(&live)
@@ -1057,6 +1071,10 @@ fn rediscover_with(
         }
         candidates.retain(|key, _| key.agent != source.agent());
     }
+    let key = match &target {
+        RetryTarget::Single(key) => Some(*key),
+        RetryTarget::Batch(_) | RetryTarget::Full => None,
+    };
     index.clear_match_cache();
     let Ok(inventory) = super::inventory(
         source,
@@ -1064,23 +1082,38 @@ fn rediscover_with(
         &index.matcher_roots,
         None,
         None,
-        None,
+        key,
     ) else {
         return (None, false);
     };
-    index.note_discovery(source.agent(), &inventory);
+    if key.is_some() {
+        index.note_target_discovery(&inventory);
+    } else {
+        index.note_discovery(source.agent(), &inventory);
+    }
     if let Some(matched) = matched {
         *matched = std::mem::take(matched).union(inventory.matches.entries);
     }
     let mut discovery = inventory.discovery;
     let complete = note_inventory(source.agent(), &mut discovery, diagnostics);
-    let found = discovery
-        .sessions
-        .iter()
-        .position(|s| s.source == raw.source)
-        .or_else(|| discovery.sessions.iter().position(|s| s.key == raw.key));
+    let found = key.map_or_else(
+        || {
+            discovery
+                .sessions
+                .iter()
+                .position(|s| s.source == raw.source)
+                .or_else(|| discovery.sessions.iter().position(|s| s.key == raw.key))
+        },
+        |key| {
+            discovery
+                .sessions
+                .iter()
+                .position(|s| s.key == *key && s.source == raw.source)
+                .or_else(|| discovery.sessions.iter().position(|s| s.key == *key))
+        },
+    );
     let live = found.map(|i| discovery.sessions.swap_remove(i));
-    if let Some(candidates) = retries
+    if let RetryTarget::Batch(candidates) = target
         && complete
     {
         candidates.extend(
@@ -1140,13 +1173,19 @@ fn settle(
             kept: stored,
         });
     }
-    let retries = matches!(first.outcome, Outcome::Rejected).then_some(&mut run.retries);
+    let target = if matches!(first.outcome, Outcome::Rejected) {
+        RetryTarget::Batch(&mut run.retries)
+    } else if key_bound_to_source(source.agent()) {
+        RetryTarget::Single(&raw.key)
+    } else {
+        RetryTarget::Full
+    };
     let (live, complete) = rediscover_with(
         index,
         source,
         &raw,
         &mut run.diagnostics,
-        retries,
+        target,
         Some(&mut run.matched),
     );
     run.enumeration_complete &= complete;
@@ -3150,6 +3189,327 @@ mod tests {
             assert_eq!(std::mem::take(&mut *resumed.lock().unwrap()), [true]);
             assert_eq!(texts(&index, &key), ["original", "appended", "third"]);
         }
+    }
+
+    struct SharedTargets<S> {
+        inner: S,
+        targets: Arc<Mutex<Vec<Option<SessionKey>>>>,
+        fail_targeted: bool,
+    }
+
+    impl<S: Source> Source for SharedTargets<S> {
+        fn agent(&self) -> Agent {
+            self.inner.agent()
+        }
+        fn discover_with(
+            &self,
+            ctx: &slugline::DiscoveryContext,
+            previous: Option<&dyn slugline::sources::DiscoveryLookup>,
+        ) -> slugline::Result<Discovery> {
+            self.inner.discover_with(ctx, previous)
+        }
+        fn inventory(
+            &self,
+            ctx: &slugline::DiscoveryContext,
+            lookup: Option<&dyn slugline::sources::DiscoveryLookup>,
+            key: Option<&SessionKey>,
+        ) -> slugline::Result<slugline::Inventory> {
+            self.targets.lock().unwrap().push(key.cloned());
+            if self.fail_targeted && key.is_some() {
+                return Err(slugline::Error::InvalidArgument(
+                    "synthetic targeted inventory failure".into(),
+                ));
+            }
+            self.inner.inventory(ctx, lookup, key)
+        }
+        fn parse(
+            &self,
+            raw: &RawSession,
+            options: &slugline::sources::ParseOptions,
+            observer: Option<&mut dyn slugline::sources::ParseObserver>,
+            emit: &mut dyn FnMut(Entry) -> slugline::Result<()>,
+        ) -> slugline::Result<ParsedSession> {
+            self.inner.parse(raw, options, observer, emit)
+        }
+        fn transcript<'a>(&self, raw: &'a RawSession) -> Option<&'a Path> {
+            self.inner.transcript(raw)
+        }
+        fn drifted(&self, raw: &RawSession) -> bool {
+            self.inner.drifted(raw)
+        }
+    }
+
+    struct RecordingParseSource {
+        reader: Box<dyn Source>,
+        action: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    impl Source for RecordingParseSource {
+        fn agent(&self) -> Agent {
+            self.reader.agent()
+        }
+        fn discover_with(
+            &self,
+            ctx: &slugline::DiscoveryContext,
+            previous: Option<&dyn slugline::sources::DiscoveryLookup>,
+        ) -> slugline::Result<Discovery> {
+            self.reader.discover_with(ctx, previous)
+        }
+        fn inventory(
+            &self,
+            ctx: &slugline::DiscoveryContext,
+            lookup: Option<&dyn slugline::sources::DiscoveryLookup>,
+            key: Option<&SessionKey>,
+        ) -> slugline::Result<slugline::Inventory> {
+            self.reader.inventory(ctx, lookup, key)
+        }
+        fn parse(
+            &self,
+            raw: &RawSession,
+            options: &slugline::sources::ParseOptions,
+            observer: Option<&mut dyn slugline::sources::ParseObserver>,
+            emit: &mut dyn FnMut(Entry) -> slugline::Result<()>,
+        ) -> slugline::Result<ParsedSession> {
+            let action = self.action.lock().unwrap().take();
+            if let Some(action) = action {
+                action();
+                return Err(slugline::Error::InvalidArgument(
+                    "synthetic drift failure".into(),
+                ));
+            }
+            self.reader.parse(raw, options, observer, emit)
+        }
+        fn transcript<'a>(&self, raw: &'a RawSession) -> Option<&'a Path> {
+            self.reader.transcript(raw)
+        }
+        fn drifted(&self, raw: &RawSession) -> bool {
+            self.reader.drifted(raw)
+        }
+    }
+
+    #[test]
+    fn drifted_antigravity_session_in_refresh_rediscovers_only_its_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, summaries) = crate::testing::antigravity_store(dir.path());
+        let key: SessionKey = "antigravity:child".parse().unwrap();
+        let mut index = IndexSession::open(&ctx).unwrap();
+        let targets = Arc::new(Mutex::new(Vec::new()));
+        let hook = SharedTargets {
+            inner: super::super::exact::tests::AntigravityRetryHook {
+                reader: sources::source_for(&ctx.discovery(), Agent::Antigravity).unwrap(),
+                summaries,
+                enum_faults_left: Mutex::new(0),
+                faults_left: Mutex::new(1),
+                link_parent: None,
+                targets: Mutex::new(Vec::new()),
+            },
+            targets: Arc::clone(&targets),
+            fail_targeted: false,
+        };
+        let agents = BTreeSet::from([Agent::Antigravity]);
+        let result = run_sources(&mut index, &agents, vec![Box::new(hook)]).unwrap();
+
+        assert_eq!(*targets.lock().unwrap(), [None, Some(key.clone())]);
+        assert_eq!(result.data.unwrap().failed, 0);
+        assert_eq!(texts(&index, &key), ["native prompt"]);
+    }
+
+    #[test]
+    fn refresh_targeted_rediscovery_failure_marks_incomplete_and_drops_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, summaries) = crate::testing::antigravity_store(dir.path());
+        let key: SessionKey = "antigravity:child".parse().unwrap();
+        let mut index = crate::testing::index_with_older_reader(&ctx);
+        let targets = Arc::new(Mutex::new(Vec::new()));
+        let hook = SharedTargets {
+            inner: super::super::exact::tests::AntigravityRetryHook {
+                reader: sources::source_for(&ctx.discovery(), Agent::Antigravity).unwrap(),
+                summaries,
+                enum_faults_left: Mutex::new(0),
+                faults_left: Mutex::new(1),
+                link_parent: None,
+                targets: Mutex::new(Vec::new()),
+            },
+            targets: Arc::clone(&targets),
+            fail_targeted: true,
+        };
+        let agents = BTreeSet::from([Agent::Antigravity]);
+        let result = run_sources(&mut index, &agents, vec![Box::new(hook)]).unwrap();
+
+        assert_eq!(*targets.lock().unwrap(), [None, Some(key.clone())]);
+        assert!(result.incomplete);
+        assert_eq!(result.data.unwrap().failed, 1);
+        assert!(index.session(&key).unwrap().is_none());
+        assert!(!tells_of_kept_result(&result.diagnostics));
+        let status: String = index
+            .connection
+            .query_row(
+                "SELECT status FROM refresh_runs WHERE agent='antigravity'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(status, "incomplete");
+    }
+
+    #[test]
+    fn refresh_targeted_rediscovery_records_exclusion_matches_and_omits_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, summaries) = crate::testing::antigravity_store(dir.path());
+        let top: SessionKey = "antigravity:top".parse().unwrap();
+        let key: SessionKey = "antigravity:child".parse().unwrap();
+        let mut index = IndexSession::open(&ctx).unwrap();
+        let _ = index.matcher().unwrap();
+        assert!(index.match_cache.borrow().is_some());
+
+        let hook = super::super::exact::tests::AntigravityRetryHook {
+            reader: sources::source_for(&ctx.discovery(), Agent::Antigravity).unwrap(),
+            summaries,
+            enum_faults_left: Mutex::new(0),
+            faults_left: Mutex::new(1),
+            link_parent: Some("top"),
+            targets: Mutex::new(Vec::new()),
+        };
+        let raw = hook
+            .inventory(&ctx.discovery(), None, Some(&key))
+            .unwrap()
+            .discovery
+            .sessions
+            .pop()
+            .unwrap();
+        hook.targets.lock().unwrap().clear();
+
+        let mut writer = index
+            .writer(RefreshOptions::FULL.wait, None)
+            .unwrap()
+            .unwrap();
+        let generation = store::next_generation(
+            &writer.connection,
+            index.namespace_for(Agent::Antigravity),
+            Agent::Antigravity,
+        )
+        .unwrap();
+        let mut run = AgentRun {
+            diagnostics: Vec::new(),
+            enumeration_complete: true,
+            drifted_parse: false,
+            matched: crate::Exclusions::default(),
+            reused_matched: store::ReusedMatches::default(),
+            retries: BTreeMap::new(),
+            seen: BTreeSet::new(),
+            reused: BTreeSet::new(),
+            ingested: Ingested::default(),
+            stats: IndexStats::default(),
+        };
+        let mut matcher = None;
+        let settled = settle(
+            &index,
+            &mut writer,
+            &hook,
+            (raw, None, None),
+            generation,
+            &mut run,
+            &mut matcher,
+        )
+        .unwrap();
+
+        assert_eq!(*hook.targets.lock().unwrap(), [Some(key)]);
+        assert!(index.match_cache.borrow().is_none());
+        assert!(index.left_out());
+        assert!(run.matched.entries().contains(&top.to_string()));
+        assert!(run.enumeration_complete);
+        assert!(matches!(settled.attempt.outcome, Outcome::Failed));
+        assert!(settled.kept.is_none());
+    }
+
+    #[test]
+    fn refresh_targeted_rediscovery_keeps_stored_when_version_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, summaries) = crate::testing::antigravity_store(dir.path());
+        let key: SessionKey = "antigravity:child".parse().unwrap();
+        let mut index = crate::testing::index_with_older_reader(&ctx);
+        let targets = Arc::new(Mutex::new(Vec::new()));
+        let hook = SharedTargets {
+            inner: super::super::exact::tests::AntigravityRetryHook {
+                reader: sources::source_for(&ctx.discovery(), Agent::Antigravity).unwrap(),
+                summaries,
+                enum_faults_left: Mutex::new(0),
+                faults_left: Mutex::new(2),
+                link_parent: None,
+                targets: Mutex::new(Vec::new()),
+            },
+            targets: Arc::clone(&targets),
+            fail_targeted: false,
+        };
+        let agents = BTreeSet::from([Agent::Antigravity]);
+        let result = run_sources(&mut index, &agents, vec![Box::new(hook)]).unwrap();
+
+        assert_eq!(*targets.lock().unwrap(), [None, Some(key.clone())]);
+        assert!(result.incomplete);
+        assert!(tells_of_kept_result(&result.diagnostics));
+        assert!(index.session(&key).unwrap().is_some());
+    }
+
+    #[test]
+    fn refresh_targeted_rediscovery_drops_session_deleted_before_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, summaries) = crate::testing::antigravity_store(dir.path());
+        let key: SessionKey = "antigravity:child".parse().unwrap();
+        let mut index = crate::testing::index_with_older_reader(&ctx);
+        let db = ctx.roots.antigravity_data.join("conversations/child.db");
+        let targets = Arc::new(Mutex::new(Vec::new()));
+        let hook = SharedTargets {
+            inner: RecordingParseSource {
+                reader: sources::source_for(&ctx.discovery(), Agent::Antigravity).unwrap(),
+                action: Mutex::new(Some(Box::new(move || {
+                    rusqlite::Connection::open(&summaries)
+                        .unwrap()
+                        .execute("DELETE FROM conversation_summaries", [])
+                        .unwrap();
+                    fs::remove_file(&db).unwrap();
+                }))),
+            },
+            targets: Arc::clone(&targets),
+            fail_targeted: false,
+        };
+        let agents = BTreeSet::from([Agent::Antigravity]);
+        let result = run_sources(&mut index, &agents, vec![Box::new(hook)]).unwrap();
+
+        assert_eq!(*targets.lock().unwrap(), [None, Some(key.clone())]);
+        assert!(index.session(&key).unwrap().is_none());
+        assert!(!tells_of_kept_result(&result.diagnostics));
+    }
+
+    #[test]
+    fn refresh_jsonl_source_rewritten_to_new_key_uses_full_rediscovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path());
+        let path = ctx.roots.codex_sessions.join("rollout-stable.jsonl");
+        fs::create_dir_all(&ctx.roots.codex_sessions).unwrap();
+        fs::write(&path, rollout("original text")).unwrap();
+        let mut index = IndexSession::open(&ctx).unwrap();
+        let targets = Arc::new(Mutex::new(Vec::new()));
+        let hook = SharedTargets {
+            inner: RecordingParseSource {
+                reader: sources::source_for(&ctx.discovery(), Agent::Codex).unwrap(),
+                action: Mutex::new(Some(Box::new(move || {
+                    fs::write(
+                        &path,
+                        "{\"type\":\"session_meta\",\"payload\":{\"id\":\"renamed\"}}\n",
+                    )
+                    .unwrap();
+                }))),
+            },
+            targets: Arc::clone(&targets),
+            fail_targeted: false,
+        };
+        let agents = BTreeSet::from([Agent::Codex]);
+        let result = run_sources(&mut index, &agents, vec![Box::new(hook)]).unwrap();
+
+        assert_eq!(*targets.lock().unwrap(), [None, None]);
+        assert_eq!(codes(&result), ["source_changed"]);
+        assert_eq!(result.data.unwrap().failed, 0);
+        assert_eq!(keys(&index), ["codex:renamed"]);
     }
 
     mod codex_titles {
