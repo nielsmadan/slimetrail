@@ -66,8 +66,22 @@ confirmation, then runs the release stage: `scripts/prepare_release.py` updates 
 and lock versions, and Curtains adds the release's entry to the top of `CHANGELOG.md`. Only those
 three files may change. It commits `chore: release VERSION`, creates a signed annotated `vVERSION`
 tag, and pushes the branch and tag atomically. This is a publication command, distinct from building
-or installing locally. Agents never push or run a publishing release unless the user explicitly
-asks.
+or installing locally. Run a publishing release, or create or push a tag, only when the user asks
+for it or you are a maintainer allowed to release.
+
+That one-step release needs a login that may push to `main`. Where `main` only takes pull requests,
+release in two steps:
+
+1. On a new branch from an up-to-date `origin/main` with green CI, run `just release prepare
+   --dry-run` to see the proposed version and changelog entry, then `just release prepare VERSION
+   --yes`. It runs the checks and commits the version and changelog, without creating a tag or
+   pushing.
+2. Push the branch, open a pull request and merge it once CI is green. Add no commit to it and
+   merge nothing else in between: the merged tree must equal the prepared one.
+3. When CI is green on the merge commit, run `git fetch origin` in the same clone, then
+   `just release finalize TAG MERGE_SHA --prepared PREPARED_SHA --dry-run`, and again with
+   `--yes` in place of `--dry-run`. Both SHAs are full ones. This creates and pushes the signed
+   tag, which starts the tag workflow.
 
 The [tag workflow](../.github/workflows/release.yml) validates tag ancestry, runs the quality,
 coverage and minimum-Rust gates while building all targets (publishing waits for both), verifies the
