@@ -598,9 +598,9 @@ dependencies = [
 
 [[package]]
 name = "slugline"
-version = "0.10.1"
+version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6bf7a96963bfce17a24f338bfd230ad31110669829908881e75d1a81a64f063a"
+checksum = "5bead9e5167b6402eaf3e134eef4ebfc8730b129b18a2c152b30f72dda43d467"
 dependencies = [
  "jiff",
  "rusqlite",
