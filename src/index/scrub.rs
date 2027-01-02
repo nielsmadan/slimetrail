@@ -8,6 +8,7 @@ use crate::{
     ForgetStats, Observer, RefreshEvent, RefreshMode, RefreshOptions, Result, Roots, SessionKey,
     exclude::MatchCache,
     exclude::MultiMatcher,
+    exclude::StoreResolver,
     roots::{AgentRoots, ResolvedStores},
     sources::ConversationLinks,
 };
@@ -545,6 +546,13 @@ pub(super) struct Ensured {
     pub(super) caches: StandingCaches,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct CallerScope<'a> {
+    pub(super) namespace: &'a str,
+    pub(super) roots: &'a [Roots],
+    pub(super) cwd: &'a Path,
+}
+
 pub(super) fn ensure(
     ctx: &Context,
     resolved: &ResolvedStores,
@@ -552,6 +560,7 @@ pub(super) fn ensure(
     limits: Limits,
     observer: Option<&dyn Observer>,
     mut drops: Drops<'_>,
+    caller: Option<CallerScope<'_>>,
 ) -> Result<Ensured> {
     let mut ensured = Ensured::default();
     if ctx.exclusions.is_empty() {
@@ -566,6 +575,7 @@ pub(super) fn ensure(
             started,
             waiting,
             leaves_drops: matches!(drops, Drops::HandOver(_)),
+            caller,
             ..Clearing::new(ctx, directory, &lease, limits, observer)
         }
         .run()?;
@@ -668,7 +678,7 @@ pub(super) fn ensure_existing(
         return Ok(false);
     }
     let directory = lock::validate(ctx, resolved)?;
-    let ensured = ensure(ctx, resolved, &directory, limits, None, drops)?;
+    let ensured = ensure(ctx, resolved, &directory, limits, None, drops, None)?;
     lock::sweep_existing(&directory.join(STAGING))?;
     Ok(ensured.in_background)
 }
@@ -735,12 +745,13 @@ pub(super) enum Standing {
 }
 
 pub(super) fn standing(exclusions: &Exclusions, directory: &Path) -> Result<Standing> {
-    standing_cached(exclusions, directory).map(|(state, _)| state)
+    standing_cached(exclusions, directory, None).map(|(state, _)| state)
 }
 
 fn standing_cached(
     exclusions: &Exclusions,
     directory: &Path,
+    caller: Option<CallerScope<'_>>,
 ) -> Result<(Standing, StandingCaches)> {
     schema::preflight(directory)?;
     if !schema::others(directory)?.is_empty()
@@ -772,7 +783,7 @@ fn standing_cached(
     } else {
         return Ok((Standing::Unclear, None));
     };
-    let guards = guards(&connection, exclusions)?;
+    let guards = guards_for(&connection, exclusions, caller)?;
     let empty = listed(&connection, exclusions, &guards)?.is_empty();
     let caches = (empty && standing == Standing::Clear).then(|| {
         (
@@ -855,6 +866,7 @@ struct Clearing<'a> {
     purpose: Purpose<'a>,
     /// Stops where only drops are left to clear, which another process can do.
     leaves_drops: bool,
+    caller: Option<CallerScope<'a>>,
     started: Instant,
     waiting: Instant,
     /// Kept from the end of the merge to the last step, so that no other process deletes rows there.
@@ -888,6 +900,7 @@ impl<'a> Clearing<'a> {
             limits,
             purpose: Purpose::List,
             leaves_drops: false,
+            caller: None,
             started: now,
             waiting: now,
             writer: None,
@@ -915,7 +928,8 @@ impl<'a> Clearing<'a> {
     fn clear(&mut self) -> Result<()> {
         loop {
             if self.purpose != Purpose::Forget {
-                let (state, caches) = standing_cached(&self.ctx.exclusions, self.directory)?;
+                let (state, caches) =
+                    standing_cached(&self.ctx.exclusions, self.directory, self.caller)?;
                 match state {
                     Standing::Clear => {
                         self.found.caches = caches;
@@ -1317,6 +1331,7 @@ struct Conversations<'a, 'b> {
     guards: &'a BTreeMap<String, MultiMatcher<'b>>,
     hidden: Hidden,
     matched: BTreeMap<(String, Option<&'a Path>, String), Exclusions>,
+    stores: StoreResolver,
 }
 
 impl<'a, 'b> Conversations<'a, 'b> {
@@ -1327,44 +1342,59 @@ impl<'a, 'b> Conversations<'a, 'b> {
         guards: &'a BTreeMap<String, MultiMatcher<'b>>,
         rows: impl IntoIterator<Item = &'r links::Row>,
     ) -> Result<Self> {
+        let mut stores = StoreResolver::default();
         let hidden = if lists_antigravity(exclusions) {
-            let store =
-                |namespace: &str, path: &Path| Some(store_of(guards, namespace, path)?.into());
+            let store = |namespace: &str, path: &Path| {
+                Some(store_of_with(guards, &mut stores, namespace, path)?.into())
+            };
             Lineages::load(connection, namespace, rows, store)?.hidden(exclusions)
         } else {
             Hidden::default()
         };
-        Ok(Self::new(guards, hidden))
+        Ok(Self {
+            guards,
+            hidden,
+            matched: BTreeMap::new(),
+            stores,
+        })
     }
 
-    const fn new(guards: &'a BTreeMap<String, MultiMatcher<'b>>, hidden: Hidden) -> Self {
+    fn new(guards: &'a BTreeMap<String, MultiMatcher<'b>>, hidden: Hidden) -> Self {
         Self {
             guards,
             hidden,
             matched: BTreeMap::new(),
+            stores: StoreResolver::default(),
         }
     }
 
-    fn store(&self, namespace: &str, path: &str) -> Option<&'a Path> {
-        store_of(self.guards, namespace, Path::new(path))
+    fn store(&mut self, namespace: &str, path: &str) -> Option<&'a Path> {
+        store_of_with(self.guards, &mut self.stores, namespace, Path::new(path))
     }
 
     /// Notes that no entry covers the session, whose files were part of that check.
-    fn settle(&mut self, namespace: &str, key: &SessionKey, source: &str) {
-        if let store @ Some(_) = self.store(namespace, source) {
+    fn settle_in(&mut self, namespace: &str, key: &SessionKey, store: Option<&'a Path>) {
+        if store.is_some() {
             let conversation = (namespace.to_owned(), store, key.id.clone());
             self.matched.insert(conversation, Exclusions::default());
         }
     }
 
-    fn hiding(&self, namespace: &str, key: &SessionKey, source: &str) -> Result<Exclusions> {
-        self.hidden
-            .matching(namespace, self.store(namespace, source), &key.id)
+    fn hiding_in(
+        &self,
+        namespace: &str,
+        key: &SessionKey,
+        store: Option<&'a Path>,
+    ) -> Result<Exclusions> {
+        self.hidden.matching(namespace, store, &key.id)
     }
 
-    /// The entries that cover or hide a conversation of the folder that holds `path`.
-    fn matching(&mut self, namespace: &str, key: &SessionKey, path: &str) -> Result<Exclusions> {
-        let store = self.store(namespace, path);
+    fn matching_in(
+        &mut self,
+        namespace: &str,
+        key: &SessionKey,
+        store: Option<&'a Path>,
+    ) -> Result<Exclusions> {
         let hiding = self.hidden.matching(namespace, store, &key.id)?;
         let guard = guard(self.guards, namespace)?;
         let matched = self
@@ -1373,14 +1403,21 @@ impl<'a, 'b> Conversations<'a, 'b> {
             .or_insert_with_key(|(_, store, _)| guard.matching_in(*store, key));
         Ok(hiding.union(matched.clone()))
     }
+
+    /// The entries that cover or hide a conversation of the folder that holds `path`.
+    fn matching(&mut self, namespace: &str, key: &SessionKey, path: &str) -> Result<Exclusions> {
+        let store = self.store(namespace, path);
+        self.matching_in(namespace, key, store)
+    }
 }
 
-fn store_of<'a>(
+fn store_of_with<'a>(
     guards: &'a BTreeMap<String, MultiMatcher<'_>>,
+    stores: &mut StoreResolver,
     namespace: &str,
     path: &Path,
 ) -> Option<&'a Path> {
-    guards.get(namespace)?.antigravity_store(path)
+    stores.resolve_in(guards.get(namespace)?, namespace, path)
 }
 
 /// The new links that clearing would leave in the index. Any others would start it again.
@@ -1439,14 +1476,53 @@ fn guards<'a>(
     connection: &Connection,
     exclusions: &'a Exclusions,
 ) -> Result<BTreeMap<String, MultiMatcher<'a>>> {
+    guards_for(connection, exclusions, None)
+}
+
+fn guards_for<'a>(
+    connection: &Connection,
+    exclusions: &'a Exclusions,
+    caller: Option<CallerScope<'_>>,
+) -> Result<BTreeMap<String, MultiMatcher<'a>>> {
     connection
         .prepare("SELECT namespace,roots FROM meta")?
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
         .map(|row| {
             let (namespace, roots): (String, String) = row?;
-            Ok((namespace, guard_for(&roots, exclusions)?))
+            let matcher = match caller.filter(|caller| caller.namespace == namespace) {
+                Some(caller) => guard_for_caller(&roots, exclusions, caller)?,
+                None => guard_for(&roots, exclusions)?,
+            };
+            Ok((namespace, matcher))
         })
         .collect()
+}
+
+fn guard_for_caller<'a>(
+    roots: &str,
+    exclusions: &'a Exclusions,
+    caller: CallerScope<'_>,
+) -> Result<MultiMatcher<'a>> {
+    let parsed: StoredMetaRoots = serde_json::from_str(roots)?;
+    if let StoredMetaRoots::Legacy(meta_roots) = &parsed
+        && caller.roots.len() == 1
+    {
+        let meta_safe = crate::roots::safe_matcher_root(meta_roots);
+        if let Ok(meta_id) = crate::roots::matcher_root_identity(&meta_safe, Path::new("/")) {
+            let caller_matcher = MultiMatcher::cached(exclusions, caller.roots, caller.cwd);
+            if caller_matcher
+                .cache()
+                .is_some_and(|cache| cache.matches_identities(&[meta_id]))
+            {
+                return Ok(caller_matcher);
+            }
+        }
+    }
+    Ok(MultiMatcher::cached(
+        exclusions,
+        &parsed.to_matcher_roots(),
+        Path::new("/"),
+    ))
 }
 
 /// The matcher that clearing uses for a namespace, from the roots stored with it.
@@ -1512,13 +1588,14 @@ fn listed(
         let guard = guard(guards, &namespace)?;
         let mut matching = guard.matching(&key, &dependencies);
         if key.agent == Agent::Antigravity {
+            let store = conversations.store(&namespace, &source);
             if matching.is_empty() {
-                conversations.settle(&namespace, &key, &source);
+                conversations.settle_in(&namespace, &key, store);
             }
-            matching = matching.union(conversations.hiding(&namespace, &key, &source)?);
+            matching = matching.union(conversations.hiding_in(&namespace, &key, store)?);
             if let Some(parent) = row.get::<_, Option<String>>(6)? {
                 let parent = links::conversation(parent);
-                matching = matching.union(conversations.matching(&namespace, &parent, &source)?);
+                matching = matching.union(conversations.matching_in(&namespace, &parent, store)?);
             }
         }
         let diagnostics_raw: String = row.get(5)?;
@@ -1587,9 +1664,9 @@ fn unjudged(
         return Ok(false);
     }
     let stored = links::rows(connection, None)?;
-    let folder = |namespace: &str, path: &Path| store_of(guards, namespace, path);
+    let mut resolver = StoreResolver::default();
     let lineages = Lineages::load(connection, None, &stored, |namespace, path| {
-        folder(namespace, path).map(Path::to_path_buf)
+        store_of_with(guards, &mut resolver, namespace, path).map(Path::to_path_buf)
     })?;
     let mut statement = connection.prepare(
         "SELECT t.namespace,t.id,t.source,CASE WHEN s.status IN (?2,?3) THEN s.policy ELSE '' END
@@ -1610,7 +1687,8 @@ fn unjudged(
     let policies: BTreeSet<_> = sessions
         .iter()
         .map(|(namespace, id, source, policy)| {
-            let complete = lineages.complete(namespace, folder(namespace, Path::new(source)), id);
+            let store = store_of_with(guards, &mut resolver, namespace, Path::new(source));
+            let complete = lineages.complete(namespace, store, id);
             (namespace.as_str(), policy.as_str(), complete)
         })
         .collect();
@@ -2174,6 +2252,7 @@ mod tests {
             limits,
             Some(&observer),
             drops,
+            None,
         );
         assert!(matches!(done, Err(Error::ExclusionsUnfinished)));
         assert!(observer.asked.get() > 0);
@@ -2703,7 +2782,15 @@ mod tests {
             work: Some(WAIT),
         };
         let started = Instant::now();
-        let done = ensure(&ctx, &resolved, &ctx.index_dir, limits, None, Drops::Clear);
+        let done = ensure(
+            &ctx,
+            &resolved,
+            &ctx.index_dir,
+            limits,
+            None,
+            Drops::Clear,
+            None,
+        );
         assert!(matches!(done, Err(Error::ExclusionsBusy)));
         assert!(started.elapsed() < limits.wait / 2);
     }

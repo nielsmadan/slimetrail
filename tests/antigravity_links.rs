@@ -1996,3 +1996,190 @@ fn a_drifted_antigravity_parse_does_not_record_policy_matches() {
     assert!(!store.holds(RARE));
     assert_eq!(checked(&l2), ForgetCheck::clear());
 }
+
+#[test]
+fn symlinked_stores_keep_families_with_same_id_isolated() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(dir.path()).unwrap();
+    let real_first = base.join("real-first");
+    let real_second = base.join("real-second");
+    let link_first = base.join("link-first");
+    let link_second = base.join("link-second");
+    fs::create_dir_all(real_first.join("store")).unwrap();
+    fs::create_dir_all(real_second.join("store")).unwrap();
+    std::os::unix::fs::symlink(&real_first, &link_first).unwrap();
+    std::os::unix::fs::symlink(&real_second, &link_second).unwrap();
+
+    let ctx = support::context(&base);
+    let real_a = at(&ctx, &real_first.join("store"));
+    let real_b = at(&ctx, &real_second.join("store"));
+    add(&real_a, &conversation("top-0003"));
+    add(
+        &real_a,
+        &Conversation {
+            native: Some(parent("top-0003")),
+            ..conversation("middle-0002")
+        },
+    );
+    add(
+        &real_a,
+        &Conversation {
+            native: Some(parent("middle-0002")),
+            ..conversation("near-0004")
+        },
+    );
+    add(&real_b, &conversation("middle-0002"));
+    add(
+        &real_b,
+        &Conversation {
+            native: Some(parent("middle-0002")),
+            ..conversation("far-0005")
+        },
+    );
+
+    let first = at(&ctx, &link_first.join("store"));
+    let both = first.with_stores(Stores {
+        antigravity: vec![link_second.join("store")],
+        ..Stores::default()
+    });
+    let listed = listing(&both, &["elsewhere-0008"], &[]);
+    refreshed(&listed);
+    assert_settles(&[listed]);
+
+    let store = Store {
+        _dir: dir,
+        ctx: both,
+    };
+    let before = store.ids("sessions");
+    assert!(
+        ["far-0005", "near-0004"]
+            .iter()
+            .all(|id| before.contains(&(*id).into()))
+    );
+
+    let exclude_top = store.listing(&["top-0003"]);
+    forgotten(&exclude_top);
+    let kept = store.ids("sessions");
+    assert!(kept.contains(&"far-0005".to_owned()), "{kept:?}");
+    assert!(!kept.contains(&"near-0004".to_owned()), "{kept:?}");
+    let kept_links: Vec<(String, String)> = store
+        .index()
+        .prepare("SELECT id, database FROM conversation_links ORDER BY id")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert!(
+        kept_links
+            .iter()
+            .any(|(id, db)| id == "far-0005" && db.contains("real-second")),
+        "{kept_links:?}"
+    );
+    assert!(
+        kept_links.iter().all(|(id, _)| id != "near-0004"),
+        "{kept_links:?}"
+    );
+    assert_eq!(checked(&exclude_top), NOT_CLEARED);
+    index_all(&exclude_top);
+    assert_eq!(checked(&exclude_top), ForgetCheck::clear());
+}
+
+#[test]
+fn archived_copy_outside_symlinked_stores_is_cleared_when_either_store_hides_parent() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(dir.path()).unwrap();
+    let real_first = base.join("real-first");
+    let real_second = base.join("real-second");
+    let link_first = base.join("link-first");
+    let link_second = base.join("link-second");
+    let archive = base.join("archive");
+    fs::create_dir_all(real_first.join("store")).unwrap();
+    fs::create_dir_all(real_second.join("store")).unwrap();
+    fs::create_dir_all(&archive).unwrap();
+    std::os::unix::fs::symlink(&real_first, &link_first).unwrap();
+    std::os::unix::fs::symlink(&real_second, &link_second).unwrap();
+
+    let ctx = support::context(&base);
+    let real_a = at(&ctx, &real_first.join("store"));
+    let real_b = at(&ctx, &real_second.join("store"));
+    add(&real_a, &conversation("shared-0002"));
+    add(&real_b, &conversation("top-0003"));
+    add(
+        &real_b,
+        &Conversation {
+            native: Some(parent("top-0003")),
+            ..conversation("shared-0002")
+        },
+    );
+    let first = at(&ctx, &link_first.join("store"));
+    let both = first.with_stores(Stores {
+        antigravity: vec![link_second.join("store")],
+        ..Stores::default()
+    });
+    let listed = listing(&both, &["elsewhere-0008"], &[]);
+    refreshed(&listed);
+    let store = Store {
+        _dir: dir,
+        ctx: both,
+    };
+    let archived_source = archive.join("copy/leaf-0001.db");
+    let archived_str = archived_source.to_str().unwrap();
+    let ns: String = store
+        .index()
+        .query_row("SELECT namespace FROM sessions LIMIT 1", [], |r| r.get(0))
+        .unwrap();
+    store.edit(&format!(
+        "INSERT INTO sources VALUES('{ns}','antigravity','{archived_str}','leaf-0001','[]','','','fresh',0,'[]',1,NULL);
+         INSERT INTO sessions VALUES('{ns}','antigravity','leaf-0001','{archived_str}','{{\"parent\":{{\"agent\":\"antigravity\",\"id\":\"shared-0002\"}}}}');"
+    ));
+    assert!(store.ids("sessions").contains(&"leaf-0001".to_owned()));
+
+    forgotten(&store.listing(&["top-0003"]));
+
+    assert!(!store.ids("sessions").contains(&"leaf-0001".to_owned()));
+}
+
+#[test]
+fn flipping_symlinked_store_exposes_path_excluded_target_and_keeps_hidden_link_in_forget_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(dir.path()).unwrap();
+    let real_a = base.join("real-a");
+    let real_b = base.join("real-b");
+    let link = base.join("link");
+    fs::create_dir_all(real_a.join("store")).unwrap();
+    fs::create_dir_all(real_b.join("store")).unwrap();
+    std::os::unix::fs::symlink(&real_a, &link).unwrap();
+
+    let ctx = support::context(&base);
+    add(&at(&ctx, &real_a.join("store")), &conversation("twin-0001"));
+    add(
+        &at(&ctx, &real_a.join("store")),
+        &Conversation {
+            native: Some(parent("twin-0001")),
+            ..conversation("leaf-0001")
+        },
+    );
+    add(&at(&ctx, &real_b.join("store")), &conversation("twin-0001"));
+
+    let via_link = at(&ctx, &link.join("store"));
+    let listed_a = listing(
+        &via_link,
+        &[],
+        &[&database(&at(&ctx, &real_a.join("store")), "twin-0001")],
+    );
+    let listed_b = listing(
+        &via_link,
+        &[],
+        &[&database(&at(&ctx, &real_b.join("store")), "twin-0001")],
+    );
+    index_all(&listing(&via_link, &["elsewhere-0008"], &[]));
+    assert_eq!(checked(&listed_b), NOT_CLEARED);
+    index_all(&listed_b);
+    assert_eq!(checked(&listed_b), ForgetCheck::clear());
+
+    fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&real_b, &link).unwrap();
+    assert_eq!(checked(&listed_b), ForgetCheck::holds(1));
+    assert_eq!(checked(&listed_a), ForgetCheck::holds(2));
+}

@@ -3,9 +3,12 @@ use crate::{
 };
 pub use slugline::Exclusions;
 use std::{
+    borrow::Cow,
     collections::{BTreeSet, HashMap},
     fs,
-    path::{Path, PathBuf},
+    io::ErrorKind,
+    os::unix::ffi::OsStrExt,
+    path::{Component, Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
@@ -47,11 +50,19 @@ fn roots_are_absolute(roots: &[Roots]) -> bool {
     })
 }
 
+fn resolve_identities(roots: &[Roots], cwd: &Path) -> Option<Vec<Roots>> {
+    roots
+        .iter()
+        .map(|root| crate::roots::matcher_root_identity(root, cwd).ok())
+        .collect()
+}
+
 type CachedMatches = HashMap<SessionKey, Vec<(Vec<PathBuf>, Exclusions)>>;
 
 pub(crate) struct MatchCache {
     exclusions: Exclusions,
     roots: Vec<Roots>,
+    identities: Option<Vec<Roots>>,
     cwd: PathBuf,
     roots_absolute: bool,
     matched: Mutex<CachedMatches>,
@@ -81,15 +92,46 @@ impl CacheBinding {
 }
 
 impl MatchCache {
-    fn new(exclusions: &Exclusions, roots: Vec<Roots>, cwd: &Path) -> Self {
+    fn new(
+        exclusions: &Exclusions,
+        roots: Vec<Roots>,
+        identities: Option<Vec<Roots>>,
+        cwd: &Path,
+    ) -> Self {
         let roots_absolute = roots_are_absolute(&roots);
         Self {
             exclusions: exclusions.clone(),
             roots,
+            identities,
             cwd: cwd.to_path_buf(),
             roots_absolute,
             matched: Mutex::default(),
         }
+    }
+
+    fn matches_resolved(
+        &self,
+        exclusions: &Exclusions,
+        safe_roots: &[Roots],
+        cwd: &Path,
+        active_identities: Option<&[Roots]>,
+    ) -> bool {
+        if self.exclusions != *exclusions
+            || self.roots != safe_roots
+            || !(self.cwd == cwd || self.roots_absolute)
+        {
+            return false;
+        }
+        matches!(
+            (self.identities.as_deref(), active_identities),
+            (Some(cached), Some(active)) if cached == active
+        )
+    }
+
+    pub(crate) fn matches_identities(&self, expected: &[Roots]) -> bool {
+        self.identities
+            .as_deref()
+            .is_some_and(|cached| cached == expected)
     }
 
     pub(crate) fn matches_scope(
@@ -98,23 +140,25 @@ impl MatchCache {
         roots: &[Roots],
         cwd: &Path,
     ) -> bool {
-        self.exclusions == *exclusions
-            && self.roots.len() == roots.len()
-            && self
-                .roots
-                .iter()
-                .zip(roots)
-                .all(|(cached, active)| *cached == crate::roots::safe_matcher_root(active))
-            && (self.cwd == cwd || self.roots_absolute)
+        if self.exclusions != *exclusions || self.roots.len() != roots.len() {
+            return false;
+        }
+        let safe: Vec<Roots> = roots.iter().map(crate::roots::safe_matcher_root).collect();
+        if self.roots != safe || !(self.cwd == cwd || self.roots_absolute) {
+            return false;
+        }
+        let active = resolve_identities(&safe, cwd);
+        self.matches_resolved(exclusions, &safe, cwd, active.as_deref())
     }
 
-    fn bind(
+    fn bind_resolved(
         self: &Arc<Self>,
         exclusions: &Exclusions,
-        roots: &[Roots],
+        safe_roots: &[Roots],
         cwd: &Path,
+        active_identities: Option<&[Roots]>,
     ) -> Option<CacheBinding> {
-        if self.exclusions != *exclusions || self.roots != roots {
+        if !self.matches_resolved(exclusions, safe_roots, cwd, active_identities) {
             return None;
         }
         if self.cwd == cwd {
@@ -154,23 +198,126 @@ impl MatchCache {
     }
 }
 
+fn resolve_with_parents(
+    path: &Path,
+    cwd: &Path,
+    parents: Option<&mut HashMap<PathBuf, Option<PathBuf>>>,
+) -> Option<PathBuf> {
+    if let Some(parents) = parents
+        && !path.as_os_str().as_bytes().ends_with(b"/")
+        && matches!(path.components().next_back(), Some(Component::Normal(_)))
+        && let (Some(parent), Some(file_name)) = (path.parent(), path.file_name())
+        && !parent.as_os_str().is_empty()
+    {
+        let canonical_parent = if let Some(cached) = parents.get(parent) {
+            cached.as_ref()?
+        } else {
+            parents
+                .entry(parent.to_path_buf())
+                .or_insert_with(|| source_identity(parent, cwd).ok())
+                .as_ref()?
+        };
+        let absolute: Cow<'_, Path> = if path.is_absolute() {
+            Cow::Borrowed(path)
+        } else {
+            Cow::Owned(cwd.join(path))
+        };
+        match fs::symlink_metadata(&absolute) {
+            Ok(meta) if !meta.file_type().is_symlink() => {
+                return Some(canonical_parent.join(file_name));
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                return Some(canonical_parent.join(file_name));
+            }
+            _ => {}
+        }
+    }
+    source_identity(path, cwd).ok()
+}
+
+/// Pass-local cache for resolving Antigravity store membership without repeating component-wise
+/// `realpath` syscalls. Callers must use one `cwd` and one `MultiMatcher` per `namespace`.
+#[derive(Default)]
+pub(crate) struct StoreResolver {
+    parents: HashMap<PathBuf, Option<PathBuf>>,
+    stores: HashMap<String, HashMap<PathBuf, Option<usize>>>,
+}
+
+impl StoreResolver {
+    pub(crate) fn resolve_in<'m>(
+        &mut self,
+        matcher: &'m MultiMatcher<'_>,
+        namespace: &str,
+        path: &Path,
+    ) -> Option<&'m Path> {
+        if !matcher.has_antigravity_store() {
+            return None;
+        }
+        if let Some(index) = self.stores.get(namespace).and_then(|map| map.get(path)) {
+            return index.map(|i| matcher.matchers[i].store.as_path());
+        }
+        let index = matcher.antigravity_store_index(path, Some(&mut self.parents));
+        let map = if let Some(map) = self.stores.get_mut(namespace) {
+            map
+        } else {
+            self.stores.entry(namespace.to_owned()).or_default()
+        };
+        map.insert(path.to_path_buf(), index);
+        index.map(|i| matcher.matchers[i].store.as_path())
+    }
+}
+
+struct MatcherStore<'a> {
+    store: PathBuf,
+    normalized: PathBuf,
+    leaf_canonical_parent: Option<PathBuf>,
+    canonical: Option<PathBuf>,
+    matcher: slugline::ExclusionMatcher<'a>,
+}
+
+impl MatcherStore<'_> {
+    fn matches_lexical(&self, normalized_path: &Path) -> Option<usize> {
+        if self.store.as_os_str().is_empty() {
+            return None;
+        }
+        let direct = normalized_path
+            .starts_with(&self.normalized)
+            .then(|| self.normalized.components().count());
+        let via_parent = self.leaf_canonical_parent.as_deref().and_then(|leaf| {
+            normalized_path
+                .starts_with(leaf)
+                .then(|| leaf.components().count())
+        });
+        direct.max(via_parent)
+    }
+}
+
 pub(crate) struct MultiMatcher<'a> {
-    /// Each with its Antigravity folder.
-    matchers: Vec<(PathBuf, slugline::ExclusionMatcher<'a>)>,
+    /// Each with its Antigravity folder and resolved identity at construction time.
+    matchers: Vec<MatcherStore<'a>>,
     cache: Option<CacheBinding>,
+    cwd: PathBuf,
 }
 
 impl<'a> MultiMatcher<'a> {
     pub(crate) fn new(exclusions: &'a Exclusions, roots: &[Roots], cwd: &Path) -> Self {
-        Self::build(exclusions, roots, cwd, None)
+        let safe: Vec<Roots> = roots.iter().map(crate::roots::safe_matcher_root).collect();
+        Self::build_safe(exclusions, &safe, None, cwd, None)
     }
 
     pub(crate) fn cached(exclusions: &'a Exclusions, roots: &[Roots], cwd: &Path) -> Self {
         let safe: Vec<Roots> = roots.iter().map(crate::roots::safe_matcher_root).collect();
-        let cache = CacheBinding::SameCwd(Arc::new(MatchCache::new(exclusions, safe.clone(), cwd)));
-        Self::build_safe(exclusions, &safe, cwd, Some(cache))
+        let identities = resolve_identities(&safe, cwd);
+        let cache = CacheBinding::SameCwd(Arc::new(MatchCache::new(
+            exclusions,
+            safe.clone(),
+            identities.clone(),
+            cwd,
+        )));
+        Self::build_safe(exclusions, &safe, identities.as_deref(), cwd, Some(cache))
     }
 
+    #[cfg(test)]
     pub(crate) fn with_cache(
         exclusions: &'a Exclusions,
         roots: &[Roots],
@@ -178,40 +325,81 @@ impl<'a> MultiMatcher<'a> {
         cache: &Arc<MatchCache>,
     ) -> Self {
         let safe: Vec<Roots> = roots.iter().map(crate::roots::safe_matcher_root).collect();
-        let binding = cache.bind(exclusions, &safe, cwd);
-        Self::build_safe(exclusions, &safe, cwd, binding)
+        let identities = resolve_identities(&safe, cwd);
+        let binding = cache.bind_resolved(exclusions, &safe, cwd, identities.as_deref());
+        Self::build_safe(exclusions, &safe, identities.as_deref(), cwd, binding)
     }
 
-    fn build(
+    pub(crate) fn try_with_cache(
         exclusions: &'a Exclusions,
         roots: &[Roots],
         cwd: &Path,
-        cache: Option<CacheBinding>,
-    ) -> Self {
-        let matchers = roots
-            .iter()
-            .map(|root| {
-                let safe = crate::roots::safe_matcher_root(root);
-                (
-                    safe.antigravity_data.clone(),
-                    exclusions.matcher(&safe, cwd),
-                )
-            })
-            .collect();
-        Self { matchers, cache }
+        cache: &Arc<MatchCache>,
+    ) -> Option<Self> {
+        let safe: Vec<Roots> = roots.iter().map(crate::roots::safe_matcher_root).collect();
+        if cache.exclusions != *exclusions
+            || cache.roots != safe
+            || !(cache.cwd == cwd || cache.roots_absolute)
+        {
+            return None;
+        }
+        let identities = resolve_identities(&safe, cwd);
+        let binding = cache.bind_resolved(exclusions, &safe, cwd, identities.as_deref())?;
+        Some(Self::build_safe(
+            exclusions,
+            &safe,
+            identities.as_deref(),
+            cwd,
+            Some(binding),
+        ))
     }
 
     fn build_safe(
         exclusions: &'a Exclusions,
         roots: &[Roots],
+        identities: Option<&[Roots]>,
         cwd: &Path,
         cache: Option<CacheBinding>,
     ) -> Self {
         let matchers = roots
             .iter()
-            .map(|safe| (safe.antigravity_data.clone(), exclusions.matcher(safe, cwd)))
+            .enumerate()
+            .map(|(idx, safe)| {
+                let store = safe.antigravity_data.clone();
+                let normalized = if store.as_os_str().is_empty() {
+                    PathBuf::new()
+                } else {
+                    crate::paths::normalized(&store, cwd)
+                };
+                let leaf_canonical_parent = if store.as_os_str().is_empty() {
+                    None
+                } else {
+                    normalized.file_name().and_then(|name| {
+                        let parent = normalized.parent().filter(|p| !p.as_os_str().is_empty())?;
+                        Some(source_identity(parent, cwd).ok()?.join(name))
+                    })
+                };
+                let canonical = if store.as_os_str().is_empty() {
+                    None
+                } else if let Some(resolved) = identities {
+                    Some(resolved[idx].antigravity_data.clone())
+                } else {
+                    source_identity(&store, cwd).ok()
+                };
+                MatcherStore {
+                    store,
+                    normalized,
+                    leaf_canonical_parent,
+                    canonical,
+                    matcher: exclusions.matcher(safe, cwd),
+                }
+            })
             .collect();
-        Self { matchers, cache }
+        Self {
+            matchers,
+            cache,
+            cwd: cwd.to_path_buf(),
+        }
     }
 
     pub(crate) fn cache(&self) -> Option<Arc<MatchCache>> {
@@ -231,8 +419,8 @@ impl<'a> MultiMatcher<'a> {
         let found = self
             .matchers
             .iter()
-            .fold(Exclusions::default(), |acc, (_, matcher)| {
-                acc.union(matcher.matching(key, dependencies))
+            .fold(Exclusions::default(), |acc, entry| {
+                acc.union(entry.matcher.matching(key, dependencies))
             });
         if let Some(cache) = cache {
             cache.insert(key, dependencies, &found);
@@ -240,13 +428,63 @@ impl<'a> MultiMatcher<'a> {
         found
     }
 
-    /// The innermost Antigravity folder that holds `path`.
-    pub(crate) fn antigravity_store(&self, path: &Path) -> Option<&Path> {
+    fn has_antigravity_store(&self) -> bool {
         self.matchers
             .iter()
-            .map(|(store, _)| store.as_path())
-            .filter(|store| !store.as_os_str().is_empty() && path.starts_with(store))
-            .max_by_key(|store| store.components().count())
+            .any(|entry| !entry.store.as_os_str().is_empty())
+    }
+
+    fn antigravity_store_index(
+        &self,
+        path: &Path,
+        parents: Option<&mut HashMap<PathBuf, Option<PathBuf>>>,
+    ) -> Option<usize> {
+        if !self.has_antigravity_store() {
+            return None;
+        }
+        let resolved = resolve_with_parents(path, &self.cwd, parents)?;
+        let normalized_path = crate::paths::normalized(path, &self.cwd);
+        let innermost_lexical = self
+            .matchers
+            .iter()
+            .filter_map(|entry| {
+                entry
+                    .matches_lexical(&normalized_path)
+                    .map(|depth| (depth, entry))
+            })
+            .max_by_key(|(depth, _)| *depth)
+            .map(|(_, entry)| entry);
+        if let Some(entry) = innermost_lexical
+            && entry
+                .canonical
+                .as_deref()
+                .is_none_or(|canonical| !resolved.starts_with(canonical))
+        {
+            return None;
+        }
+        self.matchers
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| {
+                !entry.store.as_os_str().is_empty()
+                    && entry
+                        .canonical
+                        .as_deref()
+                        .is_some_and(|canonical| resolved.starts_with(canonical))
+            })
+            .max_by_key(|(_, entry)| {
+                entry
+                    .canonical
+                    .as_deref()
+                    .map_or(0, |canonical| canonical.components().count())
+            })
+            .map(|(idx, _)| idx)
+    }
+
+    /// The innermost Antigravity folder that holds `path`.
+    pub(crate) fn antigravity_store(&self, path: &Path) -> Option<&Path> {
+        self.antigravity_store_index(path, None)
+            .map(|idx| self.matchers[idx].store.as_path())
     }
 
     /// The entries that cover the conversation in the folder that holds `source`. Another folder can
@@ -259,29 +497,29 @@ impl<'a> MultiMatcher<'a> {
     pub(crate) fn matching_in(&self, store: Option<&Path>, key: &SessionKey) -> Exclusions {
         self.matchers
             .iter()
-            .filter(|(own, _)| store.is_none_or(|store| own == store))
-            .fold(Exclusions::default(), |acc, (_, matcher)| {
-                acc.union(matcher.matching(key, &[]))
+            .filter(|entry| store.is_none_or(|store| entry.store == store))
+            .fold(Exclusions::default(), |acc, entry| {
+                acc.union(entry.matcher.matching(key, &[]))
             })
     }
 
     /// Whether Slugline leaves out the summaries that all conversations of a folder share. It does so
     /// too if the folder for its database copies is listed.
     pub(crate) fn hides_antigravity_summaries(&self, staging: &Path) -> bool {
-        self.matchers.iter().any(|(store, matcher)| {
-            let mut paths = sqlite::dependencies(&store.join("conversation_summaries.db"));
+        self.matchers.iter().any(|entry| {
+            let mut paths = sqlite::dependencies(&entry.store.join("conversation_summaries.db"));
             paths.push(staging.to_path_buf());
             paths
                 .iter()
-                .any(|path| !matcher.matching_path(path).is_empty())
+                .any(|path| !entry.matcher.matching_path(path).is_empty())
         })
     }
 
     pub(crate) fn matching_path(&self, path: &Path) -> Exclusions {
         self.matchers
             .iter()
-            .fold(Exclusions::default(), |acc, (_, matcher)| {
-                acc.union(matcher.matching_path(path))
+            .fold(Exclusions::default(), |acc, entry| {
+                acc.union(entry.matcher.matching_path(path))
             })
     }
 }
@@ -912,5 +1150,281 @@ mod tests {
             .unwrap();
         assert!(cache.matches_scope(&policy, &roots, Path::new("/a")));
         assert!(!cache.matches_scope(&policy, &roots, Path::new("/b")));
+    }
+
+    fn antigravity_db(store: &Path, id: &str) -> PathBuf {
+        let db = store.join("conversations").join(format!("{id}.db"));
+        fs::create_dir_all(db.parent().unwrap()).unwrap();
+        fs::write(&db, "").unwrap();
+        db
+    }
+
+    fn antigravity_roots(store: &Path) -> Roots {
+        let mut roots = context(store).roots;
+        roots.antigravity_data = store.to_path_buf();
+        roots
+    }
+
+    #[test]
+    fn match_cache_requires_literal_roots_and_rejects_flipped_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(dir.path()).unwrap();
+        let real_a = base.join("real-a");
+        let real_b = base.join("real-b");
+        let link = base.join("link");
+        let db_a = antigravity_db(&real_a, "twin");
+        let db_b = antigravity_db(&real_b, "twin");
+        symlink(&real_a, &link).unwrap();
+
+        let key = SessionKey {
+            agent: Agent::Antigravity,
+            id: "twin".into(),
+        };
+        let policy = list(&[], &[&db_b]);
+        let canon_roots = [antigravity_roots(&real_a)];
+        let link_roots = [antigravity_roots(&link)];
+        let link_db = link.join("conversations/twin.db");
+
+        let canon_matcher = MultiMatcher::cached(&policy, &canon_roots, Path::new("/"));
+        assert!(
+            canon_matcher
+                .matching(&key, std::slice::from_ref(&db_a))
+                .is_empty()
+        );
+        let canon_cache = canon_matcher.cache().unwrap();
+        assert!(!canon_cache.matches_scope(&policy, &link_roots, &base));
+        assert!(MultiMatcher::try_with_cache(&policy, &link_roots, &base, &canon_cache).is_none());
+
+        let link_matcher = MultiMatcher::cached(&policy, &link_roots, &base);
+        assert!(
+            link_matcher
+                .matching(&key, std::slice::from_ref(&link_db))
+                .is_empty()
+        );
+        let link_cache = link_matcher.cache().unwrap();
+        assert!(link_cache.matches_scope(&policy, &link_roots, &base));
+        assert!(MultiMatcher::try_with_cache(&policy, &link_roots, &base, &link_cache).is_some());
+        assert!(!link_cache.matches_scope(&policy, &canon_roots, Path::new("/")));
+        assert!(
+            MultiMatcher::try_with_cache(&policy, &canon_roots, Path::new("/"), &link_cache)
+                .is_none()
+        );
+
+        fs::remove_file(&link).unwrap();
+        symlink(&real_b, &link).unwrap();
+
+        assert!(!link_cache.matches_scope(&policy, &link_roots, &base));
+        assert!(MultiMatcher::try_with_cache(&policy, &link_roots, &base, &link_cache).is_none());
+        let after_flip = MultiMatcher::with_cache(&policy, &link_roots, &base, &link_cache);
+        assert!(after_flip.cache().is_none());
+        assert_eq!(after_flip.matching(&key, &[link_db]), policy);
+    }
+
+    #[test]
+    fn antigravity_store_resolves_symlinked_roots_and_rejects_flips_and_archives() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(dir.path()).unwrap();
+        let real_a = base.join("real-a");
+        let real_b = base.join("real-b");
+        let other = base.join("other");
+        let archive = base.join("archive");
+        let link_a = base.join("link-a");
+        let link_b = base.join("link-b");
+        let dir_link = base.join("dir-link");
+        let _ = antigravity_db(&real_a, "twin");
+        let _ = antigravity_db(&real_b, "twin");
+        let _ = antigravity_db(&other, "twin");
+        let arch_db = antigravity_db(&archive, "twin");
+        symlink(&real_a, &link_a).unwrap();
+        symlink(&real_b, &link_b).unwrap();
+        symlink(&base, &dir_link).unwrap();
+
+        let canon_roots = [antigravity_roots(&real_a), antigravity_roots(&real_b)];
+        let link_roots = [antigravity_roots(&link_a), antigravity_roots(&link_b)];
+        let empty = Exclusions::default();
+        let canon = MultiMatcher::new(&empty, &canon_roots, Path::new("/"));
+        let lexical = MultiMatcher::new(&empty, &link_roots, &base);
+        let relative = MultiMatcher::new(
+            &empty,
+            &[
+                antigravity_roots(Path::new("link-a")),
+                antigravity_roots(&real_b),
+            ],
+            &base,
+        );
+        let dotdot = MultiMatcher::new(
+            &empty,
+            &[
+                antigravity_roots(&base.join("real-a/../link-a")),
+                antigravity_roots(&real_b),
+            ],
+            &base,
+        );
+        let parent_sym = MultiMatcher::new(
+            &empty,
+            &[
+                antigravity_roots(&dir_link.join("link-a")),
+                antigravity_roots(&real_b),
+            ],
+            &base,
+        );
+
+        let first_link_db = link_a.join("conversations/twin.db");
+        let second_link_db = link_b.join("conversations/twin.db");
+        assert_eq!(
+            canon.antigravity_store(&first_link_db),
+            Some(real_a.as_path())
+        );
+        assert_eq!(
+            canon.antigravity_store(&second_link_db),
+            Some(real_b.as_path())
+        );
+        assert_eq!(canon.antigravity_store(&arch_db), None);
+        assert_eq!(
+            lexical.antigravity_store(&first_link_db),
+            Some(link_a.as_path())
+        );
+        assert_eq!(
+            lexical.antigravity_store(&real_a.join("conversations/twin.db")),
+            Some(link_a.as_path())
+        );
+        assert_eq!(lexical.antigravity_store(&arch_db), None);
+
+        fs::remove_file(&link_a).unwrap();
+        symlink(&other, &link_a).unwrap();
+        assert_eq!(canon.antigravity_store(&first_link_db), None);
+        assert_eq!(lexical.antigravity_store(&first_link_db), None);
+
+        fs::remove_file(&link_a).unwrap();
+        symlink(&real_b, &link_a).unwrap();
+        assert_eq!(
+            canon.antigravity_store(&first_link_db),
+            Some(real_b.as_path())
+        );
+        assert_eq!(lexical.antigravity_store(&first_link_db), None);
+        assert_eq!(relative.antigravity_store(&first_link_db), None);
+        assert_eq!(dotdot.antigravity_store(&first_link_db), None);
+        assert_eq!(parent_sym.antigravity_store(&first_link_db), None);
+        assert_eq!(
+            lexical.antigravity_store(Path::new("link-a/conversations/twin.db")),
+            None
+        );
+
+        fs::remove_dir_all(real_a.join("conversations")).unwrap();
+        symlink(other.join("conversations"), real_a.join("conversations")).unwrap();
+        assert_eq!(
+            canon.antigravity_store(&real_a.join("conversations/twin.db")),
+            None
+        );
+    }
+
+    #[test]
+    fn antigravity_store_ranks_matched_prefix_depth_on_nested_flip() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(dir.path()).unwrap();
+        let outer_real = base.join("outer-real");
+        let deep_b = base.join("deep-a/b");
+        let deep_c = deep_b.join("c");
+        let inner_dir = outer_real.join("inner");
+        let other_inner = outer_real.join("other");
+        let _ = antigravity_db(&inner_dir, "nested");
+        let _ = antigravity_db(&other_inner, "nested");
+        fs::create_dir_all(&deep_b).unwrap();
+        symlink(&base, &deep_c).unwrap();
+        let empty = Exclusions::default();
+        let nested_matcher = MultiMatcher::new(
+            &empty,
+            &[
+                antigravity_roots(&deep_c.join("outer-real")),
+                antigravity_roots(&inner_dir),
+            ],
+            &base,
+        );
+        let nested_db = inner_dir.join("conversations/nested.db");
+        assert_eq!(
+            nested_matcher.antigravity_store(&nested_db),
+            Some(inner_dir.as_path())
+        );
+        fs::remove_dir_all(&inner_dir).unwrap();
+        symlink(&other_inner, &inner_dir).unwrap();
+        assert_eq!(nested_matcher.antigravity_store(&nested_db), None);
+    }
+
+    #[test]
+    fn antigravity_store_distinguishes_two_symlinked_stores_with_same_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(dir.path()).unwrap();
+        let real_a = base.join("real-a");
+        let real_b = base.join("real-b");
+        let archive = base.join("archive");
+        let link_a = base.join("link-a");
+        let link_b = base.join("link-b");
+        let db_a = antigravity_db(&real_a, "twin");
+        let _ = antigravity_db(&real_b, "twin");
+        let arch_db = antigravity_db(&archive, "twin");
+        symlink(&real_a, &link_a).unwrap();
+        symlink(&real_b, &link_b).unwrap();
+
+        let policy = list(&[], &[&db_a]);
+        let canon_roots = [antigravity_roots(&real_a), antigravity_roots(&real_b)];
+        let link_roots = [antigravity_roots(&link_a), antigravity_roots(&link_b)];
+        let key = SessionKey {
+            agent: Agent::Antigravity,
+            id: "twin".into(),
+        };
+
+        for matcher in [
+            MultiMatcher::new(&policy, &canon_roots, Path::new("/")),
+            MultiMatcher::new(&policy, &link_roots, &base),
+        ] {
+            assert_eq!(
+                matcher.matching_beside(&link_a.join("conversations/twin.db"), &key),
+                policy
+            );
+            assert!(
+                matcher
+                    .matching_beside(&link_b.join("conversations/twin.db"), &key)
+                    .is_empty()
+            );
+            assert_eq!(matcher.matching_beside(&arch_db, &key), policy);
+        }
+    }
+
+    #[test]
+    fn store_resolver_catches_leaf_symlinks_and_trailing_slashes() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(dir.path()).unwrap();
+        let real = base.join("real");
+        let outside = base.join("outside");
+        let link = base.join("link");
+        let db = antigravity_db(&real, "ok");
+        let outside_db = antigravity_db(&outside, "escaped");
+        let leaf_link = real.join("conversations/escaped.db");
+        symlink(&outside_db, &leaf_link).unwrap();
+        let dir_link = real.join("conversations/sub");
+        symlink(&outside, &dir_link).unwrap();
+        symlink(&real, &link).unwrap();
+
+        let empty = Exclusions::default();
+        let matcher = MultiMatcher::new(&empty, &[antigravity_roots(&real)], Path::new("/"));
+        let mut resolver = StoreResolver::default();
+        let link_ok = link.join("conversations/ok.db");
+        let missing = link.join("conversations/missing.db");
+        let trailing = PathBuf::from(format!("{}/", dir_link.display()));
+
+        assert_eq!(
+            resolver.resolve_in(&matcher, "ns", &link_ok),
+            Some(real.as_path())
+        );
+        assert_eq!(
+            resolver.resolve_in(&matcher, "ns", &db),
+            Some(real.as_path())
+        );
+        assert_eq!(
+            resolver.resolve_in(&matcher, "ns", &missing),
+            Some(real.as_path())
+        );
+        assert_eq!(resolver.resolve_in(&matcher, "ns", &leaf_link), None);
+        assert_eq!(resolver.resolve_in(&matcher, "ns", &trailing), None);
     }
 }
