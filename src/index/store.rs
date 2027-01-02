@@ -8,7 +8,8 @@ use super::{
 use crate::{
     Agent, CachedSource, Coverage, Diagnostic, DiscoveryCache, Entry, EntryFilter, Error, Kind,
     RawSession, Result, Searchable, Session, SessionKey, SourceState, TitleOrigin,
-    exclude::MultiMatcher, sources::ConversationLinks,
+    exclude::{MultiMatcher, StoreResolver},
+    sources::ConversationLinks,
 };
 use rusqlite::{Connection, OptionalExtension, Row, params, types::ValueRef};
 use serde::{Deserialize, Serialize};
@@ -611,10 +612,17 @@ impl AntigravityRow<'_> {
         self.dependencies == [Path::new(self.source)]
     }
 
-    fn has_hidden_parent(&self, matcher: Option<&MultiMatcher<'_>>, staging: &Path) -> bool {
+    fn has_hidden_parent(
+        &self,
+        matcher: Option<&MultiMatcher<'_>>,
+        namespace: &str,
+        staging: &Path,
+        resolver: &mut StoreResolver,
+    ) -> bool {
         self.parent.zip(matcher).is_some_and(|(parent, matcher)| {
+            let store = resolver.resolve_in(matcher, namespace, Path::new(self.source));
             !matcher
-                .matching_beside(Path::new(self.source), &links::conversation(parent.into()))
+                .matching_in(store, &links::conversation(parent.into()))
                 .is_empty()
                 || self.archived() && matcher.hides_antigravity_summaries(staging)
         })
@@ -647,8 +655,13 @@ fn hidden_conversations<'a>(
     exclusions: &crate::Exclusions,
     matcher: &MultiMatcher<'_>,
     rows: impl IntoIterator<Item = &'a links::Row>,
+    stores: &mut StoreResolver,
 ) -> Result<Hidden> {
-    let store = |_: &str, path: &Path| matcher.antigravity_store(path).map(Path::to_path_buf);
+    let store = |_: &str, path: &Path| {
+        stores
+            .resolve_in(matcher, namespace, path)
+            .map(Path::to_path_buf)
+    };
     Ok(Lineages::load(connection, Some(namespace), rows, store)?.hidden(exclusions))
 }
 
@@ -699,7 +712,16 @@ pub(super) fn cache_with(
     let exclusions = &index.context.exclusions;
     let mut lists = EarlierLists::new(connection, exclusions);
     let mut hidden = Hidden::default();
-    let links = load_cache_links(connection, index, agent, namespace, matcher, &mut hidden)?;
+    let mut resolver = StoreResolver::default();
+    let links = load_cache_links(
+        connection,
+        index,
+        agent,
+        namespace,
+        matcher,
+        &mut hidden,
+        &mut resolver,
+    )?;
     let mut statement = connection.prepare(&cache_sql(agent))?;
     let mut rows = statement.query(params![
         namespace,
@@ -738,6 +760,7 @@ pub(super) fn cache_with(
                 (&policy, change, stored, &diagnostics),
                 matcher,
                 &mut lists,
+                &mut resolver,
             )? {
                 continue;
             }
@@ -750,7 +773,8 @@ pub(super) fn cache_with(
             continue;
         }
         if index.checks_ancestry(agent) {
-            let store = matcher.and_then(|matcher| matcher.antigravity_store(Path::new(&source)));
+            let store = matcher
+                .and_then(|matcher| resolver.resolve_in(matcher, namespace, Path::new(&source)));
             if !hidden.matching(namespace, store, &key.id)?.is_empty() {
                 continue;
             }
@@ -788,6 +812,7 @@ fn load_cache_links(
     namespace: &str,
     matcher: Option<&MultiMatcher<'_>>,
     hidden: &mut Hidden,
+    resolver: &mut StoreResolver,
 ) -> Result<Option<BTreeMap<PathBuf, ConversationLinks>>> {
     let Some(matcher) = matcher.filter(|_| agent == Agent::Antigravity) else {
         return Ok(None);
@@ -800,6 +825,7 @@ fn load_cache_links(
             &index.context.exclusions,
             matcher,
             &stored,
+            resolver,
         )?;
     }
     Ok(Some(links::by_database(stored)))
@@ -811,6 +837,7 @@ fn admits_other_list(
     (policy, change, stored, diagnostics): (&str, ListChange, AntigravityRow<'_>, &[Diagnostic]),
     matcher: Option<&MultiMatcher<'_>>,
     lists: &mut EarlierLists<'_>,
+    resolver: &mut StoreResolver,
 ) -> Result<bool> {
     if diagnostics
         .iter()
@@ -821,11 +848,12 @@ fn admits_other_list(
     if agent != Agent::Antigravity {
         return Ok(true);
     }
-    let masked = lists
-        .antigravity_matches(index.namespace_for(agent), policy)?
-        .masked;
-    Ok(!stored.has_hidden_parent(matcher, &index.staging.path)
-        && stored.independent_of(change, masked))
+    let namespace = index.namespace_for(agent);
+    let masked = lists.antigravity_matches(namespace, policy)?.masked;
+    Ok(
+        !stored.has_hidden_parent(matcher, namespace, &index.staging.path, resolver)
+            && stored.independent_of(change, masked),
+    )
 }
 
 fn names_listed_file(diagnostic: &Diagnostic, matcher: Option<&MultiMatcher<'_>>) -> bool {
@@ -1604,6 +1632,7 @@ impl IndexSession {
             "SELECT x.metadata,s.dependencies,s.policy FROM sessions x {VISIBLE} AND x.agent=?2 ORDER BY x.id"
         );
         let mut statement = self.connection.prepare(&sql)?;
+        let mut stores = StoreResolver::default();
         for agent in Agent::ALL {
             if !self.readable(agent) {
                 continue;
@@ -1611,7 +1640,7 @@ impl IndexSession {
             let mut rows = statement.query((self.namespace_for(agent), agent.as_str()))?;
             while let Some(row) = rows.next()? {
                 let session: Session = decode(&row.get::<_, String>(0)?)?;
-                if !self.withholds(&session, row, matcher)? {
+                if !self.withholds(&session, row, matcher, &mut stores)? {
                     emit(session)?;
                 }
             }
@@ -1648,7 +1677,8 @@ impl IndexSession {
             return Ok(None);
         };
         let session: Session = decode(&row.get::<_, String>(0)?)?;
-        if self.withholds(&session, row, matcher)? {
+        let mut stores = StoreResolver::default();
+        if self.withholds(&session, row, matcher, &mut stores)? {
             return Ok(None);
         }
         let same_policy = row.get::<_, String>(2)? == self.policy;
@@ -1669,16 +1699,11 @@ impl IndexSession {
             return None;
         }
         let mut cached = self.match_cache.borrow_mut();
-        if let Some(cache) = cached
-            .as_ref()
-            .filter(|cache| cache.matches_scope(&ctx.exclusions, &self.matcher_roots, &ctx.cwd))
+        if let Some(cache) = cached.as_ref()
+            && let Some(matcher) =
+                MultiMatcher::try_with_cache(&ctx.exclusions, &self.matcher_roots, &ctx.cwd, cache)
         {
-            return Some(MultiMatcher::with_cache(
-                &ctx.exclusions,
-                &self.matcher_roots,
-                &ctx.cwd,
-                cache,
-            ));
+            return Some(matcher);
         }
         let matcher = MultiMatcher::cached(&ctx.exclusions, &self.matcher_roots, &ctx.cwd);
         *cached = matcher.cache();
@@ -1689,16 +1714,24 @@ impl IndexSession {
         &self,
         session: &Session,
         matcher: &MultiMatcher<'_>,
+        stores: &mut StoreResolver,
     ) -> Result<crate::Exclusions> {
         let namespace = self.namespace_for(Agent::Antigravity);
-        let store = matcher.antigravity_store(Path::new(&session.source));
+        let store = stores.resolve_in(matcher, namespace, Path::new(&session.source));
         let mut cached = self.hidden.borrow_mut();
         if let Some(hidden) = cached.as_ref() {
             return hidden.matching(namespace, store, &session.key.id);
         }
         let rows = links::rows(&self.connection, Some(namespace))?;
         let exclusions = &self.context.exclusions;
-        let hidden = hidden_conversations(&self.connection, namespace, exclusions, matcher, &rows)?;
+        let hidden = hidden_conversations(
+            &self.connection,
+            namespace,
+            exclusions,
+            matcher,
+            &rows,
+            stores,
+        )?;
         let matching = hidden.matching(namespace, store, &session.key.id)?;
         *cached = Some(hidden);
         Ok(matching)
@@ -1723,6 +1756,7 @@ impl IndexSession {
         session: &Session,
         row: &Row<'_>,
         matcher: Option<&MultiMatcher<'_>>,
+        stores: &mut StoreResolver,
     ) -> Result<bool> {
         let Some(matcher) = matcher else {
             return Ok(false);
@@ -1732,12 +1766,17 @@ impl IndexSession {
         let mut matching = matcher.matching(key, &dependencies);
         let ancestry = self.checks_ancestry(key.agent);
         if ancestry {
-            matching = matching.union(self.matching_ancestor(session, matcher)?);
+            matching = matching.union(self.matching_ancestor(session, matcher, stores)?);
         }
         if key.agent == Agent::Antigravity
             && let Some(parent) = session.parent.as_ref()
         {
-            matching = matching.union(matcher.matching_beside(Path::new(&session.source), parent));
+            let store = stores.resolve_in(
+                matcher,
+                self.namespace_for(Agent::Antigravity),
+                Path::new(&session.source),
+            );
+            matching = matching.union(matcher.matching_in(store, parent));
         }
         let withheld = !matching.is_empty();
         self.matches.borrow_mut().add_entries(&matching);

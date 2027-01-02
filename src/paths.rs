@@ -115,6 +115,9 @@ fn canonical_path(path: &Path, cwd: &Path, source: bool) -> Result<PathBuf> {
     } else {
         cwd.join(path)
     };
+    if let Ok(resolved) = fs::canonicalize(&absolute) {
+        return Ok(resolved);
+    }
     let mut resolved = PathBuf::new();
     for component in absolute.components() {
         match component {

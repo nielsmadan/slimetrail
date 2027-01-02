@@ -44,8 +44,8 @@ struct Lineage {
     indexed: bool,
 }
 
-/// `None` for a file outside every folder, such as an archived copy or one whose path leads through
-/// a symbolic link.
+/// `None` for a file outside every folder, such as an archived copy or one redirected through a
+/// symbolic link.
 type Store = Option<PathBuf>;
 
 /// Slugline shows no text of a conversation with more ancestors than this.
@@ -60,7 +60,7 @@ impl Lineages {
         connection: &Connection,
         namespace: Option<&str>,
         rows: impl IntoIterator<Item = &'a Row>,
-        store: impl Fn(&str, &Path) -> Store,
+        store: impl FnMut(&str, &Path) -> Store,
     ) -> Result<Self> {
         Ok(Self::new(indexed(connection, namespace)?, rows, store))
     }
@@ -68,7 +68,7 @@ impl Lineages {
     fn new<'a>(
         sessions: Vec<Indexed>,
         rows: impl IntoIterator<Item = &'a Row>,
-        store: impl Fn(&str, &Path) -> Store,
+        mut store: impl FnMut(&str, &Path) -> Store,
     ) -> Self {
         let mut all = Self::default();
         for row in rows {

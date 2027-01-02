@@ -227,10 +227,27 @@ impl IndexSession {
         if std::fs::symlink_metadata(&staging).is_ok() {
             lock::directory(&staging)?;
         }
+        let mut context = ctx.clone();
+        context.roots = ctx.reader_roots();
+        context.index_dir.clone_from(&directory);
+        let matcher_roots = resolved.matcher_roots(&context);
+        let caller = scrub::CallerScope {
+            namespace: &namespaces.context,
+            roots: &matcher_roots,
+            cwd: &context.cwd,
+        };
         let mut matches = Matches::default();
         let (lease, clearing, match_caches) = loop {
             let started = Instant::now();
-            let ensured = scrub::ensure(ctx, &resolved, &directory, limits, observer, drops)?;
+            let ensured = scrub::ensure(
+                ctx,
+                &resolved,
+                &directory,
+                limits,
+                observer,
+                drops,
+                Some(caller),
+            )?;
             matches.add_entries(&ensured.matching);
             hooks::reached("ensured");
             let wait = limits.after(started.elapsed()).lock_wait();
@@ -248,10 +265,6 @@ impl IndexSession {
         let owned = lock::Staging::create(&staging)?;
         lock::sweep(&staging, &owned.path)?;
         let connection = schema::read(&directory, &namespaces)?;
-        let mut context = ctx.clone();
-        context.roots = ctx.reader_roots();
-        context.index_dir = directory;
-        let matcher_roots = resolved.matcher_roots(&context);
         let (match_cache, match_cache_seq) = match_caches
             .and_then(|(seq, caches)| {
                 (schema::refresh_seq(&connection).ok() == Some(seq))
@@ -974,6 +987,54 @@ mod tests {
         assert!(reopened.match_cache.borrow().is_some());
         reopened.unpin().unwrap();
         assert!(reopened.match_cache.borrow().is_none());
+    }
+
+    #[test]
+    fn standing_clear_cache_handoff_hits_for_symlinked_root_and_rejects_flip() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(dir.path()).unwrap();
+        let real_home = base.join("real-home");
+        let other_home = base.join("other-home");
+        let link_home = base.join("link-home");
+        let index_dir = base.join("index");
+        fs::create_dir_all(&real_home).unwrap();
+        fs::create_dir_all(&other_home).unwrap();
+        std::os::unix::fs::symlink(&real_home, &link_home).unwrap();
+
+        let _ = devin_fixture(&real_home);
+        let ctx = crate::testing::context_at(&link_home)
+            .index_dir(index_dir)
+            .build()
+            .with_exclusions(
+                crate::Exclusions::parse(
+                    br#"{"version": 1, "sessions": ["claude:hidden"], "paths": []}"#,
+                )
+                .unwrap(),
+            );
+        let agents = BTreeSet::from([Agent::Devin]);
+        let mut initial = IndexSession::open(&ctx).unwrap();
+        initial.refresh(&agents, &RefreshOptions::QUERY).unwrap();
+        drop(initial);
+
+        let reopened = IndexSession::open(&ctx).unwrap();
+        let handed_off = reopened
+            .match_cache
+            .borrow()
+            .clone()
+            .expect("Standing::Clear cache should hand off across symlinked root");
+        assert!(reopened.unpinned_matcher().unwrap().cache().is_some());
+        let same = reopened.match_cache.borrow().clone().unwrap();
+        assert!(Arc::ptr_eq(&handed_off, &same));
+
+        fs::remove_file(&link_home).unwrap();
+        std::os::unix::fs::symlink(&other_home, &link_home).unwrap();
+        assert!(reopened.unpinned_matcher().unwrap().cache().is_some());
+        let replaced = reopened.match_cache.borrow().clone().unwrap();
+        assert!(!Arc::ptr_eq(&handed_off, &replaced));
+        drop(reopened);
+
+        let after_flip_open = IndexSession::open(&ctx).unwrap();
+        assert!(after_flip_open.match_cache.borrow().is_none());
     }
 
     #[test]

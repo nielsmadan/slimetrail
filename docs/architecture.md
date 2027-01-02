@@ -209,14 +209,25 @@ across all resolved store roots) to discovered keys and dependencies. Within one
 `IndexSession` shares a single `MultiMatcher` across `visit_sessions_with`, `store::cache_with`,
 `keepable`, and `inventory` (and similarly across all agents during `refresh::plan`, plus across
 `timeline` event and session reads), backed by an in-memory `MatchCache` bound once per matcher
-construction to the full `Exclusions` (including recorded file identities), the
-`safe_matcher_root`-adjusted store roots, and the working directory (falling back to checking
-`dependencies` are all absolute when the roots are absolute and `cwd` differs). Each lookup checks
-the exact `(SessionKey, dependencies)` tuple. On the `Standing::Clear` fast path, `scrub::ensure`
-passes its `MatchCache` instances with their `refresh_seq` to `IndexSession`, which retains the
-one cache whose stored roots match `matcher_roots` literally (and whose `refresh_seq` has not
-advanced); non-canonical paths and per-agent `[stores]` namespaces miss that handoff and build a
-fresh cache for the operation. `IndexSession` clears `match_cache` on `unpin()`, when releasing its
+construction to the full `Exclusions` (including recorded file identities), the literal
+`safe_matcher_root`-adjusted store roots, their `source_identity`-resolved identities captured at
+construction time, and the working directory (falling back to checking `dependencies` are all
+absolute when the roots are absolute and `cwd` differs). Each lookup checks the exact
+`(SessionKey, dependencies)` tuple, and `matches_scope`/`try_with_cache` require both literal root
+equality (so Slugline's lexical `store.path` and `roots` checks stay exact) and matching current
+`source_identity` values (so any symlink flip invalidates reuse even when the lexical path is
+unchanged). On the `Standing::Clear` fast path, `scrub::ensure` passes the caller's
+`CallerScope` (`namespace`, `matcher_roots`, `cwd`) so `guard_for_caller` builds the legacy
+namespace's guard from `matcher_roots` when their `source_identity` matches `meta.roots` and hands
+that `MatchCache` off to `IndexSession` when `refresh_seq` has not advanced; per-agent `[stores]`
+namespaces whose root shapes differ from `matcher_roots` still miss that handoff and build a fresh
+cache for the operation. `MultiMatcher::antigravity_store` compares the current `source_identity`
+of the queried path against the construction-time identities of each store (normalizing both the
+path and each store against `cwd`, and rejecting paths whose innermost lexical or parent-resolved
+store no longer matches canonically, while returning `None` for archived copies outside all
+stores). Hot passes in `scrub` and `store` use a pass-local `StoreResolver` (single `cwd`, one
+`MultiMatcher` per namespace) that caches resolved parent directories and checks `symlink_metadata`
+per leaf file so repeated lookups do not repeat full component-wise canonicalization. `IndexSession` clears `match_cache` on `unpin()`, when releasing its
 lease or reopening during lock waits, after `estimate()`, when `refresh_from` finishes, and before
 replanning `Inventory::Released` agents; `rediscover` and `exact` retries clear the cache and
 re-check uncached, and `Matches::describe` skips building a matcher when `self.entries` is empty or

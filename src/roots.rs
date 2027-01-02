@@ -50,6 +50,53 @@ pub(crate) fn safe_matcher_root(root: &Roots) -> Roots {
     }
 }
 
+fn root_path_identity(path: &Path, cwd: &Path) -> Result<PathBuf> {
+    if path.as_os_str().is_empty()
+        || path == Path::new(DISABLED_CURSOR_CHATS)
+        || path == Path::new(DISABLED_CODEX_TITLE_INDEX)
+    {
+        Ok(path.to_path_buf())
+    } else {
+        crate::paths::source_identity(path, cwd)
+    }
+}
+
+pub(crate) fn matcher_root_identity(root: &Roots, cwd: &Path) -> Result<Roots> {
+    let Roots {
+        claude_projects,
+        codex_sessions,
+        codex_archived_sessions,
+        codex_session_index,
+        cursor_projects,
+        cursor_chats,
+        devin_sessions_db,
+        droid_sessions,
+        opencode_db,
+        opencode_legacy_storage,
+        pi_sessions,
+        archive,
+        antigravity_data,
+    } = root;
+    Ok(Roots {
+        claude_projects: root_path_identity(claude_projects, cwd)?,
+        codex_sessions: root_path_identity(codex_sessions, cwd)?,
+        codex_archived_sessions: root_path_identity(codex_archived_sessions, cwd)?,
+        codex_session_index: root_path_identity(codex_session_index, cwd)?,
+        cursor_projects: root_path_identity(cursor_projects, cwd)?,
+        cursor_chats: root_path_identity(cursor_chats, cwd)?,
+        devin_sessions_db: root_path_identity(devin_sessions_db, cwd)?,
+        droid_sessions: root_path_identity(droid_sessions, cwd)?,
+        opencode_db: root_path_identity(opencode_db, cwd)?,
+        opencode_legacy_storage: root_path_identity(opencode_legacy_storage, cwd)?,
+        pi_sessions: root_path_identity(pi_sessions, cwd)?,
+        archive: archive
+            .as_deref()
+            .map(|path| root_path_identity(path, cwd))
+            .transpose()?,
+        antigravity_data: root_path_identity(antigravity_data, cwd)?,
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub(crate) struct CodexRoot {
     sessions: PathBuf,

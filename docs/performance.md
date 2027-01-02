@@ -184,7 +184,7 @@ A warm search over unchanged sessions with an exclusion list checks rows against
 `inventory`. Sharing one `MultiMatcher` and `MatchCache` across those passes cuts
 `MultiMatcher` constructions from 19 to 2 on a default single-store index (when no unmatched path
 entries remain) and reuses the `scrub`
-pass's `(SessionKey, dependencies)` results when the stored roots match literally (3,585 of 4,780
+pass's `(SessionKey, dependencies)` results when the stored root identities match (3,585 of 4,780
 calls hit the cache on 1,195 visible sessions).
 
 Interleaved median times for warm `search --scope all --max-snippets 0 --max-results 5` over
@@ -218,6 +218,23 @@ What remains on Antigravity is the single `scrub::standing` matching pass (about
 and 273 ms for 5 paths at 1,200 sessions, dominated by `lstat` and companion checks inside
 Slugline's `ExclusionMatcher`) and Slugline's discovery pass (about 166 ms for 5 IDs and 206 ms
 for 5 paths, compared with ~83 ms without a list).
+
+Passing the caller's `matcher_roots` into `scrub::ensure`'s `Standing::Clear` check when their
+`source_identity` matches `meta.roots` (while keeping literal root equality plus current-identity
+checks in `MatchCache`), and resolving `MultiMatcher::antigravity_store` by `source_identity`
+through a pass-local `StoreResolver`, restores the cache handoff and per-store lookup for
+symlinked store roots. Median warm search times on 1,200 synthetic Antigravity sessions
+(2027-01-02; separate corpus and run from the table above; 5 runs after 2 warmups; sibling symlink
+inside `mktemp -d`; `none` reflects lower background load on the final run):
+
+| Root | List | Before | After |
+|---|---|---:|---:|
+| canonical | none | 116.0 ms | 101.1 ms |
+| canonical | 5 IDs | 423.0 ms | 364.5 ms |
+| canonical | 5 paths | 1,157.6 ms | 1,012.8 ms |
+| symlinked | none | 178.7 ms | 139.3 ms |
+| symlinked | 5 IDs | 887.7 ms | 557.3 ms |
+| symlinked | 5 paths | 2,772.3 ms | 1,588.3 ms |
 
 ## Build estimates
 
