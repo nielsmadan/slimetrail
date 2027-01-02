@@ -3671,3 +3671,222 @@ fn ambiguous_drops_under_path_lists_are_cleared() {
     );
     assert_eq!(holding(&ctx.index_dir, RARE), Vec::<PathBuf>::new());
 }
+
+#[test]
+fn antigravity_parent_cycle_recovers_after_peer_repair_under_exclusions() {
+    for summary_link in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = support::context(dir.path());
+        let summaries = support::antigravity_summary(&ctx);
+        let beta_parent_blob = support::proto_bytes(6, "conv-b");
+        let alpha_parent_blob = support::proto_bytes(6, "conv-a");
+        if summary_link {
+            support::antigravity_native(
+                &ctx,
+                &summaries,
+                "conv-a",
+                "alpha-cycle-word",
+                Some("conv-b"),
+                None,
+            );
+        } else {
+            support::antigravity_native(
+                &ctx,
+                &summaries,
+                "conv-a",
+                "alpha-cycle-word",
+                None,
+                Some(&beta_parent_blob),
+            );
+        }
+        let b_db = support::antigravity_native(
+            &ctx,
+            &summaries,
+            "conv-b",
+            "beta-cycle-word",
+            None,
+            Some(&alpha_parent_blob),
+        );
+        drop(summaries);
+
+        let listing = holding_agent_ids(&ctx, Agent::Antigravity, &["top"]);
+        let cyclic = index_all(&listing);
+        assert!(cyclic.incomplete, "summary_link={summary_link}");
+        assert_eq!(
+            hits(&listing, Agent::Antigravity, "alpha-cycle-word")
+                .data
+                .unwrap(),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            hits(&listing, Agent::Antigravity, "beta-cycle-word")
+                .data
+                .unwrap(),
+            Vec::<String>::new()
+        );
+
+        Connection::open(&b_db)
+            .unwrap()
+            .execute("DELETE FROM trajectory_metadata_blob", [])
+            .unwrap();
+
+        let recovered = index_all(&listing);
+        assert!(
+            !recovered.incomplete,
+            "summary_link={summary_link}: {:?}",
+            recovered.diagnostics
+        );
+        assert_eq!(
+            hits(&listing, Agent::Antigravity, "alpha-cycle-word")
+                .data
+                .unwrap(),
+            ["conv-a"]
+        );
+        assert_eq!(
+            hits(&listing, Agent::Antigravity, "beta-cycle-word")
+                .data
+                .unwrap(),
+            ["conv-b"]
+        );
+        assert_eq!(
+            forget_check(&listing, WAIT).unwrap().data,
+            Some(ForgetCheck::clear())
+        );
+    }
+}
+
+#[test]
+fn antigravity_previously_clean_child_does_not_leak_when_parent_becomes_cyclic_and_recovers() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = support::context(dir.path());
+    let summaries = support::antigravity_summary(&ctx);
+    let b_db =
+        support::antigravity_native(&ctx, &summaries, "conv-b", "beta-clean-word", None, None);
+    let beta_parent_blob = support::proto_bytes(6, "conv-b");
+    support::antigravity_native(
+        &ctx,
+        &summaries,
+        "conv-a",
+        MARKER,
+        None,
+        Some(&beta_parent_blob),
+    );
+    drop(summaries);
+
+    let initial = index_all(&ctx);
+    assert!(!initial.incomplete, "{:?}", initial.diagnostics);
+    assert_eq!(
+        hits(&ctx, Agent::Antigravity, "leakedword").data.unwrap(),
+        ["conv-a"]
+    );
+
+    let alpha_parent_blob = support::proto_bytes(6, "conv-a");
+    Connection::open(&b_db)
+        .unwrap()
+        .execute(
+            "INSERT INTO trajectory_metadata_blob VALUES('main', ?)",
+            [&alpha_parent_blob],
+        )
+        .unwrap();
+
+    let listing = holding_agent_ids(&ctx, Agent::Antigravity, &["top"]);
+    let cyclic = index_all(&listing);
+    assert!(cyclic.incomplete);
+    assert_eq!(
+        hits(&listing, Agent::Antigravity, "leakedword")
+            .data
+            .unwrap(),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        hits(&listing, Agent::Antigravity, "beta-clean-word")
+            .data
+            .unwrap(),
+        Vec::<String>::new()
+    );
+
+    Connection::open(&b_db)
+        .unwrap()
+        .execute("DELETE FROM trajectory_metadata_blob", [])
+        .unwrap();
+
+    let recovered = index_all(&listing);
+    assert!(!recovered.incomplete, "{:?}", recovered.diagnostics);
+    assert_eq!(
+        hits(&listing, Agent::Antigravity, "leakedword")
+            .data
+            .unwrap(),
+        ["conv-a"]
+    );
+    assert_eq!(
+        forget_check(&listing, WAIT).unwrap().data,
+        Some(ForgetCheck::clear())
+    );
+}
+
+#[test]
+fn antigravity_parent_cycle_repaired_to_excluded_ancestor_excludes_child_and_stays_clear() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = support::context(dir.path());
+    let summaries = support::antigravity_summary(&ctx);
+    let beta_parent_blob = support::proto_bytes(6, "conv-b");
+    let alpha_parent_blob = support::proto_bytes(6, "conv-a");
+    support::antigravity_native(
+        &ctx,
+        &summaries,
+        "conv-a",
+        MARKER,
+        None,
+        Some(&beta_parent_blob),
+    );
+    let b_db = support::antigravity_native(
+        &ctx,
+        &summaries,
+        "conv-b",
+        "beta-cycle-word",
+        None,
+        Some(&alpha_parent_blob),
+    );
+    drop(summaries);
+
+    let listing = holding_agent_ids(&ctx, Agent::Antigravity, &["top"]);
+    let cyclic = index_all(&listing);
+    assert!(cyclic.incomplete);
+    assert_eq!(
+        hits(&listing, Agent::Antigravity, "leakedword")
+            .data
+            .unwrap(),
+        Vec::<String>::new()
+    );
+
+    let parent_top_blob = support::proto_bytes(6, "top");
+    let b_conn = Connection::open(&b_db).unwrap();
+    b_conn
+        .execute("DELETE FROM trajectory_metadata_blob", [])
+        .unwrap();
+    b_conn
+        .execute(
+            "INSERT INTO trajectory_metadata_blob VALUES('main', ?)",
+            [&parent_top_blob],
+        )
+        .unwrap();
+    drop(b_conn);
+
+    let excluded = index_all(&listing);
+    assert!(!excluded.incomplete, "{:?}", excluded.diagnostics);
+    assert_eq!(
+        hits(&listing, Agent::Antigravity, "leakedword")
+            .data
+            .unwrap(),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        session_ids(&listing, Agent::Antigravity).data.unwrap(),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        forget_check(&listing, WAIT).unwrap().data,
+        Some(ForgetCheck::clear())
+    );
+    assert_eq!(holding(&ctx.index_dir, RARE), Vec::<PathBuf>::new());
+}

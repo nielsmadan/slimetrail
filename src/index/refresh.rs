@@ -1150,6 +1150,7 @@ fn settle(
         Some(&mut run.matched),
     );
     run.enumeration_complete &= complete;
+    *matcher = None;
     let stored = stored.filter(|_| keeps_stored(&raw, live.as_ref()));
     Ok(match live {
         Some(live) => {
