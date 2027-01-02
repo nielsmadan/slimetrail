@@ -7,6 +7,20 @@ land in a minor release and are called out explicitly.
 Don't edit this file by hand or add an `Unreleased` section; `curtains` refuses to release while
 one is present.
 
+## 0.9.0 - 2027-01-02
+
+### Features
+
+- Share exclusion matching across search passes (#45)
+
+### Fixes
+
+- Detect hidden Antigravity descendants in forget --check (#44)
+- Align canonical and lexical store roots for exclusion caching (#46)
+- Recover cyclic Antigravity sessions under exclusions with Slugline 0.10.1 (#47)
+- Target single-key rediscovery on drifted sessions (#48)
+- Speed up Antigravity searches with Slugline 0.10.2 (#49)
+
 ## 0.8.0 - 2027-01-01
 
 ### Features
